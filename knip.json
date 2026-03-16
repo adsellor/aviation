@@ -1,0 +1,37 @@
+{
+  "$schema": "https://unpkg.com/knip@5/schema.json",
+  "workspaces": {
+    ".": {
+      "project": ["src/**/*.{ts,tsx}"],
+      "ignoreDependencies": [
+        "@react-native/babel-preset",
+        "@react-native/eslint-config",
+        "@react-native/eslint-plugin",
+        "@typescript-eslint/eslint-plugin",
+        "eslint-plugin-eslint-comments",
+        "eslint-plugin-ft-flow",
+        "eslint-plugin-jest",
+        "eslint-plugin-react",
+        "eslint-plugin-react-hooks",
+        "eslint-plugin-react-native",
+        "@commitlint/config-conventional"
+      ],
+      "ignoreBinaries": ["swiftformat", "clang-format"]
+    },
+    "example": {
+      "project": ["src/**/*.{ts,tsx}"],
+      "ignoreDependencies": [
+        "@babel/preset-env",
+        "@babel/runtime",
+        "@react-native/typescript-config",
+        "eslint-plugin-react",
+        "metro-config",
+        "react-native-aviation"
+      ]
+    },
+    "packages/ima-ads": {
+      "project": ["src/**/*.{ts,tsx}"],
+      "ignore": ["src/specs/**"]
+    }
+  }
+}

@@ -1,0 +1,1408 @@
+package com.margelo.nitro.aviation.bridge
+
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.util.Log
+import androidx.annotation.Keep
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import com.facebook.proguard.annotations.DoNotStrip
+import com.margelo.nitro.aviation.ContextHolder
+import com.margelo.nitro.aviation.HybridAudioSessionSpec
+import com.margelo.nitro.aviation.HybridMediaItemSpec
+import com.margelo.nitro.aviation.HybridPlaybackEngineSpec
+import com.margelo.nitro.aviation.ItemSource
+import com.margelo.nitro.aviation.MediaPosition
+import com.margelo.nitro.aviation.NowPlayingInfo
+import com.margelo.nitro.aviation.PlaybackMetricEvent
+import com.margelo.nitro.aviation.PlaybackMetricType
+import com.margelo.nitro.aviation.PlaybackState
+import com.margelo.nitro.aviation.RemoteCommand
+import com.margelo.nitro.aviation.RemoteCommandEvent
+import com.margelo.nitro.aviation.RepeatMode
+import com.margelo.nitro.aviation.MediaType
+import android.content.ComponentCallbacks2
+import android.content.res.Configuration
+import android.os.SystemClock
+import com.margelo.nitro.aviation.BuildConfig
+import com.margelo.nitro.aviation.TtffSource
+import com.margelo.nitro.aviation.adapters.CacheAdapter
+import com.margelo.nitro.aviation.adapters.DRMAdapter
+import com.margelo.nitro.aviation.adapters.DecoderState
+import com.margelo.nitro.aviation.adapters.ExoPlayerDecoderAdapter
+import com.margelo.nitro.aviation.adapters.Media3SessionAdapter
+import com.margelo.nitro.aviation.adapters.PreloadAdapter
+import com.margelo.nitro.aviation.pipeline.AdapterPipeline
+import com.margelo.nitro.aviation.pipeline.LoadContext
+import okhttp3.OkHttpClient
+import java.lang.ref.WeakReference
+import com.margelo.nitro.aviation.player.HybridAudioSession
+import com.margelo.nitro.aviation.player.HybridMediaItem
+import com.margelo.nitro.core.Promise
+import java.util.concurrent.CopyOnWriteArrayList
+
+private const val TAG = "Aviation.Engine"
+
+/** Safely resolve a Nitro Promise, catching double-resolve exceptions. */
+private fun Promise<Unit>.safeResolve() {
+    try { resolve(Unit) } catch (e: Exception) {
+        Log.w(TAG, "Promise already settled, ignoring resolve: ${e.message}")
+    }
+}
+
+/** Safely reject a Nitro Promise, catching double-resolve exceptions. */
+private fun <T> Promise<T>.safeReject(error: Throwable) {
+    try { reject(error) } catch (e: Exception) {
+        Log.w(TAG, "Promise already settled, ignoring reject: ${e.message}")
+    }
+}
+
+/**
+ * HybridPlaybackEngine — Unified playback interface for Android.
+ *
+ * Implements the Nitro HybridPlaybackEngineSpec. This is the single
+ * HybridObject that JS interacts with for all playback operations.
+ *
+ * Architecture:
+ *   JS -> HybridPlaybackEngine (this class)
+ *       -> PlaybackCoordinatorJNI (Kotlin wrapper for C coordinator via JNI)
+ *       -> Pure C AviationCoordinator (state machine, event bus, context, queue)
+ *       -> Command events emitted on C EventBus
+ *       -> This bridge subscribes and forwards to ExoPlayerDecoderAdapter
+ *       -> Decoder reports back via callbacks
+ *       -> This bridge translates to coordinator.onDecoderEvent()
+ *       -> Domain events emitted on C EventBus
+ *       -> This bridge subscribes and fires JS callbacks
+ *
+ * The C coordinator is the SINGLE SOURCE OF TRUTH for:
+ * - Playback state machine (state transitions)
+ * - Auto-play logic
+ * - Interruption handling
+ * - Playback properties (rate, volume, muted, loop)
+ * - Queue management (items, shuffle, repeat, navigation, auto-advance)
+ *
+ * This bridge layer manages:
+ * - Promise tracking (Nitro-level concern)
+ * - Media session (Media3SessionAdapter)
+ * - Threading (main looper for ExoPlayer, callback thread for JS)
+ * - JS callback registration and dispatch
+ * - HybridMediaItem <-> C AviationMediaItem conversion
+ *
+ * Threading:
+ * ExoPlayer access happens on the main looper. Nitro calls from JS thread.
+ * Property getters use @Volatile cached values. Callbacks dispatched on a
+ * dedicated background HandlerThread to avoid blocking video rendering.
+ * The C coordinator is thread-safe (internal pthread_mutex).
+ */
+/** Command guard interface for suppressing commands during ad breaks. */
+interface CommandGuard {
+    fun shouldSuppressCommand(commandType: Int): Boolean
+}
+
+@DoNotStrip
+@Keep
+@OptIn(UnstableApi::class)
+class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
+
+    companion object {
+        /** Weak reference to the most recently created engine.
+         *  Used by plugin packages (e.g., @aviation/ima-ads) to access the
+         *  engine without cross-package HybridObject parameter passing. */
+        @JvmStatic
+        var current: HybridPlaybackEngine? = null
+            internal set
+
+        // CommandType ordinals (from aviation_types.h)
+        private const val CMD_DECODER_LOAD = 0
+        private const val CMD_DECODER_PLAY = 1
+        private const val CMD_DECODER_PAUSE = 2
+        private const val CMD_DECODER_SEEK = 3
+        private const val CMD_DECODER_STOP = 4
+        private const val CMD_DECODER_DESTROY = 5
+        private const val CMD_DECODER_SET_RATE = 6
+        private const val CMD_DECODER_SET_VOLUME = 7
+        private const val CMD_DECODER_SET_MUTED = 8
+        private const val CMD_AUDIO_SESSION_ACTIVATE = 9
+        private const val CMD_AUDIO_SESSION_DEACTIVATE = 10
+        private const val CMD_VIDEO_SURFACE_ATTACH = 14
+        private const val CMD_VIDEO_SURFACE_DETACH = 15
+
+        // DomainEventType ordinals (from aviation_types.h)
+        private const val EVT_STATE_CHANGED = 0
+        private const val EVT_POSITION_UPDATED = 1
+        private const val EVT_BUFFERING_STARTED = 2
+        private const val EVT_BUFFERING_ENDED = 3
+        private const val EVT_CURRENT_ITEM_CHANGED = 4
+        private const val EVT_PLAYBACK_ENDED = 5
+        private const val EVT_QUEUE_END = 6
+        private const val EVT_QUEUE_ITEM_CHANGED = 7
+        private const val EVT_ERROR_OCCURRED = 8
+        private const val EVT_RATE_CHANGED = 9
+        private const val EVT_VOLUME_CHANGED = 10
+        private const val EVT_MUTED_CHANGED = 11
+        private const val EVT_CACHE_HIT = 22
+        private const val EVT_CACHE_MISS = 23
+        private const val EVT_PRELOAD_STARTED = 24
+        private const val EVT_PRELOAD_COMPLETED = 25
+        private const val EVT_TTFF = 26
+    }
+
+    // MARK: - Context
+
+    private val context = ContextHolder.appContext
+        ?: throw IllegalStateException("ContextHolder.appContext is null — ensure AviationInitProvider ran")
+
+    // MARK: - C Domain Core (via JNI bridge)
+
+    private val coordinator = PlaybackCoordinatorJNI.create()
+
+    // MARK: - Adapters
+
+    private val okHttpClient = OkHttpClient()
+    private val decoder = ExoPlayerDecoderAdapter(context)
+    private val sessionAdapter = Media3SessionAdapter(context)
+    private val cacheAdapter = CacheAdapter(context, okHttpClient)
+
+    // MARK: - Pipeline
+
+    private val pipeline = AdapterPipeline()
+    private val drmAdapter = DRMAdapter()
+    private lateinit var preloadAdapter: PreloadAdapter
+
+    // MARK: - IMA integration (set by HybridIMAdsController.attachToEngine)
+
+    var commandGuard: CommandGuard? = null
+    var imaItemChangedCallback: (() -> Unit)? = null
+
+    // MARK: - Threading
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val callbackThread = HandlerThread("Aviation.EngineCallbacks").apply { start() }
+    private val callbackHandler = Handler(callbackThread.looper)
+
+    // MARK: - Domain state (cached from C domain events for sync reads)
+
+    @Volatile private var _state: PlaybackState = PlaybackState.IDLE
+    @Volatile private var _currentItem: HybridMediaItemSpec? = null
+    @Volatile private var _currentItemSource: ItemSource = ItemSource.NONE
+    @Volatile private var _isLive: Boolean = false
+    @Volatile private var _mediaPosition: MediaPosition = MediaPosition(
+        currentMs = 0.0, durationMs = 0.0, seekableStartMs = 0.0, seekableEndMs = 0.0,
+        isLive = false, progress = 0.0, liveEdgeOffsetMs = 0.0, isAtLiveEdge = false
+    )
+
+    // Player properties (cached for sync reads; source of truth is C coordinator)
+    @Volatile private var _volume: Double = 1.0
+    @Volatile private var _rate: Double = 1.0
+    @Volatile private var _muted: Boolean = false
+    @Volatile private var _loop: Boolean = false
+
+    // Queue: Keep Kotlin-side array of HybridMediaItemSpec references for JS access.
+    // The C core owns the queue data (items, index, shuffle, repeat).
+    // We mirror items here so we can return HybridMediaItemSpec objects to JS.
+    private val _queueItemRefs = mutableListOf<HybridMediaItemSpec>()
+
+    // MARK: - TTFF tracking
+
+    private var ttffTotalStart: Long = 0
+    private var ttffDecoderStart: Long = 0
+    private var ttffSource: String = "cold"
+    private var ttffUri: String = ""
+    private var ttffPending: Boolean = false
+
+    // MARK: - Promise tracking
+
+    private var loadPromise: Promise<Unit>? = null
+    private var playPromise: Promise<Unit>? = null
+    private var seekPromise: Promise<Unit>? = null
+
+    // MARK: - EventBus subscription IDs
+
+    private var commandSubId: Int = 0
+    private var domainSubId: Int = 0
+
+    // MARK: - Released flag
+
+    @Volatile private var released = false
+
+    // MARK: - Listener generation
+
+    @Volatile private var listenerGeneration: Int = 0
+
+    // MARK: - JS callbacks
+
+    private val stateChangeCallbacks = CopyOnWriteArrayList<(PlaybackState) -> Unit>()
+    private val mediaPositionChangeCallbacks = CopyOnWriteArrayList<(MediaPosition) -> Unit>()
+    private val currentItemChangeCallbacks = CopyOnWriteArrayList<(HybridMediaItemSpec?, ItemSource) -> Unit>()
+    private val remoteCommandCallbacks = CopyOnWriteArrayList<(RemoteCommandEvent) -> Unit>()
+    private val errorCallbacks = CopyOnWriteArrayList<(String, String) -> Unit>()
+    private val playbackEndedCallbacks = CopyOnWriteArrayList<() -> Unit>()
+    private val queueEndCallbacks = CopyOnWriteArrayList<() -> Unit>()
+    private val playbackMetricCallbacks = CopyOnWriteArrayList<(PlaybackMetricEvent) -> Unit>()
+
+    // MARK: - Session attached flag
+
+    private var sessionAttached = false
+
+    override val memorySize: Long get() = 512L
+
+    // MARK: - Initialization
+
+    init {
+        pipeline.addInterceptor(drmAdapter) // DRM is first in chain
+        // Cache interceptor — after DRM so it can check ctx.hasDrm
+        cacheAdapter.cacheEventEmitter = { type, uri, bytes ->
+            coordinator.emitDomainCacheEvent(type, uri, bytes)
+            val metricType = if (type == EVT_CACHE_HIT) PlaybackMetricType.CACHEHIT else PlaybackMetricType.CACHEMISS
+            val metric = PlaybackMetricEvent(
+                type = metricType,
+                uri = uri,
+                bytes = if (type == EVT_CACHE_HIT) bytes.toDouble() else null,
+                layer = null,
+                durationMs = null,
+                source = null,
+                error = null
+            )
+            callbackHandler.post {
+                for (cb in playbackMetricCallbacks) cb(metric)
+            }
+        }
+        pipeline.addInterceptor(cacheAdapter) // Cache is second in chain
+
+        // Preload adapter — after DRM and Cache so warm items go through full pipeline
+        preloadAdapter = PreloadAdapter(
+            cacheAdapter = cacheAdapter,
+            drmAdapter = drmAdapter,
+            pipeline = WeakReference(pipeline),
+            okHttpClient = okHttpClient,
+            preloadEventEmitter = { type, uri, layer, durationMs, error ->
+                coordinator.emitDomainPreloadEvent(type, uri, layer, durationMs, error)
+            },
+            metricCallback = { metric ->
+                callbackHandler.post {
+                    for (cb in playbackMetricCallbacks) cb(metric)
+                }
+            }
+        )
+        pipeline.addInterceptor(preloadAdapter) // Preload is third in chain
+
+        wireDecoderCallbacks()
+        wireSessionCallbacks()
+        subscribeToCoordinatorEvents()
+
+        // Register for memory pressure events
+        context.registerComponentCallbacks(memoryCallbacks)
+    }
+
+    // MARK: - Memory pressure callbacks
+
+    private val memoryCallbacks = object : ComponentCallbacks2 {
+        override fun onTrimMemory(level: Int) {
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+                preloadAdapter.handleTrimMemory()
+            }
+        }
+        override fun onConfigurationChanged(newConfig: Configuration) {}
+        override fun onLowMemory() { preloadAdapter.handleTrimMemory() }
+    }
+
+    /** Wire the decoder adapter's callbacks to feed into the C coordinator. */
+    private fun wireDecoderCallbacks() {
+        decoder.callbacks.onStateChanged = { decoderState ->
+            coordinator.onDecoderStateChanged(decoderState.ordinal)
+        }
+
+        decoder.callbacks.onTimeUpdate = { currentMs, durationMs, seekStart, seekEnd, isLive ->
+            coordinator.onDecoderTimeUpdate(
+                currentMs = currentMs.toLong(),
+                durationMs = if (isLive) Long.MAX_VALUE else durationMs.toLong(),
+                seekableStartMs = seekStart.toLong(),
+                seekableEndMs = seekEnd.toLong(),
+                isLive = isLive
+            )
+        }
+
+        decoder.callbacks.onError = { message, code ->
+            coordinator.onDecoderError(message, code)
+        }
+
+        decoder.callbacks.onBitrateChange = { bitrateBps ->
+            coordinator.onDecoderBitrateChanged(bitrateBps)
+        }
+    }
+
+    /** Subscribe to the C coordinator's EventBus for command and domain events. */
+    private fun subscribeToCoordinatorEvents() {
+        // Subscribe to COMMAND events — execute decoder adapter operations
+        commandSubId = coordinator.subscribeCommands(object : PlaybackCoordinatorJNI.CommandEventCallback {
+            override fun onCommandEvent(
+                type: Int, uri: String, mediaType: Int,
+                positionMs: Long, rate: Double, volume: Double,
+                muted: Boolean, nativeHandle: Long
+            ) {
+                mainHandler.post {
+                    handleCommandEvent(type, uri, mediaType, positionMs, rate, volume, muted, nativeHandle)
+                }
+            }
+        })
+
+        // Subscribe to DOMAIN events — update cached state and fire JS callbacks
+        domainSubId = coordinator.subscribeDomain(object : PlaybackCoordinatorJNI.DomainEventCallback {
+            override fun onDomainEvent(
+                type: Int, oldState: Int, newState: Int,
+                posCurrentMs: Long, posDurationMs: Long,
+                posSeekableStartMs: Long, posSeekableEndMs: Long,
+                posIsLive: Boolean,
+                itemSource: Int, queueIndex: Int,
+                errorMessage: String, errorCode: String,
+                rate: Double, volume: Double, muted: Boolean
+            ) {
+                mainHandler.post {
+                    handleDomainEvent(type, oldState, newState,
+                        posCurrentMs, posDurationMs, posSeekableStartMs, posSeekableEndMs, posIsLive,
+                        itemSource, queueIndex, errorMessage, errorCode, rate, volume, muted)
+                }
+            }
+        })
+    }
+
+    private fun wireSessionCallbacks() {
+        sessionAdapter.onRemoteCommand = { command, positionMs, intervalMs ->
+            // Execute default action if not overridden
+            if (!sessionAdapter.isCommandOverridden(command)) {
+                executeDefaultRemoteAction(command, positionMs, intervalMs)
+            }
+            // Always notify JS
+            val event = RemoteCommandEvent(command = command, positionMs = positionMs, intervalMs = intervalMs)
+            callbackHandler.post {
+                for (cb in remoteCommandCallbacks) cb(event)
+            }
+        }
+    }
+
+    // MARK: - Command Event Handler (from C coordinator via EventBus)
+
+    /** Handle command events from the C state machine. */
+    private fun handleCommandEvent(
+        type: Int, uri: String, mediaType: Int,
+        positionMs: Long, rate: Double, volume: Double,
+        muted: Boolean, nativeHandle: Long
+    ) {
+        when (type) {
+            CMD_DECODER_LOAD -> {
+                // TTFF: capture total start time
+                ttffTotalStart = SystemClock.elapsedRealtime()
+                ttffPending = true
+
+                val context = LoadContext.fromCommandEvent(uri, mediaType, _currentItem)
+
+                pipeline.dispatchLoad(
+                    uri = uri,
+                    mediaType = mediaType,
+                    context = context
+                ) { ctx ->
+                    // TTFF: determine source and capture decoder start
+                    ttffSource = when {
+                        ctx.preloadedMediaSource != null -> "warm_pool"
+                        ctx.cacheHit -> "cache_hit"
+                        else -> "cold"
+                    }
+                    ttffUri = ctx.uri
+                    ttffDecoderStart = SystemClock.elapsedRealtime()
+
+                    // Check for warm pool MediaSource first
+                    if (ctx.preloadedMediaSource != null) {
+                        decoder.handleLoadMediaSource(
+                            mediaSource = ctx.preloadedMediaSource!!,
+                            title = ctx.nativeItem?.title,
+                            artist = ctx.nativeItem?.artist,
+                            album = ctx.nativeItem?.album,
+                            artworkUri = ctx.nativeItem?.artworkUri
+                        )
+                    } else {
+                        // Existing path: build from URI + DRM config + dataSourceFactory
+                        decoder.handleLoad(
+                            uri = ctx.uri,
+                            mimeType = ctx.nativeItem?.mimeType,
+                            headers = ctx.nativeItem?.headers,
+                            startPositionMs = ctx.nativeItem?.startPositionMs,
+                            endPositionMs = ctx.nativeItem?.endPositionMs,
+                            drmConfiguration = ctx.drmConfiguration,
+                            dataSourceFactory = ctx.dataSourceFactory,
+                            title = ctx.nativeItem?.title,
+                            artist = ctx.nativeItem?.artist,
+                            album = ctx.nativeItem?.album,
+                            artworkUri = ctx.nativeItem?.artworkUri
+                        )
+                    }
+                    ensureSessionAttached()
+                }
+            }
+            CMD_DECODER_PLAY -> {
+                // IMA command guard: suppress play during ad breaks (defense-in-depth)
+                if (commandGuard?.shouldSuppressCommand(CMD_DECODER_PLAY) == true) {
+                    if (BuildConfig.DEBUG) Log.d(TAG, "Play suppressed by command guard (ad break active)")
+                    return
+                }
+                decoder.handlePlay()
+            }
+            CMD_DECODER_PAUSE -> decoder.handlePause()
+            CMD_DECODER_SEEK -> {
+                // IMA command guard: suppress seek during ad breaks (defense-in-depth)
+                if (commandGuard?.shouldSuppressCommand(CMD_DECODER_SEEK) == true) {
+                    if (BuildConfig.DEBUG) Log.d(TAG, "Seek suppressed by command guard (ad break active)")
+                    return
+                }
+                decoder.handleSeek(positionMs.toDouble())
+            }
+            CMD_DECODER_STOP -> decoder.handleStop()
+            CMD_DECODER_DESTROY -> decoder.handleDestroy()
+            CMD_DECODER_SET_RATE -> decoder.handleSetRate(rate)
+            CMD_DECODER_SET_VOLUME -> decoder.handleSetVolume(volume)
+            CMD_DECODER_SET_MUTED -> decoder.handleSetMuted(muted, volume)
+            CMD_AUDIO_SESSION_ACTIVATE -> {
+                // Android handles audio focus via AudioAttributes on the ExoPlayer instance.
+                // No explicit session activate needed — AudioAttributes.USAGE_MEDIA is set.
+                if (BuildConfig.DEBUG) Log.d(TAG, "Audio session activate — no-op on Android (AudioAttributes handles focus)")
+            }
+            CMD_AUDIO_SESSION_DEACTIVATE -> {
+                // Android handles audio focus release via ExoPlayer lifecycle.
+                if (BuildConfig.DEBUG) Log.d(TAG, "Audio session deactivate — no-op on Android")
+            }
+            CMD_VIDEO_SURFACE_ATTACH -> {
+                // Video surface attachment handled by HybridVideoView directly
+                if (BuildConfig.DEBUG) Log.d(TAG, "Video surface attach — handled by HybridVideoView")
+            }
+            CMD_VIDEO_SURFACE_DETACH -> {
+                // Video surface detachment handled by HybridVideoView directly
+                if (BuildConfig.DEBUG) Log.d(TAG, "Video surface detach — handled by HybridVideoView")
+            }
+            else -> {
+                Log.w(TAG, "Unhandled command type: $type")
+            }
+        }
+    }
+
+    // MARK: - Domain Event Handler (from C coordinator via EventBus)
+
+    /** Handle domain events from the C coordinator. */
+    private fun handleDomainEvent(
+        type: Int, oldState: Int, newState: Int,
+        posCurrentMs: Long, posDurationMs: Long,
+        posSeekableStartMs: Long, posSeekableEndMs: Long,
+        posIsLive: Boolean,
+        itemSource: Int, queueIndex: Int,
+        errorMessage: String, errorCode: String,
+        rate: Double, volume: Double, muted: Boolean
+    ) {
+        when (type) {
+            EVT_STATE_CHANGED -> {
+                val newPlaybackState = intToPlaybackState(newState)
+                val oldPlaybackState = intToPlaybackState(oldState)
+                _state = newPlaybackState
+                if (BuildConfig.DEBUG) Log.d(TAG, "State: $oldPlaybackState -> $newPlaybackState")
+
+                // TTFF: emit on first playing state after load
+                if (newPlaybackState == PlaybackState.PLAYING && ttffPending) {
+                    val now = SystemClock.elapsedRealtime()
+                    val ttffTotalMs = now - ttffTotalStart
+                    val ttffDecoderMs = now - ttffDecoderStart
+                    ttffPending = false
+
+                    // Emit via JNI to C event bus
+                    coordinator.emitDomainTtffEvent(ttffTotalMs, ttffSource, ttffUri)
+
+                    // Map source string to TtffSource enum
+                    val sourceEnum = when (ttffSource) {
+                        "warm_pool" -> TtffSource.WARMPOOL
+                        "cache_hit" -> TtffSource.CACHEHIT
+                        else -> TtffSource.COLD
+                    }
+
+                    // Emit via onPlaybackMetric callbacks
+                    val totalMetric = PlaybackMetricEvent(
+                        type = PlaybackMetricType.TTFFTOTAL,
+                        uri = ttffUri,
+                        durationMs = ttffTotalMs.toDouble(),
+                        source = sourceEnum,
+                        bytes = null, layer = null, error = null
+                    )
+                    val decoderMetric = PlaybackMetricEvent(
+                        type = PlaybackMetricType.TTFFDECODER,
+                        uri = ttffUri,
+                        durationMs = ttffDecoderMs.toDouble(),
+                        source = sourceEnum,
+                        bytes = null, layer = null, error = null
+                    )
+                    callbackHandler.post {
+                        for (cb in playbackMetricCallbacks) {
+                            cb(totalMetric)
+                            cb(decoderMetric)
+                        }
+                    }
+                }
+
+                // Reset TTFF on error
+                if (newPlaybackState == PlaybackState.ERROR) {
+                    ttffPending = false
+                }
+
+                if (stateChangeCallbacks.isNotEmpty()) {
+                    callbackHandler.post {
+                        for (cb in stateChangeCallbacks) cb(newPlaybackState)
+                    }
+                }
+
+                // Resolve/reject promises based on state transitions
+                handlePromisesForStateChange(oldPlaybackState, newPlaybackState)
+            }
+
+            EVT_POSITION_UPDATED -> {
+                _isLive = posIsLive
+
+                val progress: Double = if (posIsLive || posDurationMs <= 0) {
+                    0.0
+                } else {
+                    (posCurrentMs.toDouble() / posDurationMs.toDouble()).coerceIn(0.0, 1.0)
+                }
+
+                val liveEdgeOffset: Double
+                val atLiveEdge: Boolean
+                if (posIsLive) {
+                    liveEdgeOffset = maxOf(0.0, (posSeekableEndMs - posCurrentMs).toDouble())
+                    atLiveEdge = liveEdgeOffset < 15000
+                } else {
+                    liveEdgeOffset = 0.0
+                    atLiveEdge = false
+                }
+
+                val jsDurationMs = if (posIsLive) Double.POSITIVE_INFINITY else posDurationMs.toDouble()
+
+                _mediaPosition = MediaPosition(
+                    currentMs = posCurrentMs.toDouble(),
+                    durationMs = jsDurationMs,
+                    seekableStartMs = posSeekableStartMs.toDouble(),
+                    seekableEndMs = posSeekableEndMs.toDouble(),
+                    isLive = posIsLive,
+                    progress = progress,
+                    liveEdgeOffsetMs = liveEdgeOffset,
+                    isAtLiveEdge = atLiveEdge
+                )
+
+                if (mediaPositionChangeCallbacks.isNotEmpty()) {
+                    val pos = _mediaPosition
+                    callbackHandler.post {
+                        for (cb in mediaPositionChangeCallbacks) cb(pos)
+                    }
+                }
+            }
+
+            EVT_CURRENT_ITEM_CHANGED -> {
+                // Item is already tracked in Kotlin (set in loadAndPlay/skipToIndex)
+                fireCurrentItemChangeCallbacks()
+
+                // Pre-acquire DRM for next item
+                val nextIndex = queueIndex.toInt() + 1
+                synchronized(_queueItemRefs) {
+                    if (nextIndex in 0 until _queueItemRefs.size) {
+                        drmAdapter.preAcquireForNextItem(_queueItemRefs[nextIndex])
+                    }
+                }
+
+                // Trigger preload for upcoming items
+                val upcomingItems = resolveUpcomingItems(preloadAdapter.itemCount)
+                preloadAdapter.preloadUpcomingItems(upcomingItems)
+
+                // Trigger IMA ad request if ad tag configured
+                imaItemChangedCallback?.invoke()
+            }
+
+            EVT_QUEUE_ITEM_CHANGED -> {
+                // Queue mutation may change the next item — re-check pre-acquisition
+                val nextIdx = queueIndex.toInt() + 1
+                synchronized(_queueItemRefs) {
+                    if (nextIdx in 0 until _queueItemRefs.size) {
+                        drmAdapter.preAcquireForNextItem(_queueItemRefs[nextIdx])
+                    }
+                }
+
+                // Trigger preload for upcoming items
+                val upcomingItemsQ = resolveUpcomingItems(preloadAdapter.itemCount)
+                preloadAdapter.preloadUpcomingItems(upcomingItemsQ)
+            }
+
+            EVT_PLAYBACK_ENDED -> {
+                callbackHandler.post {
+                    for (cb in playbackEndedCallbacks) cb()
+                }
+                // Auto-advance queue via C coordinator
+                handleQueueAutoAdvance()
+            }
+
+            EVT_ERROR_OCCURRED -> {
+                callbackHandler.post {
+                    for (cb in errorCallbacks) cb(errorMessage, errorCode)
+                }
+            }
+
+            EVT_RATE_CHANGED -> {
+                _rate = rate
+            }
+
+            EVT_VOLUME_CHANGED -> {
+                _volume = volume
+            }
+
+            EVT_MUTED_CHANGED -> {
+                _muted = muted
+            }
+
+            EVT_QUEUE_END -> {
+                callbackHandler.post {
+                    for (cb in queueEndCallbacks) cb()
+                }
+            }
+        }
+    }
+
+    /** Resolve or reject pending promises based on state transitions from the C coordinator. */
+    private fun handlePromisesForStateChange(oldState: PlaybackState, newState: PlaybackState) {
+        when {
+            oldState == PlaybackState.LOADING && newState == PlaybackState.READY -> {
+                loadPromise?.safeResolve()
+                loadPromise = null
+            }
+            newState == PlaybackState.PLAYING -> {
+                playPromise?.safeResolve()
+                playPromise = null
+                loadPromise?.safeResolve()
+                loadPromise = null
+            }
+            newState == PlaybackState.ERROR -> {
+                val error = RuntimeException("Playback error")
+                loadPromise?.safeReject(error)
+                loadPromise = null
+                playPromise?.safeReject(error)
+                playPromise = null
+            }
+            newState == PlaybackState.STOPPED -> {
+                seekPromise?.safeResolve()
+                seekPromise = null
+            }
+        }
+    }
+
+    // MARK: - Playback State (sync reads — cached from domain events)
+
+    override val state: PlaybackState get() = _state
+
+    override val mediaPosition: MediaPosition get() = _mediaPosition
+
+    override val currentItem: HybridMediaItemSpec? get() = _currentItem
+
+    override val currentItemSource: ItemSource get() = _currentItemSource
+
+    override val isLive: Boolean get() = _isLive
+
+    override val isPlaying: Boolean get() = _state == PlaybackState.PLAYING
+
+    override val isPaused: Boolean get() = _state == PlaybackState.PAUSED
+
+    override val isLoaded: Boolean
+        get() {
+            val s = _state
+            return s == PlaybackState.READY || s == PlaybackState.PLAYING ||
+                   s == PlaybackState.PAUSED || s == PlaybackState.BUFFERING
+        }
+
+    // MARK: - Player Properties (sync get/set — C coordinator is source of truth)
+
+    override var volume: Double
+        get() = _volume
+        set(value) {
+            _volume = value
+            coordinator.setVolume(value)
+        }
+
+    override var rate: Double
+        get() = _rate
+        set(value) {
+            _rate = value
+            coordinator.setRate(value)
+        }
+
+    override var muted: Boolean
+        get() = _muted
+        set(value) {
+            _muted = value
+            coordinator.setMuted(value)
+        }
+
+    override var loop: Boolean
+        get() = _loop
+        set(value) {
+            _loop = value
+            coordinator.setLoop(value)
+            decoder.setLoop(value)
+        }
+
+    // MARK: - Playback Commands (routed through C coordinator)
+
+    override fun loadAndPlay(item: HybridMediaItemSpec): Promise<Unit> {
+        val promise = Promise<Unit>()
+
+        mainHandler.post {
+            if (released) {
+                promise.safeReject(RuntimeException("Engine released"))
+                return@post
+            }
+
+            rejectPendingPromises("Superseded by new loadAndPlay")
+
+            // Update Kotlin-side item tracking
+            _currentItem = item
+            _currentItemSource = ItemSource.DIRECT
+
+            loadPromise = promise
+
+            // Build item params for C coordinator
+            val mediaItem = item as? HybridMediaItem
+            coordinator.loadAndPlay(
+                itemId = item.uri,
+                uri = item.uri,
+                mediaType = mediaItem?.mediaType?.ordinal ?: 0,
+                title = mediaItem?.title,
+                artist = mediaItem?.artist,
+                album = mediaItem?.album,
+                artworkUri = mediaItem?.artworkUri,
+                durationHintMs = 0,
+                nativeHandle = 0, // Not using native handle on Android (using _currentItem ref instead)
+                source = ItemSource.DIRECT.ordinal,
+                queueIndex = -1
+            )
+        }
+
+        return promise
+    }
+
+    override fun play(): Promise<Unit> {
+        val promise = Promise<Unit>()
+
+        mainHandler.post {
+            if (released) {
+                promise.safeReject(RuntimeException("Engine released"))
+                return@post
+            }
+
+            val currentState = _state
+            if (currentState == PlaybackState.PLAYING) {
+                promise.safeResolve()
+                return@post
+            }
+
+            if (currentState != PlaybackState.READY &&
+                currentState != PlaybackState.PAUSED &&
+                currentState != PlaybackState.LOADING &&
+                currentState != PlaybackState.ERROR
+            ) {
+                promise.safeReject(RuntimeException("Cannot play from state '${currentState.name.lowercase()}'"))
+                return@post
+            }
+
+            playPromise?.safeReject(RuntimeException("Superseded by new play()"))
+            playPromise = promise
+
+            // Route through C coordinator — it will emit DECODER_PLAY command
+            coordinator.play()
+        }
+
+        return promise
+    }
+
+    override fun pause(): Promise<Unit> {
+        val promise = Promise<Unit>()
+        mainHandler.post {
+            if (released) {
+                promise.safeReject(RuntimeException("Engine released"))
+                return@post
+            }
+            coordinator.pause()
+            promise.safeResolve()
+        }
+        return promise
+    }
+
+    override fun stop(): Promise<Unit> {
+        val promise = Promise<Unit>()
+        mainHandler.post {
+            if (released) {
+                promise.safeReject(RuntimeException("Engine released"))
+                return@post
+            }
+            rejectPendingPromises("Engine stopped")
+            coordinator.stop()
+            _currentItem = null
+            _currentItemSource = ItemSource.NONE
+            fireCurrentItemChangeCallbacks()
+            _mediaPosition = MediaPosition(
+                currentMs = 0.0, durationMs = 0.0, seekableStartMs = 0.0, seekableEndMs = 0.0,
+                isLive = false, progress = 0.0, liveEdgeOffsetMs = 0.0, isAtLiveEdge = false
+            )
+            promise.safeResolve()
+        }
+        return promise
+    }
+
+    override fun seekTo(positionMs: Double): Promise<Unit> {
+        val promise = Promise<Unit>()
+        mainHandler.post {
+            if (released) {
+                promise.safeReject(RuntimeException("Engine released"))
+                return@post
+            }
+            seekPromise?.safeResolve()
+            seekPromise = promise
+
+            coordinator.seekTo(positionMs.toLong())
+
+            mainHandler.postDelayed({
+                if (seekPromise === promise) {
+                    seekPromise = null
+                    promise.safeResolve()
+                }
+            }, 100)
+        }
+        return promise
+    }
+
+    override fun release() {
+        released = true
+        rejectPendingPromises("Engine released")
+        listenerGeneration++
+        clearAllCallbacks()
+
+        mainHandler.post {
+            preloadAdapter.teardown()
+            drmAdapter.teardown()
+            try { context.unregisterComponentCallbacks(memoryCallbacks) } catch (_: Exception) {}
+            coordinator.destroy()
+            decoder.handleDestroy()
+            sessionAdapter.detach()
+            callbackThread.quitSafely()
+        }
+    }
+
+    // MARK: - Queue (delegated to C coordinator via JNI)
+
+    override fun setQueue(items: Array<HybridMediaItemSpec>) {
+        synchronized(_queueItemRefs) {
+            _queueItemRefs.clear()
+            _queueItemRefs.addAll(items)
+        }
+
+        val n = items.size
+        val itemIds = Array(n) { items[it].uri }
+        val uris = Array(n) { items[it].uri }
+        val mediaTypes = IntArray(n) { (items[it] as? HybridMediaItem)?.mediaType?.ordinal ?: 0 }
+        val titles = Array<String?>(n) { (items[it] as? HybridMediaItem)?.title }
+        val artists = Array<String?>(n) { (items[it] as? HybridMediaItem)?.artist }
+        val albums = Array<String?>(n) { (items[it] as? HybridMediaItem)?.album }
+        val artworkUris = Array<String?>(n) { (items[it] as? HybridMediaItem)?.artworkUri }
+        val durationHints = LongArray(n) { 0L }
+
+        coordinator.queueSet(itemIds, uris, mediaTypes, titles, artists, albums, artworkUris, durationHints, n)
+    }
+
+    override fun addToQueue(item: HybridMediaItemSpec) {
+        synchronized(_queueItemRefs) {
+            _queueItemRefs.add(item)
+        }
+        val mediaItem = item as? HybridMediaItem
+        coordinator.queueAdd(
+            itemId = item.uri, uri = item.uri,
+            mediaType = mediaItem?.mediaType?.ordinal ?: 0,
+            title = mediaItem?.title, artist = mediaItem?.artist,
+            album = mediaItem?.album, artworkUri = mediaItem?.artworkUri,
+            durationHintMs = 0
+        )
+    }
+
+    override fun insertInQueue(item: HybridMediaItemSpec, afterIndex: Double) {
+        val idx = afterIndex.toInt()
+        synchronized(_queueItemRefs) {
+            if (idx < 0 || idx >= _queueItemRefs.size) return
+            _queueItemRefs.add(idx + 1, item)
+        }
+        val mediaItem = item as? HybridMediaItem
+        coordinator.queueInsertAfter(
+            itemId = item.uri, uri = item.uri,
+            mediaType = mediaItem?.mediaType?.ordinal ?: 0,
+            title = mediaItem?.title, artist = mediaItem?.artist,
+            album = mediaItem?.album, artworkUri = mediaItem?.artworkUri,
+            durationHintMs = 0, afterIndex = idx
+        )
+    }
+
+    override fun removeFromQueue(index: Double) {
+        val idx = index.toInt()
+        synchronized(_queueItemRefs) {
+            if (idx < 0 || idx >= _queueItemRefs.size) return
+            _queueItemRefs.removeAt(idx)
+        }
+        coordinator.queueRemove(idx)
+    }
+
+    override fun moveInQueue(fromIndex: Double, toIndex: Double) {
+        val from = fromIndex.toInt()
+        val to = toIndex.toInt()
+        synchronized(_queueItemRefs) {
+            if (from < 0 || from >= _queueItemRefs.size) return
+            if (to < 0 || to >= _queueItemRefs.size) return
+            val item = _queueItemRefs.removeAt(from)
+            _queueItemRefs.add(to, item)
+        }
+        coordinator.queueMove(from, to)
+    }
+
+    override fun clearQueue() {
+        synchronized(_queueItemRefs) {
+            _queueItemRefs.clear()
+        }
+        coordinator.queueClear()
+    }
+
+    override fun skipToNext(): Promise<Unit> {
+        val newIndex = coordinator.skipNext()
+        if (newIndex < 0) {
+            callbackHandler.post {
+                for (cb in queueEndCallbacks) cb()
+            }
+            val promise = Promise<Unit>()
+            promise.safeReject(RuntimeException("Queue ended"))
+            return promise
+        }
+
+        // Update Kotlin-side current item tracking
+        synchronized(_queueItemRefs) {
+            if (newIndex < _queueItemRefs.size) {
+                _currentItem = _queueItemRefs[newIndex]
+                _currentItemSource = ItemSource.QUEUE
+            }
+        }
+
+        val promise = Promise<Unit>()
+        mainHandler.post {
+            if (released) {
+                promise.safeReject(RuntimeException("Engine released"))
+                return@post
+            }
+            rejectPendingPromises("Superseded by queue navigation")
+            loadPromise = promise
+        }
+        return promise
+    }
+
+    override fun skipToPrevious(): Promise<Unit> {
+        val newIndex = coordinator.skipPrevious()
+        if (newIndex < 0) {
+            val promise = Promise<Unit>()
+            promise.safeReject(RuntimeException("No previous item"))
+            return promise
+        }
+
+        synchronized(_queueItemRefs) {
+            if (newIndex < _queueItemRefs.size) {
+                _currentItem = _queueItemRefs[newIndex]
+                _currentItemSource = ItemSource.QUEUE
+            }
+        }
+
+        val promise = Promise<Unit>()
+        mainHandler.post {
+            if (released) {
+                promise.safeReject(RuntimeException("Engine released"))
+                return@post
+            }
+            rejectPendingPromises("Superseded by queue navigation")
+            loadPromise = promise
+        }
+        return promise
+    }
+
+    override fun skipToIndex(index: Double): Promise<Unit> {
+        val idx = index.toInt()
+        val item: HybridMediaItemSpec
+        synchronized(_queueItemRefs) {
+            if (idx < 0 || idx >= _queueItemRefs.size) {
+                val promise = Promise<Unit>()
+                promise.safeReject(RuntimeException("Index $idx out of range"))
+                return promise
+            }
+            item = _queueItemRefs[idx]
+        }
+
+        val result = coordinator.skipToIndex(idx)
+        if (result < 0) {
+            val promise = Promise<Unit>()
+            promise.safeReject(RuntimeException("Index $idx out of range"))
+            return promise
+        }
+
+        _currentItemSource = ItemSource.QUEUE
+        _currentItem = item
+
+        val promise = Promise<Unit>()
+        mainHandler.post {
+            if (released) {
+                promise.safeReject(RuntimeException("Engine released"))
+                return@post
+            }
+            rejectPendingPromises("Superseded by queue navigation")
+            loadPromise = promise
+        }
+        return promise
+    }
+
+    override val queueItems: Array<HybridMediaItemSpec>
+        get() = synchronized(_queueItemRefs) { _queueItemRefs.toTypedArray() }
+
+    override val queueIndex: Double get() = coordinator.queueGetIndex().toDouble()
+
+    override val queueCount: Double get() = coordinator.queueGetCount().toDouble()
+
+    override var repeatMode: RepeatMode
+        get() {
+            return when (coordinator.queueGetRepeat()) {
+                0 -> RepeatMode.OFF
+                1 -> RepeatMode.ONE
+                2 -> RepeatMode.ALL
+                else -> RepeatMode.OFF
+            }
+        }
+        set(value) {
+            coordinator.queueSetRepeat(value.ordinal)
+        }
+
+    override var shuffleEnabled: Boolean
+        get() = coordinator.queueGetShuffle()
+        set(value) {
+            coordinator.queueSetShuffle(value)
+        }
+
+    // MARK: - Now Playing / Remote Commands
+
+    override fun setEnabledCommands(commands: Array<RemoteCommand>) {
+        sessionAdapter.setEnabledCommands(commands.toSet())
+    }
+
+    override fun setCompactCommands(commands: Array<RemoteCommand>) {
+        // Android: Media3 manages compact view layout automatically.
+    }
+
+    override fun setSkipIntervalMs(intervalMs: Double) {
+        sessionAdapter.setSkipInterval(intervalMs)
+    }
+
+    override fun updateNowPlaying(info: NowPlayingInfo) {
+        sessionAdapter.updateNowPlayingInfo(info)
+    }
+
+    override fun overrideRemoteCommand(command: RemoteCommand) {
+        sessionAdapter.overrideCommand(command)
+    }
+
+    override fun clearRemoteCommandOverride(command: RemoteCommand) {
+        sessionAdapter.clearCommandOverride(command)
+    }
+
+    // MARK: - Imperative Preload
+
+    override fun preload(items: Array<HybridMediaItemSpec>) {
+        preloadAdapter.preloadItems(items.toList())
+    }
+
+    // MARK: - Preload Configuration
+
+    override fun setPreloadConfig(config: com.margelo.nitro.aviation.PreloadConfig) {
+        config.itemCount?.let { count ->
+            preloadAdapter.itemCount = count.toInt().coerceIn(1, 5)
+        }
+        config.ttlSeconds?.let { ttl ->
+            preloadAdapter.ttlMs = (maxOf(30.0, ttl) * 1000).toLong()
+        }
+    }
+
+    // MARK: - Buffer Configuration
+
+    override fun setBufferConfig(config: com.margelo.nitro.aviation.BufferConfig) {
+        val bufferData = ExoPlayerDecoderAdapter.BufferConfigData(
+            minBufferMs = config.minBufferMs?.toInt(),
+            maxBufferMs = config.maxBufferMs?.toInt(),
+            playBufferMs = config.playBufferMs?.toInt()
+        )
+        decoder.bufferConfig = bufferData
+    }
+
+    // MARK: - Cache Max Size
+
+    override fun setCacheMaxSize(sizeBytes: Double) {
+        cacheAdapter.setCacheMaxSize(sizeBytes.toLong())
+    }
+
+    // MARK: - Preload Enable/Disable
+
+    override fun setPreloadEnabled(enabled: Boolean) {
+        preloadAdapter.enabled = enabled
+    }
+
+    // MARK: - Cache Management
+
+    override fun clearCache(): Promise<Unit> {
+        val promise = Promise<Unit>()
+        Thread {
+            cacheAdapter.clearCache()
+            promise.safeResolve()
+        }.start()
+        return promise
+    }
+
+    override fun getCacheSize(): Double {
+        return cacheAdapter.getCacheSizeBytes().toDouble()
+    }
+
+    override fun isCached(uri: String): Boolean {
+        return cacheAdapter.isCached(uri)
+    }
+
+    override fun setCacheEnabled(enabled: Boolean) {
+        cacheAdapter.cacheEnabled = enabled
+    }
+
+    // MARK: - Audio Session
+
+    override fun setAudioSession(session: HybridAudioSessionSpec) {
+        val audioSession = session as? HybridAudioSession ?: return
+        audioSession.audioAttributes?.let { attrs ->
+            decoder.setAudioAttributes(attrs)
+        }
+    }
+
+    // MARK: - Events (callback registration)
+
+    override fun onStateChange(callback: (state: PlaybackState) -> Unit) {
+        val gen = listenerGeneration
+        val wrapped: (PlaybackState) -> Unit = { s ->
+            if (listenerGeneration == gen) callback(s)
+        }
+        mainHandler.post {
+            if (listenerGeneration == gen) stateChangeCallbacks.add(wrapped)
+        }
+    }
+
+    override fun onMediaPositionChange(callback: (position: MediaPosition) -> Unit) {
+        val gen = listenerGeneration
+        val wrapped: (MediaPosition) -> Unit = { pos ->
+            if (listenerGeneration == gen) callback(pos)
+        }
+        mainHandler.post {
+            if (listenerGeneration == gen) mediaPositionChangeCallbacks.add(wrapped)
+        }
+    }
+
+    override fun onCurrentItemChange(callback: (item: HybridMediaItemSpec?, source: ItemSource) -> Unit) {
+        val gen = listenerGeneration
+        val wrapped: (HybridMediaItemSpec?, ItemSource) -> Unit = { item, source ->
+            if (listenerGeneration == gen) callback(item, source)
+        }
+        mainHandler.post {
+            if (listenerGeneration == gen) currentItemChangeCallbacks.add(wrapped)
+        }
+    }
+
+    override fun onRemoteCommand(callback: (event: RemoteCommandEvent) -> Unit) {
+        val gen = listenerGeneration
+        val wrapped: (RemoteCommandEvent) -> Unit = { event ->
+            if (listenerGeneration == gen) callback(event)
+        }
+        mainHandler.post {
+            if (listenerGeneration == gen) remoteCommandCallbacks.add(wrapped)
+        }
+    }
+
+    override fun onError(callback: (message: String, code: String) -> Unit) {
+        val gen = listenerGeneration
+        val wrapped: (String, String) -> Unit = { msg, code ->
+            if (listenerGeneration == gen) callback(msg, code)
+        }
+        mainHandler.post {
+            if (listenerGeneration == gen) errorCallbacks.add(wrapped)
+        }
+    }
+
+    override fun onPlaybackEnded(callback: () -> Unit) {
+        val gen = listenerGeneration
+        val wrapped: () -> Unit = {
+            if (listenerGeneration == gen) callback()
+        }
+        mainHandler.post {
+            if (listenerGeneration == gen) playbackEndedCallbacks.add(wrapped)
+        }
+    }
+
+    override fun onQueueEnd(callback: () -> Unit) {
+        val gen = listenerGeneration
+        val wrapped: () -> Unit = {
+            if (listenerGeneration == gen) callback()
+        }
+        mainHandler.post {
+            if (listenerGeneration == gen) queueEndCallbacks.add(wrapped)
+        }
+    }
+
+    override fun onPlaybackMetric(callback: (PlaybackMetricEvent) -> Unit) {
+        val gen = listenerGeneration
+        val wrapped: (PlaybackMetricEvent) -> Unit = { event ->
+            if (listenerGeneration == gen) callback(event)
+        }
+        mainHandler.post {
+            if (listenerGeneration == gen) playbackMetricCallbacks.add(wrapped)
+        }
+    }
+
+    // MARK: - Public: Player access (for VideoView and ads adapters)
+
+    /** Expose the underlying ExoPlayer so VideoView can attach
+     *  and ads adapters (e.g., IMA) can integrate. */
+    val underlyingPlayer get() = decoder.exoPlayer
+
+    /** Expose the decoder adapter for ads integration (e.g., to set playerBuilderCustomizer). */
+    val decoderAdapter get() = decoder
+
+    /** Expose the coordinator for ads adapters to call
+     *  contentPauseRequested() / contentResumeRequested(). */
+    val coordinatorJNI get() = coordinator
+
+    // MARK: - Helpers
+
+    /** Convert C PlaybackState ordinal to Kotlin PlaybackState enum. */
+    private fun intToPlaybackState(value: Int): PlaybackState {
+        return PlaybackState.entries.getOrElse(value) { PlaybackState.IDLE }
+    }
+
+    private fun fireCurrentItemChangeCallbacks() {
+        if (currentItemChangeCallbacks.isNotEmpty()) {
+            val item = _currentItem
+            val source = _currentItemSource
+            callbackHandler.post {
+                for (cb in currentItemChangeCallbacks) cb(item, source)
+            }
+        }
+    }
+
+    private fun rejectPendingPromises(reason: String) {
+        val error = RuntimeException(reason)
+        loadPromise?.safeReject(error)
+        loadPromise = null
+        playPromise?.safeReject(error)
+        playPromise = null
+        seekPromise?.safeResolve()
+        seekPromise = null
+    }
+
+    private fun clearAllCallbacks() {
+        stateChangeCallbacks.clear()
+        mediaPositionChangeCallbacks.clear()
+        currentItemChangeCallbacks.clear()
+        remoteCommandCallbacks.clear()
+        errorCallbacks.clear()
+        playbackEndedCallbacks.clear()
+        queueEndCallbacks.clear()
+        playbackMetricCallbacks.clear()
+    }
+
+    // MARK: - Preload helpers
+
+    /**
+     * Resolve upcoming N items from the queue for preloading.
+     * Uses simple index+1..N, consistent with DRM pre-acquisition pattern.
+     */
+    private fun resolveUpcomingItems(count: Int): List<HybridMediaItemSpec> {
+        val items = mutableListOf<HybridMediaItemSpec>()
+        val currentIdx = coordinator.queueGetIndex()
+        synchronized(_queueItemRefs) {
+            for (i in 1..count) {
+                val idx = currentIdx + i
+                if (idx >= 0 && idx < _queueItemRefs.size) {
+                    items.add(_queueItemRefs[idx])
+                }
+            }
+        }
+        return items
+    }
+
+    // MARK: - Queue auto-advance (delegated to C coordinator)
+
+    private fun handleQueueAutoAdvance() {
+        coordinator.queueAutoAdvance()
+        // After auto-advance, update Kotlin-side current item tracking
+        val newIndex = coordinator.queueGetIndex()
+        if (newIndex >= 0) {
+            synchronized(_queueItemRefs) {
+                if (newIndex < _queueItemRefs.size) {
+                    _currentItem = _queueItemRefs[newIndex]
+                    _currentItemSource = ItemSource.QUEUE
+                }
+            }
+        }
+    }
+
+    // MARK: - Session lazy attach
+
+    private fun ensureSessionAttached() {
+        if (sessionAttached) return
+        val exoPlayer = decoder.exoPlayer ?: return
+        sessionAttached = true
+
+        sessionAdapter.attach(
+            exoPlayer = exoPlayer,
+            defaultPlayAction = { try { play() } catch (_: Exception) {} },
+            defaultPauseAction = { try { pause() } catch (_: Exception) {} },
+            defaultStopAction = { try { stop() } catch (_: Exception) {} },
+            defaultNextAction = { try { skipToNext() } catch (_: Exception) {} },
+            defaultPreviousAction = { try { skipToPrevious() } catch (_: Exception) {} },
+            defaultSeekAction = { posMs -> try { seekTo(posMs.toDouble()) } catch (_: Exception) {} },
+        )
+    }
+
+    // MARK: - Remote command default actions
+
+    private fun executeDefaultRemoteAction(command: RemoteCommand, positionMs: Double?, intervalMs: Double?) {
+        when (command) {
+            RemoteCommand.PLAY -> try { play() } catch (_: Exception) {}
+            RemoteCommand.PAUSE -> try { pause() } catch (_: Exception) {}
+            RemoteCommand.STOP -> try { stop() } catch (_: Exception) {}
+            RemoteCommand.TOGGLEPLAYPAUSE -> {
+                if (isPlaying) try { pause() } catch (_: Exception) {}
+                else try { play() } catch (_: Exception) {}
+            }
+            RemoteCommand.NEXTTRACK -> try { skipToNext() } catch (_: Exception) {}
+            RemoteCommand.PREVIOUSTRACK -> try { skipToPrevious() } catch (_: Exception) {}
+            RemoteCommand.SKIPFORWARD -> {
+                val interval = (intervalMs ?: 15000.0)
+                val newPos = minOf(mediaPosition.currentMs + interval, mediaPosition.durationMs)
+                if (newPos.isFinite()) try { seekTo(newPos) } catch (_: Exception) {}
+            }
+            RemoteCommand.SKIPBACKWARD -> {
+                val interval = (intervalMs ?: 15000.0)
+                val newPos = maxOf(mediaPosition.currentMs - interval, 0.0)
+                try { seekTo(newPos) } catch (_: Exception) {}
+            }
+            RemoteCommand.SEEKTO -> {
+                positionMs?.let { try { seekTo(it) } catch (_: Exception) {} }
+            }
+        }
+    }
+
+    // C enum ordinal constants are in the companion object above
+}

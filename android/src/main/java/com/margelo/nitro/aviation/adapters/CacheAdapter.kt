@@ -1,0 +1,176 @@
+package com.margelo.nitro.aviation.adapters
+
+import android.content.Context
+import android.util.Log
+import androidx.annotation.OptIn
+import com.margelo.nitro.aviation.BuildConfig
+import androidx.media3.common.C
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.database.StandaloneDatabaseProvider
+import com.margelo.nitro.aviation.pipeline.CommandInterceptor
+import com.margelo.nitro.aviation.pipeline.LoadContext
+import okhttp3.OkHttpClient
+import java.io.File
+
+private const val TAG = "Aviation.Cache"
+
+/**
+ * CacheAdapter — Transparent disk caching for media using Media3 SimpleCache.
+ *
+ * The SimpleCache instance is a companion-object singleton that survives
+ * individual engine lifecycle and React Native hot reloads. Two SimpleCache
+ * instances pointing at the same directory will crash, so the singleton
+ * pattern is critical.
+ *
+ * This adapter creates a CacheDataSource.Factory that wraps an upstream
+ * DataSource.Factory (typically OkHttpDataSource.Factory). The cache
+ * intercepts reads: on cache hit it serves from disk, on miss it fetches
+ * from upstream and writes to disk for next time.
+ *
+ * Architecture:
+ *   CacheAdapter is a CommandInterceptor in the pipeline chain.
+ *   During intercept(), it checks the disk cache, emits CACHE_HIT/MISS
+ *   events through the C event bus, and sets ctx.dataSourceFactory for
+ *   the terminal closure to pass to the decoder.
+ */
+@OptIn(UnstableApi::class)
+class CacheAdapter(context: Context, private val okHttpClient: OkHttpClient) : CommandInterceptor {
+
+    @Volatile
+    var cacheEnabled: Boolean = true
+
+    /** Callback for emitting cache events through C event bus. Set by bridge. */
+    var cacheEventEmitter: ((type: Int, uri: String, bytes: Long) -> Unit)? = null
+
+    companion object {
+        private const val CACHE_DIR_NAME = "aviation_media_cache"
+        private const val DEFAULT_MAX_SIZE_BYTES = 256L * 1024 * 1024 // 256MB
+        private const val EVT_CACHE_HIT = 22  // AVIATION_EVT_CACHE_HIT
+        private const val EVT_CACHE_MISS = 23 // AVIATION_EVT_CACHE_MISS
+
+        @Volatile
+        private var simpleCache: SimpleCache? = null
+        private val lock = Any()
+
+        /**
+         * Get or create the SimpleCache singleton.
+         * Thread-safe via double-checked locking.
+         */
+        fun getCache(context: Context, maxSizeBytes: Long = DEFAULT_MAX_SIZE_BYTES): SimpleCache {
+            return simpleCache ?: synchronized(lock) {
+                simpleCache ?: try {
+                    val cacheDir = File(context.cacheDir, CACHE_DIR_NAME)
+                    val evictor = LeastRecentlyUsedCacheEvictor(maxSizeBytes)
+                    val dbProvider = StandaloneDatabaseProvider(context)
+                    SimpleCache(cacheDir, evictor, dbProvider).also {
+                        simpleCache = it
+                        if (BuildConfig.DEBUG) Log.d(TAG, "SimpleCache created: dir=${cacheDir.absolutePath}, maxSize=${maxSizeBytes / 1024 / 1024}MB")
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to create SimpleCache, falling back to no-cache: ${e.message}")
+                    throw e
+                }
+            }
+        }
+    }
+
+    // Instance cache reference — initialized from singleton
+    val cache: SimpleCache = getCache(context)
+
+    // MARK: - CommandInterceptor
+
+    override fun intercept(uri: String, mediaType: Int, context: LoadContext, next: () -> Unit) {
+        // Skip entirely if caching disabled — no events
+        if (!cacheEnabled) { next(); return }
+
+        // Skip DRM and live content — by-design exclusions, not misses
+        if (context.hasDrm || context.isLive) { next(); return }
+
+        // Check if content is cached
+        val contentUri = context.uri
+        val isCached = cache.isCached(contentUri, 0, C.LENGTH_UNSET.toLong())
+
+        if (isCached) {
+            context.cacheHit = true
+            val cachedBytes = cache.getCachedBytes(contentUri, 0, C.LENGTH_UNSET.toLong())
+            cacheEventEmitter?.invoke(EVT_CACHE_HIT, contentUri, cachedBytes)
+        } else {
+            cacheEventEmitter?.invoke(EVT_CACHE_MISS, contentUri, 0)
+        }
+
+        // Create cache-aware upstream with per-request headers, wrap with cache factory
+        val upstream = OkHttpDataSource.Factory(okHttpClient)
+        context.nativeItem?.headers?.takeIf { it.isNotEmpty() }?.let {
+            upstream.setDefaultRequestProperties(it)
+        }
+        context.dataSourceFactory = createCacheDataSourceFactory(upstream)
+
+        next()
+    }
+
+    // MARK: - Cache queries
+
+    /** Check if a URI has any cached content. */
+    fun isCached(uri: String): Boolean = cache.isCached(uri, 0, C.LENGTH_UNSET.toLong())
+
+    /**
+     * Create a CacheDataSource.Factory that wraps the given upstream factory.
+     *
+     * Flags:
+     * - FLAG_IGNORE_CACHE_ON_ERROR: falls back to network if cache read fails
+     * - FLAG_IGNORE_CACHE_FOR_UNSET_LENGTH_REQUESTS: skips caching for
+     *   unknown-length requests (defense-in-depth for live streams)
+     */
+    fun createCacheDataSourceFactory(upstream: DataSource.Factory): CacheDataSource.Factory {
+        return CacheDataSource.Factory()
+            .setCache(cache)
+            .setUpstreamDataSourceFactory(upstream)
+            .setFlags(
+                CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR
+                    or CacheDataSource.FLAG_IGNORE_CACHE_FOR_UNSET_LENGTH_REQUESTS
+            )
+    }
+
+    /**
+     * Update max cache size. Evicts oldest entries if over limit.
+     * Note: SimpleCache evictor size is set at creation. This
+     * performs manual eviction for the new limit. Full resize
+     * takes effect on next app launch when SimpleCache is recreated.
+     */
+    fun setCacheMaxSize(sizeBytes: Long) {
+        val currentSize = cache.cacheSpace
+        if (currentSize > sizeBytes) {
+            val keys = cache.keys.toList()
+            var remaining = currentSize
+            for (key in keys) {
+                if (remaining <= sizeBytes) break
+                val spans = cache.getCachedSpans(key)
+                for (span in spans) {
+                    remaining -= span.length
+                    cache.removeSpan(span)
+                    if (remaining <= sizeBytes) break
+                }
+            }
+        }
+    }
+
+    /** Current cache size in bytes. */
+    fun getCacheSizeBytes(): Long = cache.cacheSpace
+
+    /** Clear all cached content. */
+    fun clearCache() {
+        try {
+            for (key in cache.keys) {
+                cache.removeResource(key)
+            }
+            if (BuildConfig.DEBUG) Log.d(TAG, "Cache cleared")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to clear cache: ${e.message}")
+        }
+    }
+}

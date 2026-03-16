@@ -1,0 +1,17 @@
+{
+  "cxxNamespace": ["aviation", "ima"],
+  "ios": {
+    "iosModuleName": "AviationIMA"
+  },
+  "android": {
+    "androidNamespace": ["aviation", "ima"],
+    "androidCxxLibName": "AviationIMA"
+  },
+  "autolinking": {
+    "IMAdsControllerFactory": {
+      "swift": "HybridIMAdsControllerFactory",
+      "kotlin": "bridge/HybridIMAdsControllerFactory"
+    }
+  },
+  "ignorePaths": ["node_modules"]
+}

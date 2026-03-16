@@ -1,0 +1,4 @@
+--swiftversion 5.9
+--exclude nitrogen
+--exclude Pods
+--exclude build

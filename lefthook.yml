@@ -1,0 +1,23 @@
+pre-commit:
+  parallel: true
+  commands:
+    lint:
+      glob: '*.{js,ts,jsx,tsx}'
+      run: npx eslint {staged_files} --max-warnings 0
+
+    types:
+      glob: '*.{js,ts,jsx,tsx}'
+      run: npx tsc
+
+    swift-format:
+      glob: '*.swift'
+      run: swiftformat --lint {staged_files}
+
+    c-format:
+      glob: '*.{c,h}'
+      run: clang-format --dry-run -Werror {staged_files}
+commit-msg:
+  parallel: true
+  commands:
+    commitlint:
+      run: npx commitlint --edit

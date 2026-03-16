@@ -1,0 +1,41 @@
+{
+  "name": "@aviation/ima-ads",
+  "version": "0.1.0",
+  "description": "Google IMA ads plugin for react-native-aviation",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "files": [
+    "src",
+    "android",
+    "ios",
+    "nitrogen",
+    "nitro.json",
+    "*.podspec",
+    "!ios/build",
+    "!android/build",
+    "!**/__tests__",
+    "!**/__fixtures__",
+    "!**/__mocks__",
+    "!**/.*"
+  ],
+  "scripts": {
+    "nitrogen": "nitrogen",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "react-native",
+    "ima",
+    "ads",
+    "aviation"
+  ],
+  "license": "MIT",
+  "peerDependencies": {
+    "react": "*",
+    "react-native": "*",
+    "react-native-aviation": ">=0.1.0",
+    "react-native-nitro-modules": ">=0.33.9"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.2"
+  }
+}

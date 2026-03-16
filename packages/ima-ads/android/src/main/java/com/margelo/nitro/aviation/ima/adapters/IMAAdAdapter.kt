@@ -1,0 +1,532 @@
+package com.margelo.nitro.aviation.ima.adapters
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.ViewGroup
+import com.margelo.nitro.aviation.BuildConfig
+import androidx.annotation.OptIn
+import androidx.media3.common.AdViewProvider
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.ima.ImaAdsLoader
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import com.margelo.nitro.aviation.adapters.ExoPlayerDecoderAdapter
+import com.margelo.nitro.aviation.bridge.PlaybackCoordinatorJNI
+
+private const val TAG = "Aviation.IMA"
+
+/**
+ * IMAAdAdapter — Core Android Google IMA integration using media3-exoplayer-ima.
+ *
+ * This adapter uses the official Media3 IMA extension (ImaAdsLoader) which
+ * deeply integrates with ExoPlayer's MediaSourceFactory pipeline. Unlike the
+ * standalone IMA SDK, Media3 IMA handles:
+ *   - Ad/content transitions via ExoPlayer's internal ad scheduling
+ *   - Content position tracking (no manual playhead tracking needed)
+ *   - Seamless seek behavior during ad breaks
+ *
+ * Architecture (sidecar pattern):
+ *   The adapter injects ImaAdsLoader into ExoPlayer's build pipeline via
+ *   the playerBuilderCustomizer hook on ExoPlayerDecoderAdapter. When an ad
+ *   break starts, Media3 IMA internally pauses content. The adapter observes
+ *   Player.Listener events and calls coordinator.contentPauseRequested() /
+ *   contentResumeRequested() to keep the C++ state machine in sync.
+ *
+ * Threading:
+ *   All ExoPlayer and IMA operations happen on the main looper.
+ *   Event callbacks are dispatched on the main thread.
+ */
+@OptIn(UnstableApi::class)
+class IMAAdAdapter(private val context: Context) {
+
+    // MARK: - Dependencies
+
+    private var coordinator: PlaybackCoordinatorJNI? = null
+    private var decoderAdapter: ExoPlayerDecoderAdapter? = null
+    private var adViewProvider: AdViewProvider? = null
+
+    // MARK: - IMA SDK objects
+
+    private var imaAdsLoader: ImaAdsLoader? = null
+
+    // MARK: - Configuration
+
+    private var adTagUrl: String? = null
+    private var language: String? = null
+    private var enablePreroll: Boolean = true
+    private var enablePostroll: Boolean = true
+
+    // MARK: - Cue points
+
+    private data class CuePointEntry(val timeMs: Double, val adTagUrl: String)
+    private val cuePoints = mutableListOf<CuePointEntry>()
+    private val firedCuePointTimes = mutableSetOf<Double>()
+
+    // MARK: - State
+
+    @Volatile var isPlayingAd: Boolean = false
+        private set
+    @Volatile var currentAdBreakInfo: AdBreakInfoSnapshot? = null
+        private set
+    @Volatile var currentAdInfo: AdInfoSnapshot? = null
+        private set
+
+    data class AdBreakInfoSnapshot(
+        var breakIndex: Int = 0,
+        var breakTimeMs: Double = 0.0,
+        var totalAdsInBreak: Int = 0
+    )
+
+    data class AdInfoSnapshot(
+        var adId: String = "",
+        var title: String = "",
+        var durationMs: Double = 0.0,
+        var currentMs: Double = 0.0,
+        var adIndexInBreak: Int = 0,
+        var totalAdsInBreak: Int = 0,
+        var isSkippable: Boolean = false,
+        var skipOffsetMs: Double = 0.0
+    )
+
+    private var adBreakCount: Int = 0
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // MARK: - Progress timer
+
+    private var progressRunnable: Runnable? = null
+
+    // MARK: - Callbacks
+
+    var onAdBreakStarted: ((AdBreakInfoSnapshot) -> Unit)? = null
+    var onAdBreakEnded: ((AdBreakInfoSnapshot) -> Unit)? = null
+    var onAdStarted: ((AdInfoSnapshot) -> Unit)? = null
+    var onAdCompleted: ((AdInfoSnapshot) -> Unit)? = null
+    var onAdProgress: ((AdInfoSnapshot) -> Unit)? = null
+    var onAdSkipped: ((AdInfoSnapshot) -> Unit)? = null
+    var onAdTapped: ((AdInfoSnapshot) -> Unit)? = null
+    var onAdError: ((String) -> Unit)? = null
+    var onAllAdsCompleted: (() -> Unit)? = null
+
+    // MARK: - Player listener for ad state tracking
+
+    private val playerListener = object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            val player = decoderAdapter?.exoPlayer ?: return
+            updateAdState(player)
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            val player = decoderAdapter?.exoPlayer ?: return
+            updateAdState(player)
+        }
+
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int
+        ) {
+            val player = decoderAdapter?.exoPlayer ?: return
+
+            // Detect ad break transitions via period changes
+            if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION ||
+                reason == Player.DISCONTINUITY_REASON_SEEK) {
+                updateAdState(player)
+            }
+        }
+    }
+
+    // MARK: - Configuration
+
+    /**
+     * Configure the adapter. Must be called before the first loadAndPlay.
+     *
+     * This sets the playerBuilderCustomizer on the decoder adapter to inject
+     * ImaAdsLoader into the ExoPlayer build pipeline.
+     */
+    fun configure(
+        coordinator: PlaybackCoordinatorJNI,
+        decoderAdapter: ExoPlayerDecoderAdapter,
+        adViewProvider: AdViewProvider
+    ) {
+        this.coordinator = coordinator
+        this.decoderAdapter = decoderAdapter
+        this.adViewProvider = adViewProvider
+
+        // Create ImaAdsLoader
+        val loader = ImaAdsLoader.Builder(context)
+            .setAdEventListener { adEvent ->
+                handleAdEvent(adEvent)
+            }
+            .setAdErrorListener { adErrorEvent ->
+                val message = adErrorEvent.error?.message ?: "Unknown IMA error"
+                Log.e(TAG, "Ad error: $message")
+                isPlayingAd = false
+                stopProgressTimer()
+                onAdError?.invoke(message)
+                emitAdDomainEvent(AdEventTypes.EVT_AD_ERROR, errorMessage = message)
+                coordinator.contentResumeRequested()
+            }
+            .build()
+
+        imaAdsLoader = loader
+
+        // Set the player builder customizer to inject IMA into the ExoPlayer pipeline.
+        // The ExoPlayer builder will apply this before .build() is called.
+        decoderAdapter.playerBuilderCustomizer = { builder ->
+            val mediaSourceFactory = DefaultMediaSourceFactory(context)
+                .setLocalAdInsertionComponents({ loader }, adViewProvider)
+            builder.setMediaSourceFactory(mediaSourceFactory)
+        }
+
+        // Attach player listener once player is ready
+        mainHandler.post {
+            attachPlayerListenerWhenReady(0)
+        }
+    }
+
+    fun setAdTagUrl(url: String) {
+        this.adTagUrl = url
+    }
+
+    fun setConfig(
+        adTagUrl: String?,
+        enablePreroll: Boolean,
+        enablePostroll: Boolean,
+        language: String?,
+    ) {
+        this.adTagUrl = adTagUrl
+        this.enablePreroll = enablePreroll
+        this.enablePostroll = enablePostroll
+        this.language = language
+    }
+
+    // MARK: - Cue Points
+
+    fun addCuePoint(timeMs: Double, adTagUrl: String) {
+        cuePoints.add(CuePointEntry(timeMs, adTagUrl))
+    }
+
+    fun removeCuePoint(timeMs: Double) {
+        cuePoints.removeAll { it.timeMs == timeMs }
+        firedCuePointTimes.remove(timeMs)
+    }
+
+    fun clearCuePoints() {
+        cuePoints.clear()
+        firedCuePointTimes.clear()
+    }
+
+    // MARK: - Ad Request
+
+    /**
+     * Build a MediaItem with ads configuration for the given content URI.
+     *
+     * With media3-exoplayer-ima, ads are attached to the MediaItem itself
+     * via AdsConfiguration. When ExoPlayer prepares this item, it automatically
+     * triggers the ImaAdsLoader to request ads.
+     *
+     * Returns a MediaItem with the ad tag URL, or null if no ad tag is configured.
+     */
+    fun buildAdMediaItem(contentUri: String): MediaItem? {
+        val tagUrl = adTagUrl ?: return null
+
+        return MediaItem.Builder()
+            .setUri(contentUri)
+            .setAdsConfiguration(
+                MediaItem.AdsConfiguration.Builder(android.net.Uri.parse(tagUrl)).build()
+            )
+            .build()
+    }
+
+    // MARK: - Manual Control
+
+    fun skipAd() {
+        // Media3 IMA handles skip internally via the ad UI overlay.
+        // This is a no-op; the skip button in IMA's UI does the work.
+        if (BuildConfig.DEBUG) Log.d(TAG, "skipAd() — handled by IMA UI overlay")
+    }
+
+    fun pauseAd() {
+        // On Android with Media3 IMA extension, the ExoPlayer controls
+        // both content and ad playback. Pausing the player pauses the ad.
+        if (BuildConfig.DEBUG) Log.d(TAG, "pauseAd()")
+        decoderAdapter?.exoPlayer?.pause()
+    }
+
+    fun resumeAd() {
+        // Resume the player which resumes the current ad.
+        if (BuildConfig.DEBUG) Log.d(TAG, "resumeAd()")
+        decoderAdapter?.exoPlayer?.play()
+    }
+
+    fun requestAd(adTagUrl: String) {
+        // For manual mid-roll requests, we need to set the tag and
+        // let the next content load include the ad configuration.
+        this.adTagUrl = adTagUrl
+        if (BuildConfig.DEBUG) Log.d(TAG, "requestAd: $adTagUrl — will take effect on next content load")
+    }
+
+    // MARK: - Lifecycle
+
+    fun release() {
+        stopProgressTimer()
+
+        mainHandler.post {
+            decoderAdapter?.exoPlayer?.removeListener(playerListener)
+        }
+
+        imaAdsLoader?.release()
+        imaAdsLoader = null
+
+        coordinator = null
+        decoderAdapter = null
+        adViewProvider = null
+
+        isPlayingAd = false
+        currentAdBreakInfo = null
+        currentAdInfo = null
+        adBreakCount = 0
+        cuePoints.clear()
+        firedCuePointTimes.clear()
+    }
+
+    // MARK: - Private: Player listener attachment
+
+    private fun attachPlayerListenerWhenReady(attempt: Int) {
+        val player = decoderAdapter?.exoPlayer
+        if (player != null) {
+            player.addListener(playerListener)
+            // Also set the ImaAdsLoader player
+            imaAdsLoader?.setPlayer(player)
+            if (BuildConfig.DEBUG) Log.d(TAG, "Player listener attached, attempt=$attempt")
+        } else if (attempt < 20) {
+            mainHandler.postDelayed({ attachPlayerListenerWhenReady(attempt + 1) }, 100)
+        } else {
+            Log.e(TAG, "Failed to attach player listener after $attempt attempts")
+        }
+    }
+
+    // MARK: - Event-Driven Ad Requests
+
+    /**
+     * Called when EVT_CURRENT_ITEM_CHANGED fires.
+     * Requests ads if an ad tag URL is configured (per user decision: only when configured).
+     */
+    fun onCurrentItemChanged() {
+        val tagUrl = adTagUrl
+        if (tagUrl.isNullOrEmpty()) {
+            if (BuildConfig.DEBUG) Log.d(TAG, "No ad tag URL configured — skipping ad request on item change")
+            return
+        }
+        if (BuildConfig.DEBUG) Log.d(TAG, "Item changed with ad tag configured — content will include ad configuration")
+        // On Android with Media3 IMA, ads are attached to the MediaItem via AdsConfiguration.
+        // The existing buildAdMediaItem() path handles this. The ImaAdsLoader triggers
+        // ad requests automatically when ExoPlayer prepares a MediaItem with AdsConfiguration.
+        // No explicit requestAds() call needed — Media3 IMA handles this internally.
+    }
+
+    // MARK: - Domain Event Emission
+
+    // Ad event type constants from aviation_types.h
+    private object AdEventTypes {
+        const val EVT_AD_BREAK_STARTED = 12
+        const val EVT_AD_BREAK_ENDED = 13
+        const val EVT_AD_STARTED = 14
+        const val EVT_AD_COMPLETED = 15
+        const val EVT_AD_PROGRESS = 16
+        const val EVT_AD_SKIPPED = 17
+        const val EVT_AD_TAPPED = 18
+        const val EVT_AD_ERROR = 19
+        const val EVT_AD_BUFFERING = 20
+        const val EVT_ALL_ADS_COMPLETED = 21
+    }
+
+    private fun emitAdDomainEvent(
+        type: Int,
+        breakInfo: AdBreakInfoSnapshot? = null,
+        adInfo: AdInfoSnapshot? = null,
+        errorMessage: String? = null
+    ) {
+        coordinator?.emitDomainAdEvent(
+            type = type,
+            breakIndex = breakInfo?.breakIndex ?: 0,
+            breakTimeMs = breakInfo?.breakTimeMs ?: 0.0,
+            totalAdsInBreak = breakInfo?.totalAdsInBreak ?: 0,
+            adId = adInfo?.adId,
+            title = adInfo?.title,
+            durationMs = adInfo?.durationMs ?: 0.0,
+            currentMs = adInfo?.currentMs ?: 0.0,
+            adIndexInBreak = adInfo?.adIndexInBreak ?: 0,
+            adTotalAdsInBreak = adInfo?.totalAdsInBreak ?: 0,
+            isSkippable = adInfo?.isSkippable ?: false,
+            skipOffsetMs = adInfo?.skipOffsetMs ?: 0.0,
+            errorMessage = errorMessage
+        )
+    }
+
+    // MARK: - Private: Ad event handling
+
+    private fun handleAdEvent(adEvent: com.google.ads.interactivemedia.v3.api.AdEvent) {
+        if (BuildConfig.DEBUG) Log.d(TAG, "Ad event: ${adEvent.type}")
+
+        when (adEvent.type) {
+            com.google.ads.interactivemedia.v3.api.AdEvent.AdEventType.LOADED -> {
+                // Ad loaded, playback will start automatically
+            }
+
+            com.google.ads.interactivemedia.v3.api.AdEvent.AdEventType.STARTED -> {
+                isPlayingAd = true
+                coordinator?.contentPauseRequested()
+
+                val ad = adEvent.ad
+                if (ad != null) {
+                    val breakInfo = AdBreakInfoSnapshot(
+                        breakIndex = adBreakCount,
+                        breakTimeMs = ad.adPodInfo?.timeOffset?.times(1000.0) ?: 0.0,
+                        totalAdsInBreak = ad.adPodInfo?.totalAds ?: 1
+                    )
+                    currentAdBreakInfo = breakInfo
+
+                    // Fire ad break started for the first ad in the pod
+                    if ((ad.adPodInfo?.adPosition ?: 1) == 1) {
+                        onAdBreakStarted?.invoke(breakInfo)
+                        emitAdDomainEvent(AdEventTypes.EVT_AD_BREAK_STARTED, breakInfo = breakInfo)
+                    }
+
+                    val adInfo = AdInfoSnapshot(
+                        adId = ad.adId ?: "",
+                        title = ad.title ?: "",
+                        durationMs = ad.duration * 1000.0,
+                        currentMs = 0.0,
+                        adIndexInBreak = (ad.adPodInfo?.adPosition ?: 1) - 1,
+                        totalAdsInBreak = ad.adPodInfo?.totalAds ?: 1,
+                        isSkippable = ad.isSkippable,
+                        skipOffsetMs = ad.skipTimeOffset * 1000.0
+                    )
+                    currentAdInfo = adInfo
+                    onAdStarted?.invoke(adInfo)
+                    emitAdDomainEvent(AdEventTypes.EVT_AD_STARTED, breakInfo = breakInfo, adInfo = adInfo)
+                }
+
+                startProgressTimer()
+            }
+
+            com.google.ads.interactivemedia.v3.api.AdEvent.AdEventType.COMPLETED -> {
+                stopProgressTimer()
+
+                currentAdInfo?.let { info ->
+                    val completedInfo = info.copy(currentMs = info.durationMs)
+                    onAdCompleted?.invoke(completedInfo)
+                    emitAdDomainEvent(AdEventTypes.EVT_AD_COMPLETED, breakInfo = currentAdBreakInfo, adInfo = completedInfo)
+                }
+                currentAdInfo = null
+            }
+
+            com.google.ads.interactivemedia.v3.api.AdEvent.AdEventType.AD_BREAK_ENDED -> {
+                isPlayingAd = false
+                stopProgressTimer()
+
+                currentAdBreakInfo?.let { breakInfo ->
+                    onAdBreakEnded?.invoke(breakInfo)
+                    emitAdDomainEvent(AdEventTypes.EVT_AD_BREAK_ENDED, breakInfo = breakInfo)
+                    adBreakCount++
+                }
+
+                currentAdBreakInfo = null
+                currentAdInfo = null
+
+                coordinator?.contentResumeRequested()
+            }
+
+            com.google.ads.interactivemedia.v3.api.AdEvent.AdEventType.SKIPPED -> {
+                stopProgressTimer()
+                currentAdInfo?.let {
+                    onAdSkipped?.invoke(it)
+                    emitAdDomainEvent(AdEventTypes.EVT_AD_SKIPPED, breakInfo = currentAdBreakInfo, adInfo = it)
+                }
+            }
+
+            com.google.ads.interactivemedia.v3.api.AdEvent.AdEventType.CLICKED -> {
+                currentAdInfo?.let {
+                    onAdTapped?.invoke(it)
+                    emitAdDomainEvent(AdEventTypes.EVT_AD_TAPPED, breakInfo = currentAdBreakInfo, adInfo = it)
+                }
+            }
+
+            com.google.ads.interactivemedia.v3.api.AdEvent.AdEventType.ALL_ADS_COMPLETED -> {
+                isPlayingAd = false
+                stopProgressTimer()
+                onAllAdsCompleted?.invoke()
+                emitAdDomainEvent(AdEventTypes.EVT_ALL_ADS_COMPLETED)
+            }
+
+            com.google.ads.interactivemedia.v3.api.AdEvent.AdEventType.AD_PROGRESS -> {
+                val ad = adEvent.ad ?: return
+                val adData = adEvent.adData ?: return
+                val currentTime = adData["currentTime"]?.toDoubleOrNull() ?: return
+                val duration = adData["duration"]?.toDoubleOrNull() ?: ad.duration
+
+                currentAdInfo?.let { info ->
+                    val updatedInfo = info.copy(
+                        currentMs = currentTime * 1000.0,
+                        durationMs = duration * 1000.0
+                    )
+                    currentAdInfo = updatedInfo
+                    onAdProgress?.invoke(updatedInfo)
+                    emitAdDomainEvent(AdEventTypes.EVT_AD_PROGRESS, breakInfo = currentAdBreakInfo, adInfo = updatedInfo)
+                }
+            }
+
+            else -> {
+                // Other events we don't need to handle
+            }
+        }
+    }
+
+    // MARK: - Private: Ad state tracking
+
+    private fun updateAdState(player: ExoPlayer) {
+        val wasPlayingAd = isPlayingAd
+        val nowPlayingAd = player.isPlayingAd
+
+        if (nowPlayingAd && !wasPlayingAd) {
+            // Entered ad break
+            isPlayingAd = true
+        } else if (!nowPlayingAd && wasPlayingAd) {
+            // Exited ad break
+            isPlayingAd = false
+        }
+    }
+
+    // MARK: - Private: Progress timer
+
+    private fun startProgressTimer() {
+        stopProgressTimer()
+        val runnable = object : Runnable {
+            override fun run() {
+                if (!isPlayingAd) return
+                val player = decoderAdapter?.exoPlayer ?: return
+
+                currentAdInfo?.let { info ->
+                    val currentPos = player.currentPosition.toDouble()
+                    val updatedInfo = info.copy(currentMs = currentPos)
+                    currentAdInfo = updatedInfo
+                    onAdProgress?.invoke(updatedInfo)
+                }
+
+                mainHandler.postDelayed(this, 250)
+            }
+        }
+        progressRunnable = runnable
+        mainHandler.postDelayed(runnable, 250)
+    }
+
+    private fun stopProgressTimer() {
+        progressRunnable?.let { mainHandler.removeCallbacks(it) }
+        progressRunnable = null
+    }
+}
