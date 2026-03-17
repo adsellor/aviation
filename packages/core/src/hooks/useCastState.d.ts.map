@@ -1,0 +1,1 @@
+{"version":3,"file":"useCastState.d.ts","sourceRoot":"","sources":["useCastState.ts"],"names":[],"mappings":"AAEA,OAAO,KAAK,EAAE,SAAS,EAAE,UAAU,EAAE,MAAM,sBAAsB,CAAC;AAElE,MAAM,WAAW,aAAa;IAC5B,qCAAqC;IACrC,KAAK,EAAE,SAAS,CAAC;IACjB,qCAAqC;IACrC,MAAM,EAAE,UAAU,GAAG,SAAS,CAAC;IAC/B,+DAA+D;IAC/D,WAAW,EAAE,OAAO,CAAC;CACtB;AAED;;;;;;;;;;;;;GAaG;AACH,wBAAgB,YAAY,IAAI,aAAa,CAO5C"}

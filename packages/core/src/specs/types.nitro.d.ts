@@ -1,0 +1,283 @@
+/**
+ * PlaybackState — Domain-level state of the playback engine.
+ *
+ * Maps 1:1 to the C++ PlaybackState enum. This is the engine's own
+ * state, not the underlying decoder's state.
+ *
+ * 'buffering' means "was playing, now rebuffering" — distinct from
+ * the initial loading state.
+ */
+export type PlaybackState = 'idle' | 'loading' | 'ready' | 'playing' | 'paused' | 'buffering' | 'stopped' | 'error';
+/**
+ * MediaType — Classifies media content by type and delivery method.
+ *
+ * Used by adapters to configure platform-specific behavior
+ * (e.g., audio-only rendering, video surface setup, live buffering).
+ */
+export type MediaType = 'audioOnDemand' | 'videoOnDemand' | 'audioLive' | 'videoLive';
+/**
+ * ItemSource — How the current media item was loaded.
+ *
+ * Tracks the origin of the current item so consumers (UI, analytics)
+ * can react appropriately.
+ */
+export type ItemSource = 'queue' | 'direct' | 'external' | 'none';
+export type RepeatMode = 'off' | 'one' | 'all';
+export type AudioSessionCategory = 'ambient' | 'soloAmbient' | 'playback' | 'playAndRecord';
+export type AudioSessionMode = 'default' | 'moviePlayback' | 'spokenAudio' | 'voiceChat' | 'videoChat';
+export type DrmType = 'fairplay' | 'widevine' | 'clearkey';
+export type ResizeMode = 'contain' | 'cover' | 'stretch';
+export type SurfaceType = 'surfaceView' | 'textureView';
+export type RemoteCommand = 'play' | 'pause' | 'stop' | 'nextTrack' | 'previousTrack' | 'skipForward' | 'skipBackward' | 'seekTo' | 'togglePlayPause';
+export type RouteChangeReason = 'newDeviceAvailable' | 'oldDeviceUnavailable' | 'categoryChange' | 'override' | 'unknown';
+export interface AudioSessionConfig {
+    category: AudioSessionCategory;
+    mode?: AudioSessionMode;
+    mixWithOthers?: boolean;
+    duckOthers?: boolean;
+    allowBluetooth?: boolean;
+    allowAirPlay?: boolean;
+}
+export interface MediaItemConfig {
+    uri: string;
+    mediaType?: MediaType;
+    mimeType?: string;
+    title?: string;
+    artist?: string;
+    album?: string;
+    artworkUri?: string;
+    duration?: number;
+    headers?: Record<string, string>;
+    drmType?: DrmType;
+    drmLicenseUri?: string;
+    drmHeaders?: Record<string, string>;
+    startPositionMs?: number;
+    endPositionMs?: number;
+}
+/**
+ * MediaPosition — Unified time model for live and on-demand media.
+ *
+ * Maps 1:1 to the C++ MediaPosition struct. The UI never needs to
+ * branch on live vs. on-demand — it just reads this struct.
+ *
+ * For on-demand:
+ *   - durationMs is finite, progress is 0.0–1.0
+ *   - liveEdgeOffsetMs is 0, isAtLiveEdge is false
+ *
+ * For live:
+ *   - durationMs is Infinity
+ *   - progress is 0 (meaningless for live)
+ *   - seekableStartMs/seekableEndMs define the DVR window
+ *   - liveEdgeOffsetMs = seekableEndMs - currentMs
+ *   - isAtLiveEdge = within 15s of live edge
+ */
+export interface MediaPosition {
+    currentMs: number;
+    durationMs: number;
+    seekableStartMs: number;
+    seekableEndMs: number;
+    isLive: boolean;
+    progress: number;
+    liveEdgeOffsetMs: number;
+    isAtLiveEdge: boolean;
+}
+export interface NowPlayingInfo {
+    title?: string;
+    artist?: string;
+    album?: string;
+    artworkUri?: string;
+    durationMs?: number;
+    currentTimeMs?: number;
+    rate?: number;
+    isLiveStream?: boolean;
+}
+export interface RemoteCommandEvent {
+    command: RemoteCommand;
+    positionMs?: number;
+    intervalMs?: number;
+}
+/**
+ * AdBreakInfo — Describes an ad break (pre-roll, mid-roll, post-roll).
+ *
+ * Maps 1:1 to the C++ AdBreakInfo struct.
+ */
+export interface AdBreakInfo {
+    /** Index of this ad break (0, 1, 2...). */
+    breakIndex: number;
+    /** Cue point time: 0 = pre-roll, -1 = post-roll, >0 = mid-roll position in ms. */
+    breakTimeMs: number;
+    /** Total number of ads in this break. */
+    totalAdsInBreak: number;
+}
+/**
+ * AdInfo — Describes a single ad within an ad break.
+ *
+ * Maps 1:1 to the C++ AdInfo struct.
+ */
+export interface AdInfo {
+    /** Unique identifier for this ad. */
+    adId: string;
+    /** Title/description of the ad. */
+    title: string;
+    /** Total duration of the ad in milliseconds. */
+    durationMs: number;
+    /** Current playback position within the ad in milliseconds. */
+    currentMs: number;
+    /** Index of this ad within its break (0-based). */
+    adIndexInBreak: number;
+    /** Total number of ads in the break. */
+    totalAdsInBreak: number;
+    /** Whether the user can skip this ad. */
+    isSkippable: boolean;
+    /** Time in ms until the skip button becomes available. */
+    skipOffsetMs: number;
+}
+/**
+ * AdsConfig — Configuration for an ads adapter.
+ *
+ * Generic config that any ads implementation (IMA, FreeWheel, etc.)
+ * can accept. SDK-specific options are defined in the adapter package.
+ */
+export interface AdsConfig {
+    /** VAST/VMAP ad tag URL. */
+    adTagUrl?: string;
+    /** Whether to show pre-roll ads. Default: true. */
+    enablePreroll?: boolean;
+    /** Whether to show post-roll ads. Default: true. */
+    enablePostroll?: boolean;
+    /** Programmatic mid-roll cue points. */
+    cuePoints?: CuePoint[];
+    /** Language for ad UI (ISO 639-1). */
+    language?: string;
+    /** Maximum number of VAST redirects. */
+    maxRedirects?: number;
+}
+/**
+ * CuePoint — A programmatic ad insertion point.
+ *
+ * Defines when to trigger an ad break and which VAST tag to use.
+ */
+export interface CuePoint {
+    /** Position in content: 0 = pre-roll, -1 = post-roll, >0 = time in ms. */
+    timeMs: number;
+    /** VAST tag URL to request for this cue point. */
+    adTagUrl: string;
+}
+export type PlaybackMetricType = 'cacheHit' | 'cacheMiss' | 'preloadStarted' | 'preloadCompleted' | 'preloadFailed' | 'ttffTotal' | 'ttffDecoder';
+export type TtffSource = 'cold' | 'cacheHit' | 'warmPool';
+/**
+ * PlaybackMetricEvent — Flat struct with optional fields per event type.
+ * Matches C tagged union pattern (type field selects which fields are populated).
+ * Nitro serializes this as a plain object.
+ */
+export interface PlaybackMetricEvent {
+    type: PlaybackMetricType;
+    uri?: string;
+    bytes?: number;
+    layer?: number;
+    durationMs?: number;
+    source?: TtffSource;
+    error?: string;
+}
+/**
+ * PreloadConfig — Configuration for the preload system.
+ *
+ * Controls how many upcoming queue items are pre-downloaded and
+ * pre-constructed as warm player items for near-instant transitions.
+ */
+export interface PreloadConfig {
+    /**
+     * Number of upcoming queue items to preload (1-5).
+     * Higher values use more memory and bandwidth but cover more skip-ahead scenarios.
+     * Default: 2.
+     */
+    itemCount?: number;
+    /**
+     * Time-to-live in seconds for warm pool items.
+     * Warm items older than this are evicted to prevent stale DRM keys
+     * and excessive memory usage during long pauses.
+     * Default: 300 (5 minutes).
+     */
+    ttlSeconds?: number;
+}
+/**
+ * CacheConfig — Configuration for the disk cache system.
+ */
+export interface CacheConfig {
+    /** Whether caching is enabled. */
+    enabled: boolean;
+    /** Maximum cache size in bytes. Enforced during LRU eviction. */
+    maxSizeBytes?: number;
+}
+/**
+ * BufferConfig — Configuration for playback buffer durations.
+ *
+ * On Android: all three values map to DefaultLoadControl.Builder.setBufferDurationsMs().
+ * On iOS: only maxBufferMs is supported (AVPlayerItem.preferredForwardBufferDuration).
+ * minBufferMs and playBufferMs are Android-only.
+ */
+export interface BufferConfig {
+    /** Minimum buffer duration in milliseconds. Android only (DefaultLoadControl). */
+    minBufferMs?: number;
+    /** Maximum buffer duration in milliseconds. Both platforms. */
+    maxBufferMs?: number;
+    /** Buffer required before playback starts in milliseconds. Android only (DefaultLoadControl). */
+    playBufferMs?: number;
+}
+/**
+ * FullscreenConfig — Configuration for fullscreen mode.
+ */
+export interface FullscreenConfig {
+    /** Whether to auto-rotate to landscape when entering fullscreen for landscape video. Default true. */
+    autoRotate?: boolean;
+}
+/** CastState — Whether media is being sent to an external device. */
+export type CastState = 'disconnected' | 'connecting' | 'connected';
+/** CastDevice — Information about the connected external device. */
+export interface CastDevice {
+    /** Device name (e.g., "Living Room Apple TV"). */
+    name: string;
+    /** Device type. */
+    type: 'airplay' | 'chromecast' | 'unknown';
+}
+/**
+ * BitrateConfig — Adaptive bitrate streaming constraints.
+ *
+ * Controls the platform ABR algorithm's track selection. All fields
+ * are optional — omitting a field means "no constraint" (platform default).
+ *
+ * On Android: maxVideoBitrate and maxAudioBitrate constrain independently.
+ * On iOS: audio and video limits are combined into a single
+ * preferredPeakBitRate (the platform has no separate control).
+ *
+ * Units: all bitrate values are in bits per second (bps).
+ */
+export interface BitrateConfig {
+    /** Maximum video bitrate in bps. Hard cap for ABR track selection. */
+    maxVideoBitrate?: number;
+    /** Preferred video bitrate in bps. Soft hint — ABR aims for this when bandwidth allows. */
+    preferredVideoBitrate?: number;
+    /** Maximum audio bitrate in bps. Android: independent cap. iOS: combined with video. */
+    maxAudioBitrate?: number;
+    /** Preferred audio bitrate in bps. Soft hint for audio track selection. */
+    preferredAudioBitrate?: number;
+    /** Maximum video resolution height in pixels (e.g. 720, 1080). */
+    maxResolutionHeight?: number;
+}
+/**
+ * BitrateInfo — Current observed bitrate state.
+ *
+ * Reported by the platform when the ABR algorithm switches quality levels.
+ * Read by the useBitrate() hook (Phase 4).
+ *
+ * On Android: videoBitrate and audioBitrate are reported separately.
+ * On iOS: only videoBitrate is populated (combined stream bitrate);
+ * audioBitrate is 0.
+ */
+export interface BitrateInfo {
+    /** Currently observed video bitrate in bps. 0 if unavailable or audio-only. */
+    videoBitrate: number;
+    /** Currently observed audio bitrate in bps. 0 if unavailable (always 0 on iOS). */
+    audioBitrate: number;
+}
+//# sourceMappingURL=types.nitro.d.ts.map

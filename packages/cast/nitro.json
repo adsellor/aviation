@@ -1,0 +1,21 @@
+{
+  "cxxNamespace": ["aviation", "cast"],
+  "ios": {
+    "iosModuleName": "AviationCast"
+  },
+  "android": {
+    "androidNamespace": ["aviation", "cast"],
+    "androidCxxLibName": "AviationCast"
+  },
+  "autolinking": {
+    "CastControllerFactory": {
+      "swift": "HybridCastControllerFactory",
+      "kotlin": "bridge/HybridCastControllerFactory"
+    },
+    "CastButton": {
+      "swift": "HybridCastButton",
+      "kotlin": "HybridCastButton"
+    }
+  },
+  "ignorePaths": ["node_modules"]
+}

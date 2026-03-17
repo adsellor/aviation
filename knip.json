@@ -26,7 +26,7 @@
         "@react-native/typescript-config",
         "eslint-plugin-react",
         "metro-config",
-        "react-native-aviation"
+        "@react-native-aviation/core"
       ]
     },
     "packages/ima-ads": {

@@ -1,0 +1,1 @@
+{"version":3,"file":"MediaItem.d.ts","sourceRoot":"","sources":["MediaItem.ts"],"names":[],"mappings":"AACA,OAAO,KAAK,EAAE,SAAS,IAAI,eAAe,EAAE,MAAM,0BAA0B,CAAC;AAE7E,OAAO,KAAK,EAAE,eAAe,EAAE,MAAM,sBAAsB,CAAC;AAK5D;;;;;;;;GAQG;AACH,eAAO,MAAM,SAAS;IACpB;;OAEG;mBACY,eAAe,GAAG,eAAe;IAIhD;;;OAGG;iBACU,MAAM,GAAG,eAAe;CAGtC,CAAC"}

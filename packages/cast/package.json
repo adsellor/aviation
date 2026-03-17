@@ -1,0 +1,82 @@
+{
+  "name": "@react-native-aviation/cast",
+  "version": "0.1.0",
+  "description": "Google Cast (Chromecast) plugin for react-native-aviation",
+  "main": "./lib/module/index.js",
+  "types": "./lib/typescript/index.d.ts",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./lib/typescript/index.d.ts",
+      "default": "./lib/module/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "lib",
+    "android",
+    "ios",
+    "nitrogen",
+    "nitro.json",
+    "*.podspec",
+    "!ios/build",
+    "!android/build",
+    "!**/__tests__",
+    "!**/__fixtures__",
+    "!**/__mocks__",
+    "!**/.*"
+  ],
+  "scripts": {
+    "prepare": "nitrogen && bob build",
+    "nitrogen": "nitrogen",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "react-native",
+    "cast",
+    "chromecast",
+    "google-cast",
+    "aviation"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/adsellor/react-native-aviation.git",
+    "directory": "packages/cast"
+  },
+  "author": "adsellor <zaven@duck.com> (https://github.com/adsellor)",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "peerDependencies": {
+    "react": ">= 18.2.0",
+    "react-native": ">= 0.76.0",
+    "@react-native-aviation/core": ">=0.1.0",
+    "react-native-nitro-modules": ">=0.33.9"
+  },
+  "devDependencies": {
+    "@react-native-aviation/core": "workspace:*",
+    "react-native-builder-bob": "^0.40.13",
+    "typescript": "^5.9.2"
+  },
+  "react-native-builder-bob": {
+    "source": "src",
+    "output": "lib",
+    "targets": [
+      [
+        "module",
+        {
+          "esm": true
+        }
+      ],
+      [
+        "typescript",
+        {
+          "project": "tsconfig.build.json"
+        }
+      ]
+    ]
+  }
+}

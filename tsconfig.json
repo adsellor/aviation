@@ -1,10 +1,5 @@
 {
   "compilerOptions": {
-    "rootDir": ".",
-    "paths": {
-      "react-native-aviation": ["./src/index"],
-      "@aviation/ima-ads": ["./packages/ima-ads/src/index"]
-    },
     "allowUnreachableCode": false,
     "allowUnusedLabels": false,
     "customConditions": ["react-native-strict-api"],

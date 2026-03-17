@@ -11,4 +11,4 @@ export type {
   AdBreakInfo,
   AdInfo,
   AdStateInfo,
-} from 'react-native-aviation';
+} from '@react-native-aviation/core';

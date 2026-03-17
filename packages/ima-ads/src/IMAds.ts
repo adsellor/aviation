@@ -1,6 +1,6 @@
 import { NitroModules } from 'react-native-nitro-modules';
-import { Aviation } from 'react-native-aviation';
-import type { AdsConfig, AdsController } from 'react-native-aviation';
+import { Aviation } from '@react-native-aviation/core';
+import type { AdsConfig, AdsController } from '@react-native-aviation/core';
 import type { IMAdsControllerFactory } from './specs/IMAdsControllerFactory.nitro';
 
 /**
@@ -11,8 +11,8 @@ import type { IMAdsControllerFactory } from './specs/IMAdsControllerFactory.nitr
  *
  * Usage:
  * ```typescript
- * import { Aviation } from 'react-native-aviation';
- * import { enableIMAds } from '@aviation/ima-ads';
+ * import { Aviation } from '@react-native-aviation/core';
+ * import { enableIMAds } from '@react-native-aviation/ima-ads';
  *
  * await Aviation.setup();
  * enableIMAds({

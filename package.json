@@ -1,82 +1,22 @@
 {
-  "name": "react-native-aviation",
-  "version": "0.1.0",
-  "description": "Unified React Native Audio/Video Media Library",
-  "main": "./lib/module/index.js",
-  "types": "./lib/typescript/src/index.d.ts",
-  "exports": {
-    ".": {
-      "source": "./src/index.tsx",
-      "types": "./lib/typescript/src/index.d.ts",
-      "default": "./lib/module/index.js"
-    },
-    "./package.json": "./package.json"
-  },
-  "files": [
-    "src",
-    "lib",
-    "android",
-    "ios",
-    "cpp",
-    "nitrogen",
-    "nitro.json",
-    "*.podspec",
-    "!ios/build",
-    "!android/build",
-    "!android/gradle",
-    "!android/gradlew",
-    "!android/gradlew.bat",
-    "!android/local.properties",
-    "!**/__tests__",
-    "!**/__fixtures__",
-    "!**/__mocks__",
-    "!**/.*"
+  "name": "react-native-aviation-monorepo",
+  "private": true,
+  "workspaces": [
+    "packages/*"
   ],
   "scripts": {
-    "example": "yarn workspace react-native-aviation-example",
-    "clean": "del-cli android/build example/android/build example/android/app/build example/ios/build lib",
-    "prepare": "bob build",
-    "nitrogen": "nitrogen",
-    "typecheck": "tsc",
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "nitrogen": "turbo run nitrogen",
     "lint": "eslint \"**/*.{js,ts,tsx}\"",
     "test": "jest",
+    "clean": "turbo run clean",
     "release": "release-it --only-version",
     "knip": "knip",
-    "format:swift": "swiftformat ios/ packages/ima-ads/ios/",
-    "format:c": "clang-format -i cpp/core/*.c cpp/core/*.h",
-    "lint:swift": "swiftformat --lint ios/ packages/ima-ads/ios/",
-    "lint:c": "clang-format --dry-run -Werror cpp/core/*.c cpp/core/*.h"
-  },
-  "keywords": [
-    "react-native",
-    "audio",
-    "video",
-    "media-player",
-    "drm",
-    "streaming",
-    "playback",
-    "media",
-    "nitro-modules",
-    "hooks",
-    "hls",
-    "dash",
-    "exoplayer",
-    "avplayer",
-    "fairplay",
-    "widevine"
-  ],
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/adsellor/react-native-aviation.git"
-  },
-  "author": "adsellor <zaven@duck.com> (https://github.com/adsellor)",
-  "license": "MIT",
-  "bugs": {
-    "url": "https://github.com/adsellor/react-native-aviation/issues"
-  },
-  "homepage": "https://github.com/adsellor/react-native-aviation#readme",
-  "publishConfig": {
-    "registry": "https://registry.npmjs.org/"
+    "format:swift": "swiftformat packages/core/ios/ packages/ima-ads/ios/ packages/cast/ios/",
+    "format:c": "clang-format -i packages/core/cpp/core/*.c packages/core/cpp/core/*.h",
+    "lint:swift": "swiftformat --lint packages/core/ios/ packages/ima-ads/ios/ packages/cast/ios/",
+    "lint:c": "clang-format --dry-run -Werror packages/core/cpp/core/*.c packages/core/cpp/core/*.h"
   },
   "devDependencies": {
     "@commitlint/config-conventional": "^19.8.1",
@@ -114,41 +54,6 @@
     "turbo": "^2.5.6",
     "typescript": "^5.9.2"
   },
-  "peerDependencies": {
-    "react": ">= 18.2.0",
-    "react-native": ">= 0.76.0",
-    "react-native-nitro-modules": "^0.33.9"
-  },
-  "workspaces": [
-    "example",
-    "packages/*"
-  ],
-  "packageManager": "yarn@4.11.0",
-  "react-native-builder-bob": {
-    "source": "src",
-    "output": "lib",
-    "targets": [
-      [
-        "custom",
-        {
-          "script": "nitrogen",
-          "clean": "nitrogen/"
-        }
-      ],
-      [
-        "module",
-        {
-          "esm": true
-        }
-      ],
-      [
-        "typescript",
-        {
-          "project": "tsconfig.build.json"
-        }
-      ]
-    ]
-  },
   "prettier": {
     "quoteProps": "consistent",
     "singleQuote": true,
@@ -159,8 +64,7 @@
   "jest": {
     "preset": "react-native",
     "modulePathIgnorePatterns": [
-      "<rootDir>/example/node_modules",
-      "<rootDir>/lib/"
+      "<rootDir>/packages/*/lib/"
     ]
   },
   "commitlint": {
@@ -186,24 +90,5 @@
         }
       }
     }
-  },
-  "codegenConfig": {
-    "name": "RNAviationSpec",
-    "type": "all",
-    "jsSrcsDir": "src/specs",
-    "android": {
-      "javaPackageName": "com.margelo.nitro.aviation"
-    }
-  },
-  "create-react-native-library": {
-    "type": "nitro-module",
-    "languages": "kotlin-swift",
-    "tools": [
-      "eslint",
-      "jest",
-      "lefthook",
-      "release-it"
-    ],
-    "version": "0.57.2"
   }
 }

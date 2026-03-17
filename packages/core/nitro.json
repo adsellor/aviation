@@ -1,0 +1,33 @@
+{
+  "cxxNamespace": ["aviation"],
+  "ios": {
+    "iosModuleName": "Aviation"
+  },
+  "android": {
+    "androidNamespace": ["aviation"],
+    "androidCxxLibName": "aviation"
+  },
+  "autolinking": {
+    "AudioSessionFactory": {
+      "swift": "HybridAudioSessionFactory",
+      "kotlin": "player/HybridAudioSessionFactory"
+    },
+    "MediaItemFactory": {
+      "swift": "HybridMediaItemFactory",
+      "kotlin": "player/HybridMediaItemFactory"
+    },
+    "PlaybackEngineFactory": {
+      "swift": "HybridPlaybackEngineFactory",
+      "kotlin": "bridge/HybridPlaybackEngineFactory"
+    },
+    "VideoView": {
+      "swift": "HybridVideoView",
+      "kotlin": "HybridVideoView"
+    },
+    "AirPlayButton": {
+      "swift": "HybridAirPlayButton",
+      "kotlin": "HybridAirPlayButton"
+    }
+  },
+  "ignorePaths": ["node_modules", "packages", "example"]
+}
