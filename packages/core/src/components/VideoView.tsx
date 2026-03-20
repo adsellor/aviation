@@ -12,7 +12,7 @@ import type {
   VideoViewMethods,
   VideoView as NitroVideoView,
 } from '../specs/VideoView.nitro';
-import VideoViewConfig from '../../nitrogen/generated/shared/json/VideoViewConfig.json';
+import { VideoViewConfig } from '../nitrogen-configs';
 
 const NativeVideoView = getHostComponent<NitroVideoViewProps, VideoViewMethods>(
   'VideoView',

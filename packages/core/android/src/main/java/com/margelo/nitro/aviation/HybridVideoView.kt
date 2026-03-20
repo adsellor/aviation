@@ -8,6 +8,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
+import android.content.res.Configuration
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.Icon
@@ -16,7 +18,6 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.util.Rational
-import com.margelo.nitro.aviation.BuildConfig
 import android.view.LayoutInflater
 import android.view.TextureView
 import android.view.View
@@ -38,6 +39,13 @@ import java.lang.ref.WeakReference
 import java.util.UUID
 
 private const val TAG = "AV.VideoView"
+
+/**
+ * Runtime debug check — uses the host app's ApplicationInfo.FLAG_DEBUGGABLE
+ * instead of the library's BuildConfig.DEBUG (which is always false in AARs).
+ */
+private fun isDebuggable(context: Context): Boolean =
+    (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
 /**
  * HybridVideoView — A Nitro HybridView that renders video via Media3's PlayerView.
@@ -103,7 +111,7 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
             val action = intent?.action ?: return
             val exo = attachedEngine?.underlyingPlayer ?: return
-            if (BuildConfig.DEBUG) Log.d(TAG, "PiP action received: $action")
+            if (isDebuggable(viewContext)) Log.d(TAG, "PiP action received: $action")
             when (action) {
                 ACTION_PIP_PLAY -> { exo.play() }
                 ACTION_PIP_PAUSE -> { exo.pause() }
@@ -158,7 +166,7 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
     override var surfaceType: SurfaceType
         get() = _surfaceType
         set(value) {
-            if (BuildConfig.DEBUG) Log.d(TAG, "surfaceType setter: old=$_surfaceType new=$value")
+            if (isDebuggable(viewContext)) Log.d(TAG, "surfaceType setter: old=$_surfaceType new=$value")
             if (_surfaceType != value) {
                 _surfaceType = value
                 mainHandler.post { switchSurfaceType() }
@@ -206,12 +214,20 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
             Log.w(TAG, "attachEngine: not a HybridPlaybackEngine")
             return
         }
-        if (BuildConfig.DEBUG) Log.d(TAG, "attachEngine called, hybridEngine=$hybridEngine")
+        if (isDebuggable(viewContext)) Log.d(TAG, "attachEngine called, hybridEngine=$hybridEngine")
         val oldEngine = attachedEngine
         attachedEngine = hybridEngine
         mainHandler.post {
             // Remove listener from old engine's player on the main thread.
             oldEngine?.underlyingPlayer?.removeListener(pipPlaybackListener)
+
+            // Notify plugins immediately so they can set up hooks on the
+            // decoder adapter (ad overlay, IMA integration, etc.) BEFORE
+            // the first loadAndPlay() triggers ExoPlayer creation.
+            AviationVideoViewPluginRegistry.notifyAttached(playerView, container)
+
+            // Attach ExoPlayer to the PlayerView if already built,
+            // otherwise poll until it's created (deferred creation).
             tryAttachExoPlayer(hybridEngine, 0)
         }
     }
@@ -222,14 +238,14 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
         if (exo != null) {
             playerView.player = exo
             exo.addListener(pipPlaybackListener)
-            // Notify plugins (ads, analytics, etc.)
-            AviationVideoViewPluginRegistry.notifyAttached(exo, playerView, container)
-            if (BuildConfig.DEBUG) Log.d(TAG, "attached exo attempt=$attempt surface=$_surfaceType")
+            if (isDebuggable(viewContext)) Log.d(TAG, "attached exo attempt=$attempt surface=$_surfaceType")
             if (_pipEnabled) updatePipParams()
-        } else if (attempt < 10) {
-            mainHandler.postDelayed({ tryAttachExoPlayer(hybridEngine, attempt + 1) }, 50)
+        } else if (attempt < 50) {
+            // Poll with longer window (50 × 100ms = 5s) since ExoPlayer
+            // creation is deferred until the first handleLoad() call.
+            mainHandler.postDelayed({ tryAttachExoPlayer(hybridEngine, attempt + 1) }, 100)
         } else {
-            Log.e(TAG, "attachEngine: no ExoPlayer after $attempt attempts")
+            Log.w(TAG, "attachEngine: ExoPlayer not built after $attempt polls — will attach when player is ready")
         }
     }
 
@@ -245,11 +261,21 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
     }
 
     override fun startPictureInPicture() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            Log.w(TAG, "startPiP: requires API 26+, current=${Build.VERSION.SDK_INT}")
+            return
+        }
         mainHandler.post {
-            val activity = findActivity(container.context) ?: return@post
+            val activity = findActivity(container.context)
+            if (activity == null) {
+                Log.e(TAG, "startPiP: could not find Activity from context")
+                return@post
+            }
             try {
-                activity.enterPictureInPictureMode(buildPipParams())
+                val entered = activity.enterPictureInPictureMode(buildPipParams())
+                if (!entered) {
+                    Log.e(TAG, "startPiP: enterPictureInPictureMode returned false — check AndroidManifest supportsPictureInPicture")
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "startPiP failed: ${e.message}")
             }
@@ -279,7 +305,7 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
                 onPictureInPictureModeExited()
             }
 
-            if (BuildConfig.DEBUG) Log.d(TAG, "enterFullscreen")
+            if (isDebuggable(viewContext)) Log.d(TAG, "enterFullscreen")
 
             // Save current orientation
             savedOrientation = activity.requestedOrientation
@@ -350,7 +376,7 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
         mainHandler.post {
             if (!_isFullscreen) return@post
 
-            if (BuildConfig.DEBUG) Log.d(TAG, "exitFullscreen")
+            if (isDebuggable(viewContext)) Log.d(TAG, "exitFullscreen")
 
             val activity = findActivity(container.context) ?: return@post
             val rootView = activity.window.decorView.findViewById<ViewGroup>(android.R.id.content)
@@ -404,7 +430,7 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
     internal fun onPictureInPictureModeEntered() {
         if (isInPip) return
         isInPip = true
-        if (BuildConfig.DEBUG) Log.d(TAG, "PiP ENTER — reparenting playerView to root")
+        if (isDebuggable(viewContext)) Log.d(TAG, "PiP ENTER — reparenting playerView to root")
 
         val activity = findActivity(container.context) ?: return
         val rootView = activity.window.decorView.findViewById<ViewGroup>(android.R.id.content)
@@ -440,7 +466,7 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
     internal fun onPictureInPictureModeExited() {
         if (!isInPip) return
         isInPip = false
-        if (BuildConfig.DEBUG) Log.d(TAG, "PiP EXIT — restoring playerView to container")
+        if (isDebuggable(viewContext)) Log.d(TAG, "PiP EXIT — restoring playerView to container")
 
         val activity = findActivity(container.context) ?: return
         val rootView = activity.window.decorView.findViewById<ViewGroup>(android.R.id.content)
@@ -466,12 +492,16 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
     // -- PiP helper fragment management --
 
     private fun addPipHelperFragment() {
-        val activity = findActivity(container.context) as? FragmentActivity ?: return
+        val activity = findActivity(container.context) as? FragmentActivity
+        if (activity == null) {
+            Log.w(TAG, "addPipHelperFragment: Activity is not a FragmentActivity — PiP callbacks will not work")
+            return
+        }
         val fragment = PipHelperFragment(this)
         pipFragmentTag = fragment.fragmentTag
         activity.supportFragmentManager.beginTransaction()
             .add(fragment, fragment.fragmentTag)
-            .commitAllowingStateLoss()
+            .commitNowAllowingStateLoss()
     }
 
     private fun removePipHelperFragment() {
@@ -511,7 +541,7 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
     private fun switchSurfaceType() {
         val oldView = playerView
         val exo = oldView.player
-        if (BuildConfig.DEBUG) Log.d(TAG, "switchSurfaceType START: target=$_surfaceType exo=$exo")
+        if (isDebuggable(viewContext)) Log.d(TAG, "switchSurfaceType START: target=$_surfaceType exo=$exo")
 
         // Inflate the new PlayerView.
         val newView = inflatePlayerView(_surfaceType)
@@ -528,7 +558,7 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
             } else {
                 textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                        if (BuildConfig.DEBUG) Log.d(TAG, "TextureView surface available ${w}x${h}")
+                        if (isDebuggable(viewContext)) Log.d(TAG, "TextureView surface available ${w}x${h}")
                         textureView.surfaceTextureListener = null
                         finishSwitch(oldView, newView, exo)
                     }
@@ -545,7 +575,7 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
             newView.player = exo
             container.addView(newView, matchParentLP())
             playerView = newView
-            if (BuildConfig.DEBUG) Log.d(TAG, "switchSurfaceType DONE (SurfaceView)")
+            if (isDebuggable(viewContext)) Log.d(TAG, "switchSurfaceType DONE (SurfaceView)")
         }
     }
 
@@ -560,7 +590,7 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
         // Remove old view.
         container.removeView(oldView)
         playerView = newView
-        if (BuildConfig.DEBUG) Log.d(TAG, "switchSurfaceType DONE (TextureView)")
+        if (isDebuggable(viewContext)) Log.d(TAG, "switchSurfaceType DONE (TextureView)")
     }
 
     private fun applyResizeMode(pv: PlayerView) {
@@ -579,7 +609,11 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
      */
     private fun updatePipParams() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val activity = findActivity(container.context) ?: return
+        val activity = findActivity(container.context)
+        if (activity == null) {
+            Log.w(TAG, "updatePipParams: could not find Activity from context")
+            return
+        }
         val params = buildPipParams()
         activity.setPictureInPictureParams(params)
     }
@@ -735,15 +769,29 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
  *
  * This is the same pattern used by expo-video. It is more reliable than
  * onConfigurationChanged, which doesn't always fire for PiP transitions.
+ *
+ * Note: The Fragment system requires a no-arg constructor for recreation
+ * after configuration changes. The [videoViewRef] is set via [attach]
+ * rather than the constructor. If the system recreates the fragment (e.g.,
+ * process death), the videoViewRef will be null and callbacks are no-ops.
+ * A new fragment is created when the view re-attaches to the window.
  */
-internal class PipHelperFragment(videoView: HybridVideoView) : Fragment() {
+internal class PipHelperFragment : Fragment() {
     val fragmentTag = "PipHelper_${UUID.randomUUID()}"
-    private val videoViewRef = WeakReference(videoView)
+    private var videoViewRef: WeakReference<HybridVideoView>? = null
 
-    @Suppress("deprecation")
-    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean) {
-        super.onPictureInPictureModeChanged(isInPictureInPictureMode)
-        val view = videoViewRef.get() ?: return
+    constructor() : super()
+
+    constructor(videoView: HybridVideoView) : super() {
+        videoViewRef = WeakReference(videoView)
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        val view = videoViewRef?.get() ?: return
         if (isInPictureInPictureMode) {
             view.onPictureInPictureModeEntered()
         } else {

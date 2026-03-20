@@ -74,7 +74,7 @@ class HybridCastController: HybridCastControllerSpec {
         // builder.metadata = metadata
         // let mediaInfo = builder.build()
         // let request = remoteMediaClient.loadMedia(mediaInfo)
-        return Promise.resolved(())
+        return Promise.resolved()
     }
 
     func pause() throws {

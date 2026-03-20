@@ -2,12 +2,10 @@ package com.margelo.nitro.aviation.ima.adapters
 
 import android.util.Log
 import android.view.ViewGroup
-import com.margelo.nitro.aviation.BuildConfig
 import android.widget.FrameLayout
 import androidx.annotation.OptIn
 import androidx.media3.common.AdOverlayInfo
 import androidx.media3.common.AdViewProvider
-import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import com.margelo.nitro.aviation.AviationVideoViewPlugin
@@ -20,9 +18,13 @@ private const val TAG = "AV.IMA.Plugin"
  * IMAVideoViewPlugin — Hooks into the core VideoView lifecycle to
  * configure IMA ad rendering.
  *
- * When the core VideoView attaches a player, this plugin:
+ * When the core VideoView attaches an engine, this plugin:
  * 1. Creates an ad overlay container (FrameLayout) and adds it to the VideoView's container
  * 2. Configures the IMA adapter with the coordinator, decoder, and ad view provider
+ *
+ * The ExoPlayer may not exist yet when this fires (deferred creation).
+ * The IMA adapter sets hooks on the decoder adapter that will be applied
+ * when the player is built on the first handleLoad() call.
  *
  * When the VideoView detaches, the overlay is removed.
  *
@@ -36,7 +38,7 @@ class IMAVideoViewPlugin(
 
     private var adOverlayContainer: FrameLayout? = null
 
-    override fun onVideoViewAttached(player: Player, playerView: PlayerView, container: ViewGroup) {
+    override fun onVideoViewAttached(playerView: PlayerView, container: ViewGroup) {
         val engine = HybridPlaybackEngine.current ?: run {
             Log.w(TAG, "onVideoViewAttached: no PlaybackEngine singleton")
             return
@@ -62,9 +64,12 @@ class IMAVideoViewPlugin(
             }
         }
 
-        if (BuildConfig.DEBUG) Log.d(TAG, "onVideoViewAttached: configuring IMA adapter")
+        Log.d(TAG, "onVideoViewAttached: configuring IMA adapter hooks")
 
-        // Configure IMA adapter with the engine's coordinator and decoder
+        // Configure IMA adapter with the engine's coordinator and decoder.
+        // This sets playerBuilderCustomizer, mediaItemTransformer, and
+        // onPlayerReady hooks on the decoder adapter — all BEFORE the
+        // first loadAndPlay() triggers ExoPlayer creation.
         controller.attachToEngine(
             coordinator = engine.coordinatorJNI,
             decoderAdapter = engine.decoderAdapter,
@@ -73,7 +78,7 @@ class IMAVideoViewPlugin(
     }
 
     override fun onVideoViewDetached() {
-        if (BuildConfig.DEBUG) Log.d(TAG, "onVideoViewDetached: removing ad overlay")
+        Log.d(TAG, "onVideoViewDetached: removing ad overlay")
         adOverlayContainer?.let { overlay ->
             (overlay.parent as? ViewGroup)?.removeView(overlay)
         }

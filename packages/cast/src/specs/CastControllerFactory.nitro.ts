@@ -14,7 +14,7 @@ export interface CastConfig {
   /** Cast Application ID from Google Cast Developer Console. Use 'CC1AD845' for the default media receiver. */
   appId: string;
   /** Namespace for custom messages. Optional. */
-  namespace?: string;
+  messageNamespace?: string;
 }
 
 // ─── CastController — Full spec ─────────────────────────────────────

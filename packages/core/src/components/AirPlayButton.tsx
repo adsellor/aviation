@@ -5,7 +5,7 @@ import type {
   AirPlayButtonProps as NitroAirPlayButtonProps,
   AirPlayButtonMethods,
 } from '../specs/AirPlayButton.nitro';
-import AirPlayButtonConfig from '../../nitrogen/generated/shared/json/AirPlayButtonConfig.json';
+import { AirPlayButtonConfig } from '../nitrogen-configs';
 
 const NativeAirPlayButton = getHostComponent<
   NitroAirPlayButtonProps,

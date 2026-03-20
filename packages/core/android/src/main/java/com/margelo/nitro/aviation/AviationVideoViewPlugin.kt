@@ -1,7 +1,6 @@
 package com.margelo.nitro.aviation
 
 import android.view.ViewGroup
-import androidx.media3.common.Player
 import androidx.media3.ui.PlayerView
 
 /**
@@ -9,23 +8,31 @@ import androidx.media3.ui.PlayerView
  * the core VideoView's lifecycle.
  *
  * External packages (e.g., @aviation/ima-ads) implement this to receive
- * callbacks when a VideoView attaches/detaches a Player. Plugins can
+ * callbacks when a VideoView attaches/detaches an engine. Plugins can
  * add overlay views, configure ad loading, inject analytics, etc.
  *
  * Register via [AviationVideoViewPluginRegistry.register].
+ *
+ * Note: The ExoPlayer instance may not exist yet when onVideoViewAttached
+ * fires (deferred creation). Plugins should set up hooks on the engine's
+ * decoder adapter via HybridPlaybackEngine.current, not on the player
+ * directly. The player is built later on the first handleLoad() call.
  */
 interface AviationVideoViewPlugin {
     /**
-     * Called when a VideoView attaches a Player.
+     * Called when a VideoView attaches an engine.
      *
-     * @param player The ExoPlayer (or other Player) being rendered.
+     * The ExoPlayer may not exist yet (deferred creation). Use
+     * HybridPlaybackEngine.current to access the coordinator and
+     * decoder adapter for setting up integration hooks.
+     *
      * @param playerView The Media3 PlayerView rendering the player.
      * @param container The root ViewGroup of the VideoView. Plugins may add child views.
      */
-    fun onVideoViewAttached(player: Player, playerView: PlayerView, container: ViewGroup)
+    fun onVideoViewAttached(playerView: PlayerView, container: ViewGroup)
 
     /**
-     * Called when a VideoView detaches its Player.
+     * Called when a VideoView detaches its engine.
      */
     fun onVideoViewDetached()
 }
@@ -33,7 +40,6 @@ interface AviationVideoViewPlugin {
 /**
  * Static registry for VideoView plugins.
  *
- * Uses weak references to avoid retaining plugins that have been released.
  * Thread-safe via synchronized access.
  */
 object AviationVideoViewPluginRegistry {
@@ -53,10 +59,10 @@ object AviationVideoViewPluginRegistry {
         }
     }
 
-    internal fun notifyAttached(player: Player, playerView: PlayerView, container: ViewGroup) {
+    internal fun notifyAttached(playerView: PlayerView, container: ViewGroup) {
         synchronized(plugins) {
             for (plugin in plugins) {
-                plugin.onVideoViewAttached(player, playerView, container)
+                plugin.onVideoViewAttached(playerView, container)
             }
         }
     }

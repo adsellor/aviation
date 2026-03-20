@@ -291,9 +291,6 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         wireDecoderCallbacks()
         wireSessionCallbacks()
         subscribeToCoordinatorEvents()
-
-        // Register for memory pressure events
-        context.registerComponentCallbacks(memoryCallbacks)
     }
 
     // MARK: - Memory pressure callbacks
@@ -306,6 +303,11 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         }
         override fun onConfigurationChanged(newConfig: Configuration) {}
         override fun onLowMemory() { preloadAdapter.handleTrimMemory() }
+    }
+
+    init {
+        // Register for memory pressure events (must be after memoryCallbacks is initialized)
+        context.registerComponentCallbacks(memoryCallbacks)
     }
 
     /** Wire the decoder adapter's callbacks to feed into the C coordinator. */

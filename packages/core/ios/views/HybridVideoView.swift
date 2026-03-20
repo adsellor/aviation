@@ -54,15 +54,10 @@ class HybridVideoView: HybridVideoViewSpec {
     private weak var fullscreenPlayerVC: AVPlayerViewController?
     private var fullscreenDelegate: FullscreenDelegate?
 
-    // MARK: - Observation for lazy PiP
-
-    //
-    // iOS 26+: Swift Observation framework via withObservationTracking (Tasks).
-    // iOS < 26: KVO via NSKeyValueObservation.
+    // MARK: - Observation for lazy PiP (KVO)
 
     private var currentItemObservation: NSKeyValueObservation?
     private var itemStatusObservation: NSKeyValueObservation?
-    private var pipObservationTask: Task<Void, Never>?
 
     // MARK: - Props
 
@@ -343,96 +338,39 @@ class HybridVideoView: HybridVideoViewSpec {
 
     // MARK: - Lazy PiP observation
 
-    /// Observe the player's currentItem and the item's status. When an item
-    /// reaches .readyToPlay, create the PiP controller. This handles:
+    /// Observe the player's currentItem and the item's status via KVO.
+    /// When an item reaches .readyToPlay, create the PiP controller.
+    ///
+    /// This handles:
     /// - Player attached before any item is loaded (currentItem nil)
     /// - Player attached during loading (item status .unknown)
     /// - Track changes (currentItem fires, new item observed)
+    ///
+    /// KVO is used on all iOS versions. The previous iOS 26+ path using
+    /// withObservationTracking + withCheckedContinuation was removed
+    /// because it caused two fatal issues:
+    /// 1. Continuation leak on task cancellation (SWIFT TASK CONTINUATION
+    ///    MISUSE) — cancelling the task while a continuation is pending
+    ///    leaks it without resuming, which is a fatal error.
+    /// 2. Off-main-thread UI mutations — withObservationTracking's onChange
+    ///    fires on whatever thread the property changes on (AVFoundation
+    ///    uses background threads), causing UIKit crashes.
+    ///
+    /// KVO with DispatchQueue.main.async in the handler is safe and
+    /// reliable on all iOS versions.
     private func observePlayerForPip(_ player: AVPlayer) {
         teardownPipObservations()
 
-        if #available(iOS 26, *) {
-            observePlayerForPipWithObservation(player)
-        } else {
-            observePlayerForPipWithKVO(player)
-        }
-    }
-
-    // MARK: iOS 26+ Observation path
-
-    @available(iOS 26, *)
-    private func observePlayerForPipWithObservation(_ player: AVPlayer) {
-        pipObservationTask = Task { @MainActor [weak self] in
-            // Track currentItem changes in a loop.
-            var lastItem: AVPlayerItem? = player.currentItem
-            // Handle the initial value
-            self?.onCurrentItemReady(player: player)
-
-            while !Task.isCancelled {
-                await withCheckedContinuation { continuation in
-                    withObservationTracking {
-                        _ = player.currentItem
-                    } onChange: {
-                        continuation.resume()
-                    }
-                }
-                guard !Task.isCancelled, let self else { break }
-                let newItem = player.currentItem
-                if newItem !== lastItem {
-                    lastItem = newItem
-                    onCurrentItemReady(player: player)
-                }
-            }
-        }
-    }
-
-    /// Handle a currentItem change: if the item is ready, create PiP controller.
-    /// If not yet ready, observe its status until it is (iOS 26+ path).
-    @available(iOS 26, *)
-    private func onCurrentItemReady(player: AVPlayer) {
-        guard let item = player.currentItem else {
-            teardownPipController()
-            return
-        }
-
-        if item.status == .readyToPlay {
-            tryCreatePipController()
-            return
-        }
-
-        // Wait for the item to become ready in a child task.
-        // The parent pipObservationTask cancellation will propagate here.
-        Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                await withCheckedContinuation { continuation in
-                    withObservationTracking {
-                        _ = item.status
-                    } onChange: {
-                        continuation.resume()
-                    }
-                }
-                guard !Task.isCancelled, let self else { break }
-                if item.status == .readyToPlay {
-                    tryCreatePipController()
-                    break
-                }
-            }
-        }
-    }
-
-    // MARK: KVO fallback path
-
-    private func observePlayerForPipWithKVO(_ player: AVPlayer) {
         currentItemObservation = player.observe(
             \.currentItem, options: [.new, .initial]
         ) { [weak self] player, _ in
             DispatchQueue.main.async { [weak self] in
-                self?.onCurrentItemChangedKVO(player: player)
+                self?.onCurrentItemChanged(player: player)
             }
         }
     }
 
-    private func onCurrentItemChangedKVO(player: AVPlayer) {
+    private func onCurrentItemChanged(player: AVPlayer) {
         itemStatusObservation?.invalidate()
         itemStatusObservation = nil
 
@@ -494,11 +432,6 @@ class HybridVideoView: HybridVideoViewSpec {
     }
 
     private func teardownPipObservations() {
-        // Cancel iOS 26+ Observation task
-        pipObservationTask?.cancel()
-        pipObservationTask = nil
-
-        // Invalidate KVO tokens (no-op if nil)
         currentItemObservation?.invalidate()
         currentItemObservation = nil
         itemStatusObservation?.invalidate()
@@ -517,8 +450,6 @@ class HybridVideoView: HybridVideoViewSpec {
     // MARK: - Lifecycle
 
     deinit {
-        // Cancel Observation task (Task.cancel() is thread-safe).
-        pipObservationTask?.cancel()
         // KVO tokens auto-invalidate on dealloc. Defensive cleanup for PiP.
         let pip = pipController
         DispatchQueue.main.async {

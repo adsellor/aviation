@@ -4,7 +4,6 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import android.view.ViewGroup
 import com.margelo.nitro.aviation.BuildConfig
 import androidx.annotation.OptIn
 import androidx.media3.common.AdViewProvider
@@ -144,8 +143,16 @@ class IMAAdAdapter(private val context: Context) {
     /**
      * Configure the adapter. Must be called before the first loadAndPlay.
      *
-     * This sets the playerBuilderCustomizer on the decoder adapter to inject
-     * ImaAdsLoader into the ExoPlayer build pipeline.
+     * This sets up three integration hooks on the decoder adapter:
+     * 1. playerBuilderCustomizer — injects ImaAdsLoader into ExoPlayer's
+     *    MediaSourceFactory at build time.
+     * 2. mediaItemTransformer — attaches AdsConfiguration to content
+     *    MediaItems so Media3 IMA triggers ad requests automatically.
+     * 3. onPlayerReady — receives the ExoPlayer reference for
+     *    ImaAdsLoader.setPlayer() once the player is built.
+     *
+     * ExoPlayer creation is deferred until the first handleLoad() call,
+     * so all hooks are guaranteed to be applied before the player is built.
      */
     fun configure(
         coordinator: PlaybackCoordinatorJNI,
@@ -174,17 +181,37 @@ class IMAAdAdapter(private val context: Context) {
 
         imaAdsLoader = loader
 
-        // Set the player builder customizer to inject IMA into the ExoPlayer pipeline.
-        // The ExoPlayer builder will apply this before .build() is called.
+        // Hook 1: Inject IMA into the ExoPlayer build pipeline.
+        // Because ExoPlayer creation is deferred until the first handleLoad(),
+        // this customizer is guaranteed to be applied before .build().
         decoderAdapter.playerBuilderCustomizer = { builder ->
             val mediaSourceFactory = DefaultMediaSourceFactory(context)
                 .setLocalAdInsertionComponents({ loader }, adViewProvider)
             builder.setMediaSourceFactory(mediaSourceFactory)
         }
 
-        // Attach player listener once player is ready
-        mainHandler.post {
-            attachPlayerListenerWhenReady(0)
+        // Hook 2: Attach AdsConfiguration to content MediaItems.
+        // Media3 IMA requires the MediaItem to carry the ad tag URL so
+        // the ImaAdsLoader knows to request ads for that content.
+        decoderAdapter.mediaItemTransformer = { item ->
+            val tagUrl = adTagUrl
+            if (!tagUrl.isNullOrEmpty()) {
+                item.buildUpon()
+                    .setAdsConfiguration(
+                        MediaItem.AdsConfiguration.Builder(android.net.Uri.parse(tagUrl)).build()
+                    )
+                    .build()
+            } else {
+                item
+            }
+        }
+
+        // Hook 3: Receive the ExoPlayer reference once it's built.
+        // ImaAdsLoader.setPlayer() must be called before the first ad request.
+        decoderAdapter.onPlayerReady = { player ->
+            player.addListener(playerListener)
+            loader.setPlayer(player)
+            if (BuildConfig.DEBUG) Log.d(TAG, "Player ready — listener attached, IMA player set")
         }
     }
 
@@ -218,28 +245,6 @@ class IMAAdAdapter(private val context: Context) {
     fun clearCuePoints() {
         cuePoints.clear()
         firedCuePointTimes.clear()
-    }
-
-    // MARK: - Ad Request
-
-    /**
-     * Build a MediaItem with ads configuration for the given content URI.
-     *
-     * With media3-exoplayer-ima, ads are attached to the MediaItem itself
-     * via AdsConfiguration. When ExoPlayer prepares this item, it automatically
-     * triggers the ImaAdsLoader to request ads.
-     *
-     * Returns a MediaItem with the ad tag URL, or null if no ad tag is configured.
-     */
-    fun buildAdMediaItem(contentUri: String): MediaItem? {
-        val tagUrl = adTagUrl ?: return null
-
-        return MediaItem.Builder()
-            .setUri(contentUri)
-            .setAdsConfiguration(
-                MediaItem.AdsConfiguration.Builder(android.net.Uri.parse(tagUrl)).build()
-            )
-            .build()
     }
 
     // MARK: - Manual Control
@@ -279,6 +284,11 @@ class IMAAdAdapter(private val context: Context) {
             decoderAdapter?.exoPlayer?.removeListener(playerListener)
         }
 
+        // Clear integration hooks on the decoder adapter
+        decoderAdapter?.playerBuilderCustomizer = null
+        decoderAdapter?.mediaItemTransformer = null
+        decoderAdapter?.onPlayerReady = null
+
         imaAdsLoader?.release()
         imaAdsLoader = null
 
@@ -294,39 +304,26 @@ class IMAAdAdapter(private val context: Context) {
         firedCuePointTimes.clear()
     }
 
-    // MARK: - Private: Player listener attachment
-
-    private fun attachPlayerListenerWhenReady(attempt: Int) {
-        val player = decoderAdapter?.exoPlayer
-        if (player != null) {
-            player.addListener(playerListener)
-            // Also set the ImaAdsLoader player
-            imaAdsLoader?.setPlayer(player)
-            if (BuildConfig.DEBUG) Log.d(TAG, "Player listener attached, attempt=$attempt")
-        } else if (attempt < 20) {
-            mainHandler.postDelayed({ attachPlayerListenerWhenReady(attempt + 1) }, 100)
-        } else {
-            Log.e(TAG, "Failed to attach player listener after $attempt attempts")
-        }
-    }
-
     // MARK: - Event-Driven Ad Requests
 
     /**
      * Called when EVT_CURRENT_ITEM_CHANGED fires.
-     * Requests ads if an ad tag URL is configured (per user decision: only when configured).
+     *
+     * On Android with Media3 IMA, ad requests are triggered automatically
+     * when ExoPlayer prepares a MediaItem with AdsConfiguration (attached
+     * by the mediaItemTransformer hook). This callback resets fired cue
+     * points for the new content item and logs the state for debugging.
      */
     fun onCurrentItemChanged() {
+        // Reset fired cue points for the new content item
+        firedCuePointTimes.clear()
+
         val tagUrl = adTagUrl
         if (tagUrl.isNullOrEmpty()) {
             if (BuildConfig.DEBUG) Log.d(TAG, "No ad tag URL configured — skipping ad request on item change")
             return
         }
-        if (BuildConfig.DEBUG) Log.d(TAG, "Item changed with ad tag configured — content will include ad configuration")
-        // On Android with Media3 IMA, ads are attached to the MediaItem via AdsConfiguration.
-        // The existing buildAdMediaItem() path handles this. The ImaAdsLoader triggers
-        // ad requests automatically when ExoPlayer prepares a MediaItem with AdsConfiguration.
-        // No explicit requestAds() call needed — Media3 IMA handles this internally.
+        if (BuildConfig.DEBUG) Log.d(TAG, "Item changed with ad tag configured — IMA will request ads via AdsConfiguration on MediaItem")
     }
 
     // MARK: - Domain Event Emission

@@ -5,7 +5,7 @@ import type {
   CastButtonProps as NitroCastButtonProps,
   CastButtonMethods,
 } from '../specs/CastButton.nitro';
-import CastButtonConfig from '../../nitrogen/generated/shared/json/CastButtonConfig.json';
+import { CastButtonConfig } from '../nitrogen-configs';
 
 const NativeCastButton = getHostComponent<
   NitroCastButtonProps,

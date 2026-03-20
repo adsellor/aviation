@@ -126,12 +126,12 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
     )
 
     /**
-     * Buffer configuration. Must be set before init's mainHandler.post
-     * executes (same timing as playerBuilderCustomizer).
+     * Buffer configuration. Must be set before the first handleLoad() call.
+     * Applied during deferred ExoPlayer creation in ensurePlayerBuilt().
      */
     var bufferConfig: BufferConfigData? = null
 
-    // MARK: - Ads integration hook
+    // MARK: - Ads integration hooks
 
     /**
      * Optional customizer for the ExoPlayer builder.
@@ -140,10 +140,33 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
      * inject ad-aware components (like ImaAdsLoader) into the ExoPlayer
      * build pipeline.
      *
-     * Must be set before the player is created (init runs asynchronously
-     * on main thread, so set this immediately after adapter construction).
+     * Must be set before the first handleLoad() call. ExoPlayer creation
+     * is deferred until the first load, so the customizer is guaranteed
+     * to be applied if set during the VideoView attachment phase.
      */
     var playerBuilderCustomizer: ((ExoPlayer.Builder) -> ExoPlayer.Builder)? = null
+
+    /**
+     * Optional transformer for MediaItems during handleLoad().
+     *
+     * Set by ads adapters (e.g., IMA) to attach AdsConfiguration to
+     * content MediaItems. Called on the main thread during handleLoad()
+     * after buildMedia3Item() and before creating the MediaSource.
+     *
+     * The transformer receives the plain MediaItem and returns a
+     * (possibly wrapped) MediaItem with AdsConfiguration if ads are
+     * configured for the current content.
+     */
+    var mediaItemTransformer: ((Media3MediaItem) -> Media3MediaItem)? = null
+
+    /**
+     * Optional callback invoked once ExoPlayer is built.
+     *
+     * Set by ads adapters (e.g., IMA) to receive the ExoPlayer reference
+     * for setPlayer() calls. Fires on the main thread immediately after
+     * player creation. Only fires once per adapter lifetime.
+     */
+    var onPlayerReady: ((ExoPlayer) -> Unit)? = null
 
     // MARK: - Internal state
 
@@ -234,45 +257,76 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
         }
     }
 
-    // MARK: - Initialization
+    // MARK: - Deferred player creation
 
-    init {
-        mainHandler.post {
-            if (released) return@post
-            val renderersFactory = DefaultRenderersFactory(context)
-                .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
-                .setEnableDecoderFallback(true)
-                .forceEnableMediaCodecAsynchronousQueueing()
-            var builder = ExoPlayer.Builder(context, renderersFactory)
-                .setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT)
-                .setHandleAudioBecomingNoisy(true)
+    private var playerBuilt = false
 
-            // Apply buffer config if set before player creation
-            val loadControl = bufferConfig?.let { config ->
-                DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(
-                        config.minBufferMs
-                            ?: DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
-                        config.maxBufferMs
-                            ?: DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
-                        config.playBufferMs
-                            ?: DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
-                        DefaultLoadControl
-                            .DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
-                    )
-                    .build()
-            } ?: DefaultLoadControl()
-            builder = builder.setLoadControl(loadControl)
+    /**
+     * Pending audio attributes to apply when the player is built.
+     * setAudioAttributes() may be called before the first load, so we
+     * cache the value and apply it during ensurePlayerBuilt().
+     */
+    private var pendingAudioAttributes: androidx.media3.common.AudioAttributes? = null
 
-            // Apply ads customizer if set (e.g., for IMA integration)
-            playerBuilderCustomizer?.let { customizer ->
-                builder = customizer(builder)
-            }
+    /**
+     * Build the ExoPlayer instance if not already built.
+     *
+     * Player creation is deferred until the first handleLoad() call to
+     * guarantee that all customizers (ads, buffer config) have been set.
+     * This eliminates the timing race where ExoPlayer was built in init
+     * before ads adapters could inject their MediaSourceFactory.
+     *
+     * Must be called on the main thread.
+     */
+    private fun ensurePlayerBuilt() {
+        if (playerBuilt || released) return
+        playerBuilt = true
 
-            val player = builder.build()
-            player.addListener(playerListener)
-            exoPlayer = player
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setEnableDecoderFallback(true)
+            .forceEnableMediaCodecAsynchronousQueueing()
+        var builder = ExoPlayer.Builder(context, renderersFactory)
+            .setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+            .setHandleAudioBecomingNoisy(true)
+
+        // Apply buffer config if set before player creation
+        val loadControl = bufferConfig?.let { config ->
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    config.minBufferMs
+                        ?: DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
+                    config.maxBufferMs
+                        ?: DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
+                    config.playBufferMs
+                        ?: DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
+                    DefaultLoadControl
+                        .DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
+                )
+                .build()
+        } ?: DefaultLoadControl()
+        builder = builder.setLoadControl(loadControl)
+
+        // Apply ads customizer if set (e.g., for IMA integration).
+        // Because player creation is deferred until the first load,
+        // the customizer is guaranteed to be set by now.
+        playerBuilderCustomizer?.let { customizer ->
+            builder = customizer(builder)
         }
+
+        val player = builder.build()
+        player.addListener(playerListener)
+
+        // Apply any pending audio attributes
+        pendingAudioAttributes?.let { player.setAudioAttributes(it, false) }
+
+        // Apply pending loop mode
+        player.repeatMode = if (loopEnabled) REPEAT_MODE_ONE else REPEAT_MODE_OFF
+
+        exoPlayer = player
+
+        // Notify ads adapters that the player is ready (for ImaAdsLoader.setPlayer())
+        onPlayerReady?.invoke(player)
     }
 
     // MARK: - Command handlers
@@ -298,6 +352,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
     ) {
         mainHandler.post {
             if (released) return@post
+            ensurePlayerBuilt()
             val player = exoPlayer ?: return@post
 
             // Reset ready flag
@@ -316,12 +371,17 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
             player.seekTo(0)
 
             // Build Media3 MediaItem
-            val media3Item = buildMedia3Item(
+            var media3Item = buildMedia3Item(
                 uri = uri, mimeType = mimeType,
                 startPositionMs = startPositionMs, endPositionMs = endPositionMs,
                 drmConfiguration = drmConfiguration,
                 title = title, artist = artist, album = album, artworkUri = artworkUri
             )
+
+            // Allow ads adapters to attach AdsConfiguration to the MediaItem
+            mediaItemTransformer?.let { transformer ->
+                media3Item = transformer(media3Item)
+            }
 
             // Build upstream OkHttp factory (always — headers may be present)
             val upstream = OkHttpDataSource.Factory(sharedOkHttpClient)
@@ -349,6 +409,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
     ) {
         mainHandler.post {
             if (released) return@post
+            ensurePlayerBuilt()
             val player = exoPlayer ?: return@post
 
             // Reset ready flag
@@ -467,6 +528,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
 
     /** Set audio attributes from AudioSession. */
     fun setAudioAttributes(attrs: androidx.media3.common.AudioAttributes) {
+        pendingAudioAttributes = attrs
         mainHandler.post {
             if (released) return@post
             exoPlayer?.setAudioAttributes(attrs, false)
