@@ -66,7 +66,7 @@ export interface IMAdsController
   clearCuePoints(): void;
 
   // Manual Control
-  requestAd(adTagUrl: string): void;
+  requestAd(adTagUrl: string): Promise<void>;
   skipAd(): void;
   pauseAd(): void;
   resumeAd(): void;

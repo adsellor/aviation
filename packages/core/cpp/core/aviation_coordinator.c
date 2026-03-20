@@ -118,6 +118,39 @@ void aviation_coordinator_destroy(AviationCoordinator *coord) {
 
 /* ─── Inbound commands ────────────────────────────────────────────── */
 
+void aviation_coordinator_load(AviationCoordinator *coord, const AviationMediaItem *item,
+                               AviationItemSource source, int queue_index) {
+    if (!coord || !item)
+        return;
+
+    pthread_mutex_lock(&coord->mutex);
+
+    /* Stop current playback if not idle/stopped/error */
+    if (coord->state != AVIATION_STATE_IDLE && coord->state != AVIATION_STATE_STOPPED &&
+        coord->state != AVIATION_STATE_ERROR) {
+        AviationStateResult r = aviation_state_stop(coord->state, &coord->context);
+        apply_state_result(coord, r);
+    }
+
+    /* Set the new item */
+    coord->context.current_item = *item;
+    coord->context.has_current_item = true;
+    coord->context.item_source = (int32_t)source;
+    coord->context.queue_index = queue_index;
+
+    /* Emit item change event */
+    emit_current_item_changed(coord);
+
+    /* DO NOT mark auto-play pending - this is the key difference from load_and_play */
+    coord->auto_play_pending = false;
+
+    /* Transition to Loading */
+    AviationStateResult r = aviation_state_play(coord->state, &coord->context);
+    apply_state_result(coord, r);
+
+    pthread_mutex_unlock(&coord->mutex);
+}
+
 void aviation_coordinator_load_and_play(AviationCoordinator *coord, const AviationMediaItem *item,
                                         AviationItemSource source, int queue_index) {
     if (!coord || !item)

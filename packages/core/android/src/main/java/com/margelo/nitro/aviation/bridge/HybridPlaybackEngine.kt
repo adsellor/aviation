@@ -760,6 +760,43 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     // MARK: - Playback Commands (routed through C coordinator)
 
+    override fun load(item: HybridMediaItemSpec): Promise<Unit> {
+        val promise = Promise<Unit>()
+
+        mainHandler.post {
+            if (released) {
+                promise.safeReject(RuntimeException("Engine released"))
+                return@post
+            }
+
+            rejectPendingPromises("Superseded by new load")
+
+            // Update Kotlin-side item tracking
+            _currentItem = item
+            _currentItemSource = ItemSource.DIRECT
+
+            loadPromise = promise
+
+            // Build item params for C coordinator
+            val mediaItem = item as? HybridMediaItem
+            coordinator.load(
+                itemId = item.uri,
+                uri = item.uri,
+                mediaType = mediaItem?.mediaType?.ordinal ?: 0,
+                title = mediaItem?.title,
+                artist = mediaItem?.artist,
+                album = mediaItem?.album,
+                artworkUri = mediaItem?.artworkUri,
+                durationHintMs = 0,
+                nativeHandle = 0, // Not using native handle on Android (using _currentItem ref instead)
+                source = ItemSource.DIRECT.ordinal,
+                queueIndex = -1
+            )
+        }
+
+        return promise
+    }
+
     override fun loadAndPlay(item: HybridMediaItemSpec): Promise<Unit> {
         val promise = Promise<Unit>()
 

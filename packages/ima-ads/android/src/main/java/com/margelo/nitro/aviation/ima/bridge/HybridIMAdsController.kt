@@ -19,6 +19,7 @@ import com.margelo.nitro.aviation.bridge.CommandGuard
 import com.margelo.nitro.aviation.ima.adapters.IMAAdAdapter
 import com.margelo.nitro.aviation.ima.adapters.IMACommandInterceptor
 import com.margelo.nitro.aviation.ima.adapters.IMAVideoViewPlugin
+import com.margelo.nitro.NitroModules.Promise
 
 private const val TAG = "Aviation.IMA.Controller"
 
@@ -55,6 +56,10 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
 
     /** Retained reference to the command interceptor for ad break command suppression. */
     private var commandInterceptor: IMACommandInterceptor? = null
+    
+    // MARK: - Promise tracking for async ad requests
+    
+    private var adRequestPromise: Promise<Unit>? = null
 
     // MARK: - State
 
@@ -121,8 +126,18 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
 
     // MARK: - Manual Control
 
-    override fun requestAd(adTagUrl: String) {
+    override fun requestAd(adTagUrl: String): Promise<Unit> {
+        // If there's an existing promise, reject it
+        adRequestPromise?.reject(RuntimeException("New ad request superseded previous one"))
+        
+        // Create a new promise for this ad request
+        val promise = Promise<Unit>()
+        adRequestPromise = promise
+        
+        // Request the ad
         adapter.requestAd(adTagUrl)
+        
+        return promise
     }
 
     override fun skipAd() {
@@ -151,6 +166,10 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
 
     override fun onAdBreakEnded(callback: (info: AdBreakInfo) -> Unit) {
         adapter.onAdBreakEnded = { snap ->
+            // Resolve promise if needed
+            adRequestPromise?.resolve(Unit)
+            adRequestPromise = null
+            
             callback(AdBreakInfo(
                 breakIndex = snap.breakIndex.toDouble(),
                 breakTimeMs = snap.breakTimeMs,
@@ -206,6 +225,10 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
 
     override fun onAdSkipped(callback: (info: AdInfo) -> Unit) {
         adapter.onAdSkipped = { snap ->
+            // Resolve promise when ad is skipped (consider it complete)
+            adRequestPromise?.resolve(Unit)
+            adRequestPromise = null
+            
             callback(AdInfo(
                 adId = snap.adId,
                 title = snap.title,
@@ -236,6 +259,10 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
 
     override fun onAdError(callback: (error: String) -> Unit) {
         adapter.onAdError = { message ->
+            // Reject promise if needed
+            adRequestPromise?.reject(RuntimeException(message))
+            adRequestPromise = null
+            
             callback(message)
         }
     }

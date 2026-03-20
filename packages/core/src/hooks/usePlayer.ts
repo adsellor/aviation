@@ -84,6 +84,23 @@ export interface PlayerState extends PlaybackInfo {
   skipToIndex: (index: number) => Promise<void>;
 
   /**
+   * Load a {@link MediaItem} without starting playback.
+   *
+   * Use this to preload content before playing, e.g., to show an ad
+   * before the main content starts.
+   *
+   * @example
+   * ```ts
+   * // Load content, show ad, then play
+   * await load({ uri: 'https://example.com/video.mp4' });
+   * await controller.requestAd(adTagUrl);
+   * // After ad completes...
+   * await play();
+   * ```
+   */
+  load: (uriOrConfig: string | MediaItemConfig | MediaItemInstance) => Promise<void>;
+
+  /**
    * Load a {@link MediaItem} and begin playback.
    *
    * Use this when you already have a `MediaItem` instance (e.g. from
@@ -197,6 +214,24 @@ export function usePlayer(): PlayerState {
     return engine.skipToIndex(index);
   };
 
+  const load = async (
+    uriOrConfig: string | MediaItemConfig | MediaItemInstance
+  ): Promise<void> => {
+    if (!engine) return NOT_INITIALIZED;
+    
+    // If it's already a MediaItem instance, use it directly
+    if (typeof uriOrConfig === 'object' && 'uri' in uriOrConfig && typeof (uriOrConfig as any).release === 'function') {
+      return engine.load(uriOrConfig as MediaItemInstance);
+    }
+    
+    // Otherwise create a MediaItem from string or config
+    const item =
+      typeof uriOrConfig === 'string'
+        ? MediaItem.fromUri(uriOrConfig)
+        : MediaItem.create(uriOrConfig as MediaItemConfig);
+    return engine.load(item);
+  };
+
   const loadAndPlay = async (item: MediaItemInstance): Promise<void> => {
     if (!engine) return NOT_INITIALIZED;
     return engine.loadAndPlay(item);
@@ -213,6 +248,7 @@ export function usePlayer(): PlayerState {
     skipToNext,
     skipToPrevious,
     skipToIndex,
+    load,
     loadAndPlay,
   };
 }

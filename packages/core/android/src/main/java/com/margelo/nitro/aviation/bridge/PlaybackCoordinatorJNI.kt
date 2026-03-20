@@ -46,6 +46,13 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
         @JvmStatic private external fun nativeDestroy(ptr: Long)
 
         // Commands
+        @JvmStatic private external fun nativeLoad(
+            ptr: Long,
+            itemId: String, uri: String, mediaType: Int,
+            title: String?, artist: String?, album: String?, artworkUri: String?,
+            durationHintMs: Long, nativeHandle: Long,
+            source: Int, queueIndex: Int
+        )
         @JvmStatic private external fun nativeLoadAndPlay(
             ptr: Long,
             itemId: String, uri: String, mediaType: Int,
@@ -186,6 +193,18 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
     // ─── Public API ──────────────────────────────────────────────────
 
     val isValid: Boolean get() = nativePtr != 0L
+
+    fun load(
+        itemId: String, uri: String, mediaType: Int,
+        title: String?, artist: String?, album: String?, artworkUri: String?,
+        durationHintMs: Long, nativeHandle: Long,
+        source: Int, queueIndex: Int
+    ) {
+        if (nativePtr == 0L) return
+        nativeLoad(nativePtr, itemId, uri, mediaType,
+            title, artist, album, artworkUri,
+            durationHintMs, nativeHandle, source, queueIndex)
+    }
 
     fun loadAndPlay(
         itemId: String, uri: String, mediaType: Int,

@@ -43,6 +43,15 @@ void aviation_coordinator_destroy(AviationCoordinator *coord);
 /* ─── Inbound commands (from JS/UI) ───────────────────────────────── */
 
 /**
+ * Load a media item without starting playback.
+ *
+ * Stops current playback if any, sets the item, emits CURRENT_ITEM_CHANGED,
+ * transitions to Loading, but does not auto-play.
+ */
+void aviation_coordinator_load(AviationCoordinator *coord, const AviationMediaItem *item,
+                               AviationItemSource source, int queue_index);
+
+/**
  * Load a media item and start playback.
  *
  * Stops current playback if any, sets the item, emits CURRENT_ITEM_CHANGED,

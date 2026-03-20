@@ -139,6 +139,35 @@ Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeDestroy(
 /* ─── Playback commands ───────────────────────────────────────────────── */
 
 JNIEXPORT void JNICALL
+Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeLoad(
+    JNIEnv* env, jclass clazz, jlong ptr,
+    jstring itemId, jstring uri, jint mediaType,
+    jstring title, jstring artist, jstring album, jstring artworkUri,
+    jlong durationHintMs, jlong nativeHandle,
+    jint source, jint queueIndex) {
+    (void)clazz;
+
+    AviationCoordinator* coord = toCoordinator(ptr);
+    if (!coord) return;
+
+    AviationMediaItem item;
+    memset(&item, 0, sizeof(item));
+
+    jstring_to_cstr(env, itemId, item.id, AVIATION_MAX_ID_LEN);
+    jstring_to_cstr(env, uri, item.uri, AVIATION_MAX_URI_LEN);
+    item.mediaType = (int32_t)mediaType;
+    jstring_to_cstr(env, title, item.title, AVIATION_MAX_TITLE_LEN);
+    jstring_to_cstr(env, artist, item.artist, AVIATION_MAX_ARTIST_LEN);
+    jstring_to_cstr(env, album, item.album, AVIATION_MAX_ALBUM_LEN);
+    jstring_to_cstr(env, artworkUri, item.artworkUri, AVIATION_MAX_ARTWORK_LEN);
+    item.durationHintMs = (int64_t)durationHintMs;
+    item.nativeHandle = (void*)(intptr_t)nativeHandle;
+
+    aviation_coordinator_load(coord, &item,
+        (AviationItemSource)source, (int)queueIndex);
+}
+
+JNIEXPORT void JNICALL
 Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeLoadAndPlay(
     JNIEnv* env, jclass clazz, jlong ptr,
     jstring itemId, jstring uri, jint mediaType,

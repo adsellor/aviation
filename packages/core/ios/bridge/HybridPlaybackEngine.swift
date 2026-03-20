@@ -805,6 +805,40 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
     // MARK: - Playback Commands (routed through C coordinator)
 
+    func load(item: any HybridMediaItemSpec) throws -> Promise<Void> {
+        #if DEBUG
+            NSLog("[Aviation] load uri=%@", item.uri)
+        #endif
+        let promise = Promise<Void>()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let coord = coordinator else { return }
+
+            // Reject pending promises
+            rejectPendingPromises(reason: "Superseded by new load")
+
+            // Update Swift-side item tracking
+            _currentItem = item
+            _currentItemSource = .direct
+
+            loadPromise = promise
+
+            // Build the C media item
+            var coreItem = buildCoreItem(from: item)
+
+            // Route through C coordinator — it will:
+            // 1. Stop current playback if needed
+            // 2. Set the current item
+            // 3. Emit CURRENT_ITEM_CHANGED domain event
+            // 4. Transition to Loading (emits DECODER_LOAD command)
+            // 5. NOT track auto-play pending (key difference from loadAndPlay)
+            aviation_coordinator_load(coord, &coreItem,
+                                     AVIATION_SOURCE_DIRECT, -1)
+        }
+
+        return promise
+    }
+
     func loadAndPlay(item: any HybridMediaItemSpec) throws -> Promise<Void> {
         #if DEBUG
             NSLog("[Aviation] loadAndPlay uri=%@", item.uri)

@@ -39,6 +39,10 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
     // MARK: - Attached engine reference
 
     private weak var attachedEngine: AnyObject?
+    
+    // MARK: - Promise tracking for async ad requests
+    
+    private var adRequestPromise: Promise<Void>?
 
     // MARK: - State
 
@@ -131,8 +135,22 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
 
     // MARK: - Manual Control
 
-    func requestAd(adTagUrl: String) throws {
+    func requestAd(adTagUrl: String) throws -> Promise<Void> {
+        // If there's an existing promise, reject it
+        adRequestPromise?.reject(withError: NSError(
+            domain: "IMAdsController",
+            code: -1,
+            userInfo: [NSLocalizedDescriptionKey: "New ad request superseded previous one"]
+        ))
+        
+        // Create a new promise for this ad request
+        let promise = Promise<Void>()
+        adRequestPromise = promise
+        
+        // Request the ad
         adapter.requestAds(withTagUrl: adTagUrl)
+        
+        return promise
     }
 
     func skipAd() throws {
@@ -160,7 +178,12 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
     }
 
     func onAdBreakEnded(callback: @escaping (AdBreakInfo) -> Void) throws {
-        adapter.onAdBreakEnded = { snap in
+        adapter.onAdBreakEnded = { [weak self] snap in
+            // Resolve promise if needed
+            self?.adRequestPromise?.resolve(withResult: ())
+            self?.adRequestPromise = nil
+            
+            // Call the external callback
             callback(AdBreakInfo(
                 breakIndex: Double(snap.breakIndex),
                 breakTimeMs: snap.breakTimeMs,
@@ -215,7 +238,11 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
     }
 
     func onAdSkipped(callback: @escaping (AdInfo) -> Void) throws {
-        adapter.onAdSkipped = { snap in
+        adapter.onAdSkipped = { [weak self] snap in
+            // Resolve promise when ad is skipped (consider it complete)
+            self?.adRequestPromise?.resolve(withResult: ())
+            self?.adRequestPromise = nil
+            
             callback(AdInfo(
                 adId: snap.adId,
                 title: snap.title,
@@ -245,7 +272,16 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
     }
 
     func onAdError(callback: @escaping (String) -> Void) throws {
-        adapter.onAdError = { message in
+        adapter.onAdError = { [weak self] message in
+            // Reject promise if needed
+            self?.adRequestPromise?.reject(withError: NSError(
+                domain: "IMAdsController",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: message]
+            ))
+            self?.adRequestPromise = nil
+            
+            // Call the external callback
             callback(message)
         }
     }

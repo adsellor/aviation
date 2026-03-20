@@ -42,8 +42,11 @@ export interface AdsController
 
   // ─── Manual Control ─────────────────────────────────────────────
 
-  /** Manually request an ad from the given tag URL. */
-  requestAd(adTagUrl: string): void;
+  /**
+   * Manually request an ad from the given tag URL.
+   * Returns a promise that resolves when the ad break completes or fails.
+   */
+  requestAd(adTagUrl: string): Promise<void>;
 
   /** Skip the currently playing ad (if skippable). */
   skipAd(): void;

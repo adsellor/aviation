@@ -16,7 +16,15 @@ const factory = NitroModules.createHybridObject<PlaybackEngineFactory>(
  * @example
  * ```ts
  * const engine = PlaybackEngine.create()
+ * 
+ * // Load without playing
+ * await engine.load(item)
+ * // ... later
+ * await engine.play()
+ * 
+ * // Or load and play immediately
  * await engine.loadAndPlay(item)
+ * 
  * engine.setQueue([item1, item2, item3])
  * await engine.skipToNext()
  * ```

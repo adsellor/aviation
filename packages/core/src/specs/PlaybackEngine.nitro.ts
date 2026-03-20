@@ -37,6 +37,13 @@ export interface PlaybackEngine
   // ─── Playback Commands (async — state transitions) ──────────────
 
   /**
+   * Load a media item without playing it.
+   * IDLE/STOPPED -> LOADING -> READY.
+   * Rejects on ERROR.
+   */
+  load(item: MediaItem): Promise<void>;
+
+  /**
    * Load a media item and begin playback.
    * IDLE/STOPPED -> LOADING -> READY -> PLAYING.
    * Rejects on ERROR.
