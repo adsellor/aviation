@@ -132,6 +132,8 @@ export interface PlaybackEngine extends HybridObject<{
     clearRemoteCommandOverride(command: RemoteCommand): void;
     /** Bind an AudioSession to this engine. */
     setAudioSession(session: AudioSession): void;
+    /** Clear all registered native callbacks (internal). */
+    clearCallbacks(): void;
     /** Fires when the playback state changes. */
     onStateChange(callback: (state: PlaybackState) => void): void;
     /** Fires on time/position updates (~250ms interval during playback). */

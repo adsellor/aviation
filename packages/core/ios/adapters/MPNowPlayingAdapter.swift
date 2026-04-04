@@ -49,6 +49,11 @@ class MPNowPlayingAdapter {
     private var currentMetadata: TrackMetadata?
     private var currentTimeInfo: TimeInfo = .init()
     private var currentRate: Double = 1.0
+    
+    // MARK: - Deduplication for energy optimization
+    
+    /// Last pushed nowPlayingInfo to avoid redundant IPC
+    private var lastNowPlayingInfo: [String: Any] = [:]
 
     // MARK: - Artwork cache
 
@@ -229,7 +234,7 @@ class MPNowPlayingAdapter {
                 applyTime()
             case .stopped:
                 lastMetadataItemUri = nil
-                nowPlayingInfoCenter.nowPlayingInfo = nil
+                updateNowPlayingInfoIfChanged(nil)
             case .idle, .error:
                 break
             }
@@ -286,7 +291,7 @@ class MPNowPlayingAdapter {
             info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = 0.0
             info[MPNowPlayingInfoPropertyPlaybackRate] = 1.0
             info[MPNowPlayingInfoPropertyIsLiveStream] = false
-            nowPlayingInfoCenter.nowPlayingInfo = info
+            updateNowPlayingInfoIfChanged(info)
         }
     }
 
@@ -322,7 +327,7 @@ class MPNowPlayingAdapter {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             removeAllCommandTargets()
-            nowPlayingInfoCenter.nowPlayingInfo = nil
+            updateNowPlayingInfoIfChanged(nil)
         }
     }
 
@@ -340,7 +345,7 @@ class MPNowPlayingAdapter {
         guard let metadata = currentMetadata else { return }
 
         let isTrackChange = (metadata.uri != lastMetadataItemUri)
-        var info = nowPlayingInfoCenter.nowPlayingInfo ?? [:]
+        var info = lastNowPlayingInfo
 
         if isTrackChange {
             metadataGeneration &+= 1
@@ -368,11 +373,11 @@ class MPNowPlayingAdapter {
             info[MPNowPlayingInfoPropertyIsLiveStream] = true
         }
 
-        nowPlayingInfoCenter.nowPlayingInfo = info
+        updateNowPlayingInfoIfChanged(info)
     }
 
     private func applyTime() {
-        var info = nowPlayingInfoCenter.nowPlayingInfo ?? [:]
+        var info = lastNowPlayingInfo
 
         if let ad = adInfo {
             // In ad mode: read elapsed time from the AVPlayer reference
@@ -391,7 +396,7 @@ class MPNowPlayingAdapter {
             }
         }
 
-        nowPlayingInfoCenter.nowPlayingInfo = info
+        updateNowPlayingInfoIfChanged(info)
     }
 
     private static let maxArtworkCacheSize = 20
@@ -424,15 +429,15 @@ class MPNowPlayingAdapter {
                 // fetches no-ops (prevents previous track's artwork from overwriting).
                 guard self.metadataGeneration == generation else { return }
 
-                var info = self.nowPlayingInfoCenter.nowPlayingInfo ?? [:]
+                var info = self.lastNowPlayingInfo
                 info[MPMediaItemPropertyArtwork] = artwork
-                self.nowPlayingInfoCenter.nowPlayingInfo = info
+                self.updateNowPlayingInfoIfChanged(info)
             }
         }.resume()
     }
 
     private func applyManualNowPlayingInfo(_ info: NowPlayingInfo) {
-        var nowPlayingInfo = nowPlayingInfoCenter.nowPlayingInfo ?? [:]
+        var nowPlayingInfo = lastNowPlayingInfo
         if let title = info.title { nowPlayingInfo[MPMediaItemPropertyTitle] = title }
         if let artist = info.artist { nowPlayingInfo[MPMediaItemPropertyArtist] = artist }
         if let album = info.album { nowPlayingInfo[MPMediaItemPropertyAlbumTitle] = album }
@@ -449,7 +454,7 @@ class MPNowPlayingAdapter {
             }
         }
 
-        nowPlayingInfoCenter.nowPlayingInfo = nowPlayingInfo
+        updateNowPlayingInfoIfChanged(nowPlayingInfo)
     }
 
     // MARK: - Private: command targets
@@ -467,11 +472,36 @@ class MPNowPlayingAdapter {
         commandTargets.removeAll()
     }
 
+    // MARK: - Deduplication Helper
+    
+    /// Update nowPlayingInfo only if it differs from last pushed state.
+    /// Reduces redundant IPC overhead for energy optimization.
+    private func updateNowPlayingInfoIfChanged(_ info: [String: Any]?) {
+        // Compare new info with last pushed info
+        let newInfo = info ?? [:]
+        
+        // Use NSDictionary for deep equality comparison
+        if NSDictionary(dictionary: newInfo).isEqual(to: lastNowPlayingInfo) {
+            // Skip redundant update
+            return
+        }
+        
+        // Update cached state
+        lastNowPlayingInfo = newInfo
+        
+        // Push to system
+        if newInfo.isEmpty {
+            nowPlayingInfoCenter.nowPlayingInfo = nil
+        } else {
+            nowPlayingInfoCenter.nowPlayingInfo = newInfo
+        }
+    }
+    
     // MARK: - Lifecycle
 
     deinit {
         removeAllCommandTargets()
-        nowPlayingInfoCenter.nowPlayingInfo = nil
+        updateNowPlayingInfoIfChanged(nil)
     }
 }
 

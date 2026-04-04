@@ -52,8 +52,8 @@ void aviation_event_bus_destroy(AviationEventBus *bus);
 uint32_t aviation_event_bus_subscribe_commands(AviationEventBus *bus, AviationCommandListener listener,
                                                void *user_data);
 
-/** Unsubscribe from command events by subscription ID. */
-void aviation_event_bus_unsubscribe_commands(AviationEventBus *bus, uint32_t subscription_id);
+/** Unsubscribe from command events by subscription ID. Returns the user_data pointer for cleanup. */
+void *aviation_event_bus_unsubscribe_commands(AviationEventBus *bus, uint32_t subscription_id);
 
 /** Emit a command event to all subscribers (snapshot-then-fire). */
 void aviation_event_bus_emit_command(AviationEventBus *bus, const AviationCommandEvent *event);
@@ -66,8 +66,8 @@ void aviation_event_bus_emit_command(AviationEventBus *bus, const AviationComman
  */
 uint32_t aviation_event_bus_subscribe_domain(AviationEventBus *bus, AviationDomainListener listener, void *user_data);
 
-/** Unsubscribe from domain events by subscription ID. */
-void aviation_event_bus_unsubscribe_domain(AviationEventBus *bus, uint32_t subscription_id);
+/** Unsubscribe from domain events by subscription ID. Returns the user_data pointer for cleanup. */
+void *aviation_event_bus_unsubscribe_domain(AviationEventBus *bus, uint32_t subscription_id);
 
 /** Emit a domain event to all subscribers (snapshot-then-fire). */
 void aviation_event_bus_emit_domain(AviationEventBus *bus, const AviationDomainEvent *event);

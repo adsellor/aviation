@@ -38,6 +38,9 @@ dependencies {
     implementation project(":react-native-aviation")
 
     // Google Cast SDK
+    // Pinned at 22.0.0 — Cast Framework 22.1+ requires Kotlin 2.x (metadata version 2.1.0),
+    // which is binary-incompatible with this project's Kotlin 1.9.x. Do NOT upgrade without
+    // first migrating the project to Kotlin 2.x. See: PITFALLS.md Pitfall 8.
     implementation "com.google.android.gms:play-services-cast-framework:22.0.0"
-    implementation "androidx.mediarouter:mediarouter:1.7.0"
+    implementation "androidx.mediarouter:mediarouter:1.8.1"
 }

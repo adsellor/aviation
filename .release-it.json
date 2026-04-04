@@ -1,0 +1,46 @@
+{
+  "git": {
+    "requireBranch": false,
+    "requireCleanWorkingDir": false,
+    "requireUpstream": false,
+    "commitMessage": "chore: release ${version}",
+    "tagName": "v${version}",
+    "tagAnnotation": "Release v${version}",
+    "push": false,
+    "pushArgs": ["--follow-tags"],
+    "changelog": "npx auto-changelog --stdout --commit-limit false -u --template https://raw.githubusercontent.com/release-it/release-it/main/templates/changelog-compact.hbs"
+  },
+  "github": {
+    "release": false
+  },
+  "npm": {
+    "publish": false,
+    "skipChecks": true
+  },
+  "hooks": {
+    "before:init": [
+      "npm run lint",
+      "npm run typecheck",
+      "npm run test"
+    ],
+    "after:bump": "npm run build",
+    "after:release": "echo Successfully released ${name} v${version} to ${repo.repository}."
+  },
+  "plugins": {
+    "@release-it/conventional-changelog": {
+      "preset": {
+        "name": "conventionalcommits",
+        "types": [
+          { "type": "feat", "section": "Features" },
+          { "type": "fix", "section": "Bug Fixes" },
+          { "type": "perf", "section": "Performance" },
+          { "type": "docs", "section": "Documentation" },
+          { "type": "chore", "section": "Maintenance" },
+          { "type": "refactor", "section": "Refactoring" },
+          { "type": "test", "section": "Testing" }
+        ]
+      },
+      "infile": "CHANGELOG.md"
+    }
+  }
+}

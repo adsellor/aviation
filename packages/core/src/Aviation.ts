@@ -1,80 +1,93 @@
 import { AudioSession } from './imperative/AudioSession';
 import { PlaybackEngine } from './imperative/PlaybackEngine';
 import { store } from './store';
+import { configureLogger, resetLogger, log } from './logger';
+import type { LogLevel, AviationLogger } from './logger';
 import type { AudioSession as AudioSessionHybrid } from './specs/AudioSession.nitro';
 import type { PlaybackEngine as PlaybackEngineHybrid } from './specs/PlaybackEngine.nitro';
 import type { MediaItem as MediaItemHybrid } from './specs/MediaItem.nitro';
 import type {
   AudioSessionConfig,
   RemoteCommand,
-  RemoteCommandEvent,
   PlaybackMetricEvent,
   PreloadConfig,
   CacheConfig,
   BufferConfig,
-  CastState,
-  CastDevice,
 } from './specs/types.nitro';
 import type { AdsController } from './specs/AdsController.nitro';
 
-// ─── Types ──────────────────────────────────────────────────────────
+// Module imports
+import {
+  wireRemoteCommands,
+  applyPendingOverrides,
+  overrideRemoteCommand as _overrideRemoteCommand,
+  clearRemoteCommandOverride as _clearRemoteCommandOverride,
+  onRemoteCommand as _onRemoteCommand,
+  resetRemoteCommands,
+} from './modules/remoteCommands';
+import {
+  setCastController as _setCastController,
+  getCastController as _getCastController,
+  wireAirPlayDetection,
+  releaseCastController,
+  resetCastState,
+} from './modules/castWiring';
+import {
+  applyCacheConfig,
+  applyPreloadConfig,
+  applyBufferConfig,
+  clearCache as _clearCache,
+  getCacheSize as _getCacheSize,
+  isCached as _isCached,
+  setCacheEnabled as _setCacheEnabled,
+  onCacheEvent as _onCacheEvent,
+  onPlaybackMetric as _onPlaybackMetric,
+  preload as _preload,
+  setPreloadConfig as _setPreloadConfig,
+  setPreloadEnabled as _setPreloadEnabled,
+  setBufferConfig as _setBufferConfig,
+} from './modules/cachePreload';
+import {
+  setAdsController as _setAdsController,
+  getAdsController as _getAdsController,
+  releaseAdsController,
+  resetAdsController,
+} from './modules/adsWiring';
+
+// Re-export types that consumers import from Aviation
+export type { CastControllerLike } from './modules/castWiring';
+export type { RemoteCommandHandler } from './modules/remoteCommands';
 
 export interface SetupOptions {
   /** Audio session config. Default: { category: 'playback' }. */
   audio?: AudioSessionConfig;
-
-  /**
-   * Remote commands to enable on lock screen / notification.
-   * Default: ['play', 'pause', 'nextTrack', 'previousTrack',
-   *           'skipForward', 'skipBackward', 'seekTo', 'togglePlayPause']
-   */
+  /** Remote commands to enable on lock screen / notification. */
   enabledCommands?: RemoteCommand[];
-
-  /**
-   * Compact commands for Android notification (up to 3).
-   * iOS: no-op (system decides compact layout).
-   */
+  /** Compact commands for Android notification (up to 3). iOS: no-op. */
   compactCommands?: RemoteCommand[];
-
   /** Skip forward/backward interval in ms. Default: 15000. */
   skipIntervalMs?: number;
-
-  /**
-   * Preload configuration for upcoming queue items.
-   * Controls cache pre-download and warm player item pool.
-   */
+  /** Preload configuration for upcoming queue items. */
   preload?: PreloadConfig;
-
   /** Cache configuration. Omit to disable caching. */
   cache?: CacheConfig;
-
   /** Buffer duration configuration. Omit for platform defaults. */
   buffer?: BufferConfig;
+  /** Log verbosity level. Default: 'none' (no logging). */
+  logLevel?: LogLevel;
+  /** Custom logger implementation. Requires logLevel != 'none'. */
+  logger?: AviationLogger;
 }
-
-export type RemoteCommandHandler = (event: RemoteCommandEvent) => void;
-
-// ─── Internal state ─────────────────────────────────────────────────
 
 let _session: AudioSessionHybrid | null = null;
 let _engine: PlaybackEngineHybrid | null = null;
-let _adsController: AdsController | null = null;
 let _isSetup = false;
 
-// Cast state tracking (local to Aviation wiring, snapshots go to store)
-let _castState: CastState = 'disconnected';
-let _castDevice: CastDevice | undefined;
-
-// Remote command system:
-// - _commandObservers: per-command observer callbacks (always fire, for analytics/UI)
-// - _commandOverrides: per-command override handlers (when set, native suppresses default)
-const _commandObservers = new Map<RemoteCommand, Set<RemoteCommandHandler>>();
-const _commandOverrides = new Map<RemoteCommand, RemoteCommandHandler>();
-
-// ─── Native callback wiring ─────────────────────────────────────────
-
 function wireNativeCallbacks(engine: PlaybackEngineHybrid) {
+  engine.clearCallbacks();
+
   engine.onStateChange((state) => {
+    log.verbose('engine', 'state changed', { state });
     store.setPlaybackState(state);
   });
 
@@ -84,445 +97,188 @@ function wireNativeCallbacks(engine: PlaybackEngineHybrid) {
 
   engine.onCurrentItemChange((item, source) => {
     const queueIndex = source === 'queue' ? engine.queueIndex : -1;
+    log.debug('engine', 'current item changed', { uri: item?.uri, source, queueIndex });
     store.setCurrentItem(item, source, queueIndex);
   });
 
   engine.onPlaybackMetric((event) => {
+    log.debug('engine', 'playback metric', { type: event.type, uri: event.uri });
     store.setPlaybackMetric(event);
   });
 
   engine.onError((message, code) => {
+    log.error('engine', 'playback error', { message, code });
     store.setError(message, code);
   });
 
   engine.onPlaybackEnded(() => {
-    // State will already update via onStateChange
+    log.debug('engine', 'playback ended');
   });
 
   engine.onQueueEnd(() => {
+    log.debug('engine', 'queue ended');
     store.notifyQueueEnd();
   });
 }
 
-// ─── Public API ─────────────────────────────────────────────────────
+function getEngineOrThrow(): PlaybackEngineHybrid {
+  if (!_engine)
+    throw new Error('[Aviation] Not initialized. Call Aviation.setup() first.');
+  return _engine;
+}
 
 export const Aviation = {
-  /**
-   * Initialize the audio/video system. Call once at app startup,
-   * outside of any React component (e.g. at module scope).
-   *
-   * Creates and wires: AudioSession, PlaybackEngine (unified player/queue/now-playing).
-   * Registers default remote command handlers for all enabled commands.
-   *
-   * @example
-   * ```ts
-   * import { Aviation } from 'react-native-aviation';
-   *
-   * Aviation.setup({
-   *   audio: { category: 'playback' },
-   *   enabledCommands: ['play', 'pause', 'nextTrack', 'previousTrack'],
-   *   skipIntervalMs: 30000,
-   * });
-   * ```
-   */
   async setup(options?: SetupOptions): Promise<void> {
     if (_isSetup) {
-      console.warn('[Aviation] setup() called more than once. Ignoring.');
+      log.warn('setup', 'setup() called more than once, ignoring');
       return;
     }
 
     const audioConfig = options?.audio ?? { category: 'playback' as const };
     const enabledCommands = options?.enabledCommands ?? [
-      'play',
-      'pause',
-      'nextTrack',
-      'previousTrack',
-      'skipForward',
-      'skipBackward',
-      'seekTo',
-      'togglePlayPause',
+      'play', 'pause', 'nextTrack', 'previousTrack',
+      'skipForward', 'skipBackward', 'seekTo', 'togglePlayPause',
     ];
     const compactCommands = options?.compactCommands;
     const skipIntervalMs = options?.skipIntervalMs ?? 15000;
 
-    // Create objects
+    configureLogger({ level: options?.logLevel ?? 'none', logger: options?.logger });
+    log.debug('setup', 'initializing', { audio: audioConfig, commands: enabledCommands, skipIntervalMs });
+
     _session = AudioSession.create(audioConfig);
     _engine = PlaybackEngine.create();
-
-    // Set as the app-wide shared session
     AudioSession.setShared(_session);
-
-    // Activate audio session
     await _session.activate();
+    log.debug('setup', 'audio session activated');
 
-    // Wire audio session to engine
     _engine.setAudioSession(_session);
-
-    // Configure remote commands
     _engine.setEnabledCommands(enabledCommands);
-    if (compactCommands) {
-      _engine.setCompactCommands(compactCommands);
-    }
+    if (compactCommands) _engine.setCompactCommands(compactCommands);
     _engine.setSkipIntervalMs(skipIntervalMs);
 
-    // Wire the native onRemoteCommand callback.
-    _engine.onRemoteCommand((event: RemoteCommandEvent) => {
-      const override = _commandOverrides.get(event.command);
-      if (override) override(event);
-
-      const observers = _commandObservers.get(event.command);
-      if (observers) observers.forEach((cb) => cb(event));
-    });
-
-    // Apply any overrides registered before setup().
-    for (const cmd of _commandOverrides.keys()) {
-      _engine.overrideRemoteCommand(cmd);
-    }
-
-    // Subscribe to native events for the reactive hook system
+    // Wire modules
+    wireRemoteCommands(_engine);
+    applyPendingOverrides(_engine);
     wireNativeCallbacks(_engine);
+    log.debug('setup', 'native callbacks wired');
 
-    // Subscribe to audio route changes for AirPlay/cast state detection.
-    // The callback receives (reason, previousRoute) — the second arg is the
-    // port name of the PREVIOUS route, not the new one. We use the reason
-    // and previous route to infer state transitions:
-    // - newDeviceAvailable + previous was not AirPlay → external device connected
-    // - oldDeviceUnavailable + previous was AirPlay → AirPlay disconnected
-    _session.onRouteChange((reason, previousRoute) => {
-      const wasAirPlay = _castState === 'connected';
-      const prevWasAirPlay = previousRoute.toLowerCase().includes('airplay');
-
-      if (reason === 'newDeviceAvailable' && !prevWasAirPlay) {
-        // A new output device became available. This fires for AirPlay,
-        // headphones, car audio, etc. When triggered via the AirPlay route
-        // picker, this indicates AirPlay connection.
-        _castState = 'connected';
-        _castDevice = { name: previousRoute, type: 'airplay' };
-      } else if (reason === 'oldDeviceUnavailable' && prevWasAirPlay) {
-        // The previous route was AirPlay and it became unavailable.
-        _castState = 'disconnected';
-        _castDevice = undefined;
-      }
-
-      if (wasAirPlay !== (_castState === 'connected')) {
-        store.setCastState({
-          state: _castState,
-          device: _castDevice,
-          isConnected: _castState === 'connected',
-        });
-      }
-    });
-
-    // Cache config: missing = disabled
-    if (options?.cache) {
-      _engine.setCacheEnabled(options.cache.enabled);
-      if (options.cache.maxSizeBytes !== undefined) {
-        _engine.setCacheMaxSize(options.cache.maxSizeBytes);
-      }
-    } else {
-      _engine.setCacheEnabled(false);
-    }
-
-    // Preload config: missing = disabled
-    if (options?.preload) {
-      _engine.setPreloadConfig(options.preload);
-      _engine.setPreloadEnabled(true);
-    } else {
-      _engine.setPreloadEnabled(false);
-    }
-
-    // Buffer config: missing = platform defaults (no call needed)
-    if (options?.buffer) {
-      _engine.setBufferConfig(options.buffer);
-    }
+    wireAirPlayDetection(_session);
+    applyCacheConfig(_engine, options?.cache);
+    applyPreloadConfig(_engine, options?.preload);
+    applyBufferConfig(_engine, options?.buffer);
 
     _isSetup = true;
+    log.info('setup', 'Aviation initialized');
   },
 
-  /**
-   * Tear down the audio/video system and release all resources.
-   *
-   * Stops playback, releases the engine and audio session, clears all
-   * listeners, and resets the singleton to its pre-setup state. After
-   * calling teardown, you can call `setup()` again to re-initialize.
-   *
-   * Typical use cases:
-   * - User logout (stop all playback, free resources)
-   * - App background cleanup
-   * - Hot-reload during development
-   *
-   * Safe to call multiple times or before setup — extra calls are no-ops.
-   *
-   * @example
-   * ```ts
-   * // On logout
-   * await Aviation.teardown();
-   *
-   * // Later, on re-login
-   * await Aviation.setup({ audio: { category: 'playback' } });
-   * ```
-   */
   async teardown(): Promise<void> {
     if (!_isSetup) return;
+    log.info('teardown', 'tearing down Aviation');
 
-    // Stop playback and release engine resources
     if (_engine) {
-      try {
-        await _engine.stop();
-      } catch {
-        // Ignore — engine may already be stopped or in error state
-      }
-      try {
-        _engine.release();
-      } catch {
-        // Ignore — release is best-effort
-      }
+      try { await _engine.stop(); } catch (e) { log.warn('teardown', 'engine stop failed', { error: e }); }
+      try { _engine.release(); } catch (e) { log.warn('teardown', 'engine release failed', { error: e }); }
     }
 
-    // Deactivate audio session
     if (_session) {
-      try {
-        await _session.deactivate();
-      } catch {
-        // Ignore — session may already be inactive
-      }
+      try { await _session.deactivate(); } catch (e) { log.warn('teardown', 'session deactivate failed', { error: e }); }
     }
 
-    // Release ads controller
-    if (_adsController) {
-      try {
-        _adsController.release();
-      } catch {
-        // Ignore — controller may already be released
-      }
-    }
+    releaseCastController();
+    releaseAdsController();
 
-    // Reset local state
     _engine = null;
     _session = null;
-    _adsController = null;
     _isSetup = false;
-    _castState = 'disconnected';
-    _castDevice = undefined;
 
-    // Reset remote command maps
-    _commandObservers.clear();
-    _commandOverrides.clear();
-
-    // Reset the reactive store (notifies hooks, then clears listeners)
+    resetRemoteCommands();
+    resetCastState();
+    resetAdsController();
     store.reset();
+
+    log.info('teardown', 'Aviation torn down');
+    resetLogger();
   },
 
-  /**
-   * Override a remote command with a custom JS handler.
-   *
-   * Native will suppress its default action for this command and only
-   * dispatch the event to JS. Your handler is responsible for performing
-   * the action (or choosing not to).
-   *
-   * Call `clearRemoteCommandOverride` to restore native default.
-   * Can be called before or after setup().
-   */
-  overrideRemoteCommand(
-    command: RemoteCommand,
-    handler: RemoteCommandHandler
-  ): void {
-    _commandOverrides.set(command, handler);
-    _engine?.overrideRemoteCommand(command);
+  overrideRemoteCommand(command: RemoteCommand, handler: (event: import('./specs/types.nitro').RemoteCommandEvent) => void): void {
+    _overrideRemoteCommand(command, handler, _engine);
   },
 
-  /**
-   * Remove a JS override for a command, restoring native default handling.
-   */
   clearRemoteCommandOverride(command: RemoteCommand): void {
-    _commandOverrides.delete(command);
-    _engine?.clearRemoteCommandOverride(command);
+    _clearRemoteCommandOverride(command, _engine);
   },
 
-  /**
-   * Subscribe to a remote command event (observer / listener).
-   * Always fires when the command is received, regardless of whether
-   * native handled it or JS overrode it. Use for analytics, UI updates, etc.
-   *
-   * Returns an unsubscribe function.
-   */
-  onRemoteCommand(
-    command: RemoteCommand,
-    callback: RemoteCommandHandler
-  ): () => void {
-    let observers = _commandObservers.get(command);
-    if (!observers) {
-      observers = new Set();
-      _commandObservers.set(command, observers);
-    }
-    observers.add(callback);
-    return () => {
-      observers!.delete(callback);
-    };
+  onRemoteCommand(command: RemoteCommand, callback: (event: import('./specs/types.nitro').RemoteCommandEvent) => void): () => void {
+    return _onRemoteCommand(command, callback);
   },
 
-  /** Whether setup() has completed. */
   get isSetup(): boolean {
     return _isSetup;
   },
 
-  /**
-   * Get the singleton PlaybackEngine instance.
-   * Throws if setup() hasn't been called.
-   */
   getEngine(): PlaybackEngineHybrid {
-    if (!_engine)
-      throw new Error(
-        '[Aviation] Not initialized. Call Aviation.setup() first.'
-      );
-    return _engine;
+    return getEngineOrThrow();
   },
 
-  /**
-   * Get the singleton AudioSession instance.
-   * Throws if setup() hasn't been called.
-   */
   getSession(): AudioSessionHybrid {
     if (!_session)
-      throw new Error(
-        '[Aviation] Not initialized. Call Aviation.setup() first.'
-      );
+      throw new Error('[Aviation] Not initialized. Call Aviation.setup() first.');
     return _session;
   },
 
-  // ─── Cache Management ─────────────────────────────────────────────
-
-  /** Clear the entire disk cache. Resolves when complete. */
   async clearCache(): Promise<void> {
-    const engine = this.getEngine();
-    return engine.clearCache();
+    return _clearCache(getEngineOrThrow);
   },
 
-  /** Get current cache size in bytes. */
   getCacheSize(): number {
-    return this.getEngine().getCacheSize();
+    return _getCacheSize(getEngineOrThrow);
   },
 
-  /** Check if a specific URI is cached. */
   isCached(uri: string): boolean {
-    return this.getEngine().isCached(uri);
+    return _isCached(getEngineOrThrow, uri);
   },
 
-  /** Enable or disable caching at runtime. */
   setCacheEnabled(enabled: boolean): void {
-    this.getEngine().setCacheEnabled(enabled);
+    _setCacheEnabled(getEngineOrThrow, enabled);
   },
 
-  /**
-   * Subscribe to cache hit/miss events.
-   * Events flow through the onPlaybackMetric channel.
-   * Returns an unsubscribe function.
-   */
-  onCacheEvent(
-    callback: (event: { uri: string; hit: boolean; bytes: number }) => void
-  ): () => void {
-    return store.subscribeCacheEvent(() => {
-      const evt = store.lastCacheEvent;
-      if (evt) callback(evt);
-    });
+  onCacheEvent(callback: (event: { uri: string; hit: boolean; bytes: number }) => void): () => void {
+    return _onCacheEvent(callback);
   },
 
-  /**
-   * Subscribe to playback metric events (cache, preload, TTFF).
-   * Returns an unsubscribe function.
-   */
   onPlaybackMetric(callback: (event: PlaybackMetricEvent) => void): () => void {
-    return store.subscribePlaybackMetric(() => {
-      const evt = store.lastPlaybackMetric;
-      if (evt) callback(evt);
-    });
+    return _onPlaybackMetric(callback);
   },
 
-  // ─── Preload ──────────────────────────────────────────────────────
-
-  /**
-   * Imperatively preload a list of items (L1 cache pre-download + L2 warm pool).
-   *
-   * Items are preloaded in the background. DRM and live content are skipped.
-   * Preloading must be enabled via `setup({ preload })` or `setPreloadEnabled(true)` first.
-   *
-   * @example
-   * ```ts
-   * const items = uris.map(uri => MediaItem.create({ uri }));
-   * Aviation.preload(items);
-   * ```
-   */
   preload(items: MediaItemHybrid[]): void {
-    this.getEngine().preload(items);
+    _preload(getEngineOrThrow, items);
   },
 
-  /**
-   * Update preload configuration at runtime.
-   * Changes take effect on the next queue change event.
-   */
   setPreloadConfig(config: PreloadConfig): void {
-    this.getEngine().setPreloadConfig(config);
+    _setPreloadConfig(getEngineOrThrow, config);
   },
 
-  /** Enable or disable preloading at runtime. */
   setPreloadEnabled(enabled: boolean): void {
-    this.getEngine().setPreloadEnabled(enabled);
+    _setPreloadEnabled(getEngineOrThrow, enabled);
   },
 
-  /** Update buffer configuration at runtime. Takes effect on next load. */
   setBufferConfig(config: BufferConfig): void {
-    this.getEngine().setBufferConfig(config);
+    _setBufferConfig(getEngineOrThrow, config);
   },
 
-  // ─── Ads Controller ─────────────────────────────────────────────
-
-  /**
-   * Register an ads controller (e.g., from @aviation/ima-ads).
-   *
-   * The ads controller operates as a sidecar to the playback engine.
-   * It subscribes to ad events and exposes ad state to hooks.
-   */
   setAdsController(controller: AdsController): void {
-    _adsController = controller;
-
-    // Wire ad event callbacks to update store state
-    controller.onAdBreakStarted((info) => {
-      store.setAdPlaying(info);
-    });
-
-    controller.onAdBreakEnded((_info) => {
-      store.setAdBreakEnded();
-    });
-
-    controller.onAdStarted((info) => {
-      store.setCurrentAd(info);
-    });
-
-    controller.onAdCompleted((_info) => {
-      store.setCurrentAd(undefined);
-    });
-
-    controller.onAdProgress((info) => {
-      store.setCurrentAd(info);
-    });
-
-    controller.onAdSkipped((_info) => {
-      store.setCurrentAd(undefined);
-    });
-
-    controller.onAllAdsCompleted(() => {
-      store.clearAdState();
-    });
-
-    controller.onAdError((_adError) => {
-      store.clearAdState();
-    });
+    _setAdsController(controller);
   },
 
-  /**
-   * Get the registered ads controller, or undefined if none.
-   */
   getAdsController(): AdsController | undefined {
-    return _adsController ?? undefined;
+    return _getAdsController();
+  },
+
+  setCastController(controller: import('./modules/castWiring').CastControllerLike): void {
+    _setCastController(controller, _engine);
+  },
+
+  getCastController(): import('./modules/castWiring').CastControllerLike | undefined {
+    return _getCastController();
   },
 };

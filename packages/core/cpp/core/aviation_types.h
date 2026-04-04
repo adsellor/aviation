@@ -388,6 +388,10 @@ typedef void (*AviationCommandListener)(const AviationCommandEvent *event, void 
 /** Domain event listener. */
 typedef void (*AviationDomainListener)(const AviationDomainEvent *event, void *user_data);
 
+/** Native handle retain/release — for platform bridges to manage opaque pointer lifetimes. */
+typedef void (*NativeHandleRetain)(void *);
+typedef void (*NativeHandleRelease)(void *);
+
 /* ─── Helper functions ────────────────────────────────────────────── */
 
 /** Compute normalized progress (0.0–1.0) for on-demand, 0.0 for live. */

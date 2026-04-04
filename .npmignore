@@ -1,0 +1,58 @@
+# Development files
+*.test.ts
+*.test.tsx
+*.spec.ts
+*.spec.tsx
+__tests__/
+__mocks__/
+
+# Source files (only ship built files)
+src/
+!lib/
+
+# Config files
+.eslintrc*
+.prettierrc*
+.release-it.json
+tsconfig.json
+tsconfig.*.json
+jest.config.js
+babel.config.js
+
+# Documentation
+*.md
+!README.md
+!CHANGELOG.md
+
+# CI/CD
+.github/
+.circleci/
+.travis.yml
+
+# IDE
+.vscode/
+.idea/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+*.tsbuildinfo
+coverage/
+.turbo/
+
+# Git
+.git/
+.gitignore
+
+# C/C++ tests
+packages/core/cpp/core/tests/
+*.dSYM/
+
+# Examples
+example/
+
+# Scripts
+scripts/

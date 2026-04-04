@@ -6,12 +6,19 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.util.Log
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.*
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem as Media3MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import com.margelo.nitro.aviation.SubtitleTrack
+import com.margelo.nitro.aviation.AudioTrack
 import androidx.media3.common.Player.REPEAT_MODE_OFF
 import androidx.media3.common.Player.REPEAT_MODE_ONE
 import androidx.media3.common.util.UnstableApi
@@ -54,6 +61,9 @@ class DecoderEventCallbacks {
 
     /** Called when the observed bitrate changes. */
     var onBitrateChange: ((bitrateBps: Long) -> Unit)? = null
+
+    /** Called when subtitle/audio tracks are discovered from the media. */
+    var onTracksDiscovered: ((subtitleTracks: Array<SubtitleTrack>, audioTracks: Array<AudioTrack>) -> Unit)? = null
 }
 
 /**
@@ -177,9 +187,17 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
     @Volatile
     private var lastReportedBitrate: Long = 0L
 
-    // MARK: - Time update timer
+    // MARK: - Time update timer (legacy)
 
     private var timeUpdateRunnable: Runnable? = null
+
+    // MARK: - Position streaming using Flow (replaces timer)
+    
+    private val positionFlow = MutableSharedFlow<Long>()
+    private var positionJob: Job? = null
+    private var lastReportedPosition = -1L
+    private var lastPositionUpdateTime = 0L
+    private var isScrubbing = false
 
     // MARK: - Shared OkHttp client
 
@@ -247,6 +265,9 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
             reason: Int
         ) {
             syncCachedPositions()
+            isScrubbing = reason == Player.DISCONTINUITY_REASON_SEEK
+            // Emit immediate position update for seeks
+            positionFlow.tryEmit(newPosition.positionMs)
         }
 
         override fun onEvents(player: Player, events: Player.Events) {
@@ -254,6 +275,10 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
                 events.contains(Player.EVENT_TRACKS_CHANGED)) {
                 reportBitrateIfChanged()
             }
+        }
+
+        override fun onTracksChanged(tracks: Tracks) {
+            discoverTracks(tracks)
         }
     }
 
@@ -292,14 +317,19 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
 
         // Apply buffer config if set before player creation
         val loadControl = bufferConfig?.let { config ->
+            val minBuffer = config.minBufferMs
+                ?: DefaultLoadControl.DEFAULT_MIN_BUFFER_MS
+            val maxBuffer = (config.maxBufferMs
+                ?: DefaultLoadControl.DEFAULT_MAX_BUFFER_MS)
+                .coerceAtLeast(minBuffer)
+            val playBuffer = (config.playBufferMs
+                ?: DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS)
+                .coerceAtMost(minBuffer)
             DefaultLoadControl.Builder()
                 .setBufferDurationsMs(
-                    config.minBufferMs
-                        ?: DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
-                    config.maxBufferMs
-                        ?: DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
-                    config.playBufferMs
-                        ?: DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
+                    minBuffer,
+                    maxBuffer,
+                    playBuffer,
                     DefaultLoadControl
                         .DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
                 )
@@ -480,6 +510,9 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
         released = true
         mainHandler.post {
             stopTimeUpdates()
+            // Cancel position streaming coroutine
+            positionJob?.cancel()
+            positionJob = null
             callbackThread.quitSafely()
             exoPlayer?.removeListener(playerListener)
             exoPlayer?.release()
@@ -586,35 +619,117 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
 
     private fun startTimeUpdates() {
         stopTimeUpdates()
-        val runnable = object : Runnable {
-            override fun run() {
-                if (released) return
-                val player = exoPlayer ?: return
-                val pos = player.currentPosition.toDouble()
-                val dur = if (player.duration == C.TIME_UNSET) 0.0 else player.duration.toDouble()
-                cachedCurrentTimeMs = pos
-                cachedDurationMs = dur
-                cachedBufferedPositionMs = player.bufferedPosition.toDouble()
-
-                val isLive = isLiveStream
-                val seekStart = seekableStartMs
-                val seekEnd = seekableEndMs
-
-                if (pos.isFinite() && dur.isFinite()) {
-                    callbackHandler.post {
-                        callbacks.onTimeUpdate?.invoke(pos, dur, seekStart, seekEnd, isLive)
-                    }
-                }
-                mainHandler.postDelayed(this, TIME_UPDATE_INTERVAL_MS)
-            }
-        }
-        timeUpdateRunnable = runnable
-        mainHandler.postDelayed(runnable, TIME_UPDATE_INTERVAL_MS)
+        initPositionStreaming()
     }
 
     private fun stopTimeUpdates() {
+        // Cancel position streaming coroutine
+        positionJob?.cancel()
+        positionJob = null
+        
+        // Remove legacy timer observer if it exists (for cleanup of old code)
         timeUpdateRunnable?.let { mainHandler.removeCallbacks(it) }
         timeUpdateRunnable = null
+    }
+
+    private fun initPositionStreaming() {
+        // Cancel any existing job
+        positionJob?.cancel()
+        
+        // Create position streaming coroutine
+        positionJob = CoroutineScope(Dispatchers.Main).launch {
+            // Combine multiple flows for position updates
+            combine(
+                // Flow that emits on player state changes
+                callbackFlow {
+                    val listener = object : Player.Listener {
+                        override fun onPlaybackStateChanged(state: Int) {
+                            trySend(exoPlayer?.currentPosition ?: 0L)
+                        }
+                        override fun onIsPlayingChanged(isPlaying: Boolean) {
+                            trySend(exoPlayer?.currentPosition ?: 0L)
+                        }
+                        override fun onPositionDiscontinuity(
+                            old: Player.PositionInfo,
+                            new: Player.PositionInfo,
+                            reason: Int
+                        ) {
+                            isScrubbing = reason == Player.DISCONTINUITY_REASON_SEEK
+                            trySend(new.positionMs)
+                        }
+                        override fun onPlaybackParametersChanged(params: androidx.media3.common.PlaybackParameters) {
+                            isScrubbing = params.speed > 1.1f
+                            trySend(exoPlayer?.currentPosition ?: 0L)
+                        }
+                    }
+                    exoPlayer?.addListener(listener)
+                    awaitClose { exoPlayer?.removeListener(listener) }
+                },
+                
+                // Flow that emits periodically while playing
+                flow {
+                    while (currentCoroutineContext().isActive) {
+                        if (exoPlayer?.isPlaying == true) {
+                            emit(exoPlayer?.currentPosition ?: 0L)
+                        }
+                        // Adaptive delay based on scrubbing state
+                        delay(if (isScrubbing) 50L else 500L)
+                    }
+                }
+            ) { eventPosition, timerPosition ->
+                // Use whichever position is more recent
+                maxOf(eventPosition, timerPosition)
+            }
+            .distinctUntilChanged { old, new ->
+                // Only emit if position changed by at least 50ms
+                kotlin.math.abs(old - new) < 50
+            }
+            .collect { position ->
+                handlePositionUpdate(position)
+            }
+        }
+    }
+
+    private suspend fun handlePositionUpdate(posMs: Long) {
+        val player = exoPlayer ?: return
+        
+        // Smart throttling
+        val now = System.currentTimeMillis()
+        val minInterval = if (isScrubbing) 50L else 500L
+        val timeSinceLastUpdate = now - lastPositionUpdateTime
+        val positionDelta = kotlin.math.abs(posMs - lastReportedPosition)
+        
+        // Skip if too soon and position hasn't changed significantly
+        if (timeSinceLastUpdate < minInterval && positionDelta < 100) {
+            return
+        }
+        
+        lastReportedPosition = posMs
+        lastPositionUpdateTime = now
+        
+        // Gather metadata
+        val durMs = player.duration.takeIf { it > 0 } ?: 0L
+        val seekableStart = 0L
+        val seekableEnd = durMs
+        val isLive = isLiveStream
+        
+        // Update cached positions
+        cachedCurrentTimeMs = posMs.toDouble()
+        cachedDurationMs = durMs.toDouble()
+        cachedBufferedPositionMs = player.bufferedPosition.toDouble()
+        
+        // Push update through callbacks (on main thread)
+        withContext(Dispatchers.Main) {
+            callbackHandler.post {
+                callbacks.onTimeUpdate?.invoke(
+                    posMs.toDouble(),
+                    durMs.toDouble(),
+                    seekableStart.toDouble(),
+                    seekableEnd.toDouble(),
+                    isLive
+                )
+            }
+        }
     }
 
     // MARK: - Private: bitrate change detection
@@ -633,6 +748,91 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
             callbackHandler.post {
                 callbacks.onBitrateChange?.invoke(bitrate)
             }
+        }
+    }
+
+    // MARK: - Track discovery
+
+    /**
+     * Parse subtitle and audio tracks from ExoPlayer's Tracks object.
+     *
+     * ExoPlayer track model:
+     * - Tracks contains TrackGroup entries, each with a type (C.TRACK_TYPE_TEXT, C.TRACK_TYPE_AUDIO, etc.)
+     * - Each TrackGroup has multiple Format entries (one per quality/variant)
+     * - For text tracks: each TrackGroup typically has one Format per subtitle track
+     * - For audio tracks: each TrackGroup typically has one Format per audio language/variant
+     *
+     * We flatten all track groups of each type into a single indexed list.
+     *
+     * CEA-608/708 detection on Android:
+     * - Format.sampleMimeType == "application/cea-608" or "application/cea-708"
+     * - These are in-band captions embedded in the video stream
+     *
+     * Forced subtitles on Android:
+     * - Format.selectionFlags has C.SELECTION_FLAG_FORCED bit set
+     */
+    private fun discoverTracks(tracks: Tracks) {
+        val subtitleTracks = mutableListOf<SubtitleTrack>()
+        val audioTracks = mutableListOf<AudioTrack>()
+        var subtitleIdx = 0
+        var audioIdx = 0
+
+        for (group in tracks.groups) {
+            when (group.type) {
+                C.TRACK_TYPE_TEXT -> {
+                    for (i in 0 until group.length) {
+                        val format = group.getTrackFormat(i)
+                        val language = format.language ?: ""
+                        val label = format.label ?: ""
+
+                        // CEA-608/708 detection via MIME type
+                        val isCC = format.sampleMimeType?.let { mime ->
+                            mime == "application/cea-608" || mime == "application/cea-708"
+                        } ?: false
+
+                        // Forced subtitle detection via selection flags
+                        val isForced = (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0
+
+                        subtitleTracks.add(
+                            SubtitleTrack(
+                                index = subtitleIdx.toDouble(),
+                                language = language,
+                                label = label,
+                                isForced = isForced,
+                                isClosedCaption = isCC
+                            )
+                        )
+                        subtitleIdx++
+                    }
+                }
+
+                C.TRACK_TYPE_AUDIO -> {
+                    for (i in 0 until group.length) {
+                        val format = group.getTrackFormat(i)
+                        val language = format.language ?: ""
+                        val label = format.label ?: ""
+                        val channelCount = format.channelCount.takeIf { it != Format.NO_VALUE } ?: 0
+
+                        audioTracks.add(
+                            AudioTrack(
+                                index = audioIdx.toDouble(),
+                                language = language,
+                                label = label,
+                                channelCount = channelCount.toDouble()
+                            )
+                        )
+                        audioIdx++
+                    }
+                }
+            }
+        }
+
+        // Fire callback on the callback handler thread (same pattern as other decoder events)
+        callbackHandler.post {
+            callbacks.onTracksDiscovered?.invoke(
+                subtitleTracks.toTypedArray(),
+                audioTracks.toTypedArray()
+            )
         }
     }
 

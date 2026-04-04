@@ -1,4 +1,5 @@
 import { NitroModules } from 'react-native-nitro-modules';
+import { Aviation } from '@react-native-aviation/core';
 import type {
   CastControllerFactory,
   CastConfig,
@@ -33,15 +34,8 @@ export function enableCast(config: CastConfig): CastController {
 
   controller.startDiscovery();
 
-  // Wire session callbacks to update Aviation's cast state
-  controller.onSessionStarted(() => {
-    // Aviation will detect route change via audio session on iOS
-    // On Android, we update cast state directly via internal API
-  });
-
-  controller.onSessionEnded(() => {
-    // Cast session ended — playback returns to local
-  });
+  // Register with Aviation — wires session callbacks to useCastState()
+  Aviation.setCastController(controller);
 
   _castController = controller;
   return controller;

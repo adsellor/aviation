@@ -120,20 +120,66 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     private var playPromise: Promise<Void>?
     private var seekPromise: Promise<Void>?
 
+    /// Last decoder error details, captured from AVIATION_EVT_ERROR_OCCURRED
+    /// so that promise rejections include the actual error message/code.
+    private var lastErrorMessage: String?
+    private var lastErrorCode: String?
+
+    // MARK: - Released flag (CRSH-04 — mirrors Android @Volatile released flag)
+    private var _released: Bool = false
+
+    // MARK: - Safe promise wrappers (CRSH-04)
+    // Nitro v0.33.9 calls fatalError() on double-settle. These wrappers prevent crashes.
+    // Also guards against "Promise was destroyed" when promises are superseded by new commands.
+
+    private func safeResolve(_ promise: Promise<Void>?) {
+        guard let promise else { return }
+        do { try promise.resolve(withResult: ()) } catch {
+            #if DEBUG
+                NSLog("[Aviation] Promise already settled, ignoring resolve")
+            #endif
+        }
+    }
+
+    private func safeReject(_ promise: Promise<Void>?, error: Error) {
+        guard let promise else { return }
+        do { try promise.reject(withError: error) } catch {
+            #if DEBUG
+                NSLog("[Aviation] Promise already settled, ignoring reject: %@", error.localizedDescription)
+            #endif
+        }
+    }
+
     // MARK: - Listener generation
 
     private var listenerGeneration: Int = 0
 
     // MARK: - JS callbacks
 
-    private var stateChangeCallbacks: [(PlaybackState) -> Void] = []
-    private var mediaPositionChangeCallbacks: [(MediaPosition) -> Void] = []
-    private var currentItemChangeCallbacks: [((any HybridMediaItemSpec)?, ItemSource) -> Void] = []
-    private var remoteCommandCallbacks: [(RemoteCommandEvent) -> Void] = []
-    private var errorCallbacks: [(String, String) -> Void] = []
-    private var playbackEndedCallbacks: [() -> Void] = []
-    private var queueEndCallbacks: [() -> Void] = []
-    private var playbackMetricCallbacks: [(PlaybackMetricEvent) -> Void] = []
+    /// Subscription-ID tracking — mirrors C event bus pattern (aviation_event_bus.c:63-85)
+    private struct CallbackEntry<T> {
+        let id: UInt32
+        let callback: T
+    }
+
+    private var nextCallbackId: UInt32 = 1
+
+    private var stateChangeEntries: [CallbackEntry<(PlaybackState) -> Void>] = []
+    private var mediaPositionChangeEntries: [CallbackEntry<(MediaPosition) -> Void>] = []
+    private var currentItemChangeEntries: [CallbackEntry<((any HybridMediaItemSpec)?, ItemSource) -> Void>] = []
+    private var remoteCommandEntries: [CallbackEntry<(RemoteCommandEvent) -> Void>] = []
+    private var errorEntries: [CallbackEntry<(String, String) -> Void>] = []
+    private var playbackEndedEntries: [CallbackEntry<() -> Void>] = []
+    private var queueEndEntries: [CallbackEntry<() -> Void>] = []
+    private var playbackMetricEntries: [CallbackEntry<(PlaybackMetricEvent) -> Void>] = []
+    private var tracksAvailableEntries: [CallbackEntry<(AvailableTracks) -> Void>] = []
+
+    // MARK: - Track state (cached for sync property reads)
+
+    /// Cached discovered tracks. Updated when decoder reports track discovery.
+    /// Read by availableSubtitleTracks and availableAudioTracks getters.
+    private var _availableSubtitleTracks: [SubtitleTrack] = []
+    private var _availableAudioTracks: [AudioTrack] = []
 
     // MARK: - Now Playing
 
@@ -151,8 +197,8 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             }
             // Always notify JS
             let event = RemoteCommandEvent(command: command, positionMs: positionMs, intervalMs: intervalMs)
-            for cb in remoteCommandCallbacks {
-                cb(event)
+            for entry in remoteCommandEntries {
+                entry.callback(event)
             }
         }
         return adapter
@@ -161,7 +207,16 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     // MARK: - Initialization
 
     override init() {
-        coordinator = aviation_coordinator_create()
+        coordinator = aviation_coordinator_create(
+            { ptr in  // retain_fn — ARC retain
+                guard let ptr else { return }
+                _ = Unmanaged<AnyObject>.fromOpaque(ptr).retain()
+            },
+            { ptr in  // release_fn — ARC release
+                guard let ptr else { return }
+                Unmanaged<AnyObject>.fromOpaque(ptr).release()
+            }
+        )
         super.init()
 
         // Create DRM adapter with event bus, coordinator, and queue item provider
@@ -251,6 +306,22 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             event.videoBitrateBps = bitrateBps
             event.audioBitrateBps = 0  // iOS cannot separate audio bitrate
             aviation_coordinator_on_decoder_event(coord, &event)
+        }
+
+        decoder.callbacks.onTracksDiscovered = { [weak self] subtitleTracks, audioTracks in
+            guard let self else { return }
+            // Cache for sync property reads
+            _availableSubtitleTracks = subtitleTracks
+            _availableAudioTracks = audioTracks
+
+            // Re-apply stored track selections to the new item
+            reapplyTrackSelections()
+
+            // Fire JS callbacks
+            let tracks = AvailableTracks(subtitleTracks: subtitleTracks, audioTracks: audioTracks)
+            for entry in tracksAvailableEntries {
+                entry.callback(tracks)
+            }
         }
     }
 
@@ -353,11 +424,17 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
                 NSLog("[Aviation] DECODER_LOAD uri=%@", context.uri)
             #endif
 
+            // Reset track state from previous item before loading new media
+            _availableSubtitleTracks = []
+            _availableAudioTracks = []
+
             pipeline.dispatchLoad(event: event, context: context) { [weak self] ctx in
                 guard let self else { return }
 
-                // TTFF: determine source and capture decoder start
-                if ctx.preloadedItem != nil {
+                // TTFF: determine source and capture decoder start.
+                // Warm pool is only valid if content is still cached (not cleared).
+                let warmPoolValid = ctx.preloadedItem != nil && cacheAdapter.isCached(uri: ctx.uri)
+                if warmPoolValid {
                     ttffSource = "warm_pool"
                 } else if ctx.cacheHit {
                     ttffSource = "cache_hit"
@@ -367,18 +444,28 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
                 ttffUri = ctx.uri
                 ttffDecoderStart = CFAbsoluteTimeGetCurrent()
 
-                // Check for warm pool item first (preloaded AVPlayerItem)
-                if let warmItem = ctx.preloadedItem {
-                    // Extract asset from warm pool item and use existing handleLoad
-                    if let warmAsset = warmItem.asset as? AVURLAsset {
-                        decoder.handleLoad(
-                            asset: warmAsset,
-                            startPositionMs: ctx.nativeItem?.startPositionMs,
-                            endPositionMs: ctx.nativeItem?.endPositionMs,
-                            contentKeySession: ctx.contentKeySession
-                        )
-                    }
+                // Check for warm pool item first (preloaded AVPlayerItem).
+                // Only use it if the content is still cached on disk. After clearCache(),
+                // in-flight preloads can re-populate the warm pool with items whose
+                // cache-aware assets reference deleted files. These stale items cause
+                // AVPlayer to fail with -12860 because the resource loader delegate
+                // can't serve data from a stale asset.
+                let useWarmPool: Bool
+                if let warmItem = ctx.preloadedItem,
+                   let warmAsset = warmItem.asset as? AVURLAsset,
+                   cacheAdapter.isCached(uri: ctx.uri)
+                {
+                    decoder.handleLoad(
+                        asset: warmAsset,
+                        startPositionMs: ctx.nativeItem?.startPositionMs,
+                        endPositionMs: ctx.nativeItem?.endPositionMs,
+                        contentKeySession: ctx.contentKeySession
+                    )
+                    useWarmPool = true
                 } else {
+                    useWarmPool = false
+                }
+                if !useWarmPool {
                     // Asset creation: use prepared asset from cache interceptor, or create plain
                     let asset: AVURLAsset
                     if let prepared = ctx.preparedAsset {
@@ -495,8 +582,8 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
                 NSLog("[Aviation] Engine: %@ -> %@",
                       String(describing: oldState), String(describing: newState))
             #endif
-            for cb in stateChangeCallbacks {
-                cb(newState)
+            for entry in stateChangeEntries {
+                entry.callback(newState)
             }
 
             // Push current position to Now Playing BEFORE state change so
@@ -523,11 +610,11 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
                 let ttffSourceEnum = TtffSource(fromString: ttffSource == "warm_pool" ? "warmPool" : (ttffSource == "cache_hit" ? "cacheHit" : "cold"))
                 let totalMetric = PlaybackMetricEvent(type: .ttfftotal, uri: ttffUri, bytes: nil, layer: nil, durationMs: ttffTotalMs, source: ttffSourceEnum, error: nil)
                 let decoderMetric = PlaybackMetricEvent(type: .ttffdecoder, uri: ttffUri, bytes: nil, layer: nil, durationMs: ttffDecoderMs, source: ttffSourceEnum, error: nil)
-                for cb in playbackMetricCallbacks {
-                    cb(totalMetric)
+                for entry in playbackMetricEntries {
+                    entry.callback(totalMetric)
                 }
-                for cb in playbackMetricCallbacks {
-                    cb(decoderMetric)
+                for entry in playbackMetricEntries {
+                    entry.callback(decoderMetric)
                 }
             }
 
@@ -578,8 +665,8 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             )
             _prevDurationMs = jsDurationMs
 
-            for cb in mediaPositionChangeCallbacks {
-                cb(_mediaPosition)
+            for entry in mediaPositionChangeEntries {
+                entry.callback(_mediaPosition)
             }
 
             // Push to Now Playing when duration first resolves (so the time
@@ -625,8 +712,8 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             }
 
         case AVIATION_EVT_PLAYBACK_ENDED:
-            for cb in playbackEndedCallbacks {
-                cb()
+            for entry in playbackEndedEntries {
+                entry.callback()
             }
             // Auto-advance is now handled by the C coordinator internally
             // We just need to trigger it
@@ -637,8 +724,13 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         case AVIATION_EVT_ERROR_OCCURRED:
             let message = String(cCharArray: event.errorMessage)
             let code = String(cCharArray: event.errorCode)
-            for cb in errorCallbacks {
-                cb(message, code)
+            // Capture for promise rejections — the error event fires before
+            // the state change to .error, so these are available when
+            // handlePromisesForStateChange rejects pending promises.
+            lastErrorMessage = message
+            lastErrorCode = code
+            for entry in errorEntries {
+                entry.callback(message, code)
             }
 
         case AVIATION_EVT_RATE_CHANGED:
@@ -661,30 +753,30 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             break
 
         case AVIATION_EVT_QUEUE_END:
-            for cb in queueEndCallbacks {
-                cb()
+            for entry in queueEndEntries {
+                entry.callback()
             }
 
         case AVIATION_EVT_CACHE_HIT:
             let uri = String(cCharArray: event.cacheUri)
             let metric = PlaybackMetricEvent(type: .cachehit, uri: uri, bytes: Double(event.cacheBytes), layer: nil, durationMs: nil, source: nil, error: nil)
-            for cb in playbackMetricCallbacks {
-                cb(metric)
+            for entry in playbackMetricEntries {
+                entry.callback(metric)
             }
 
         case AVIATION_EVT_CACHE_MISS:
             let uri = String(cCharArray: event.cacheUri)
             let metric = PlaybackMetricEvent(type: .cachemiss, uri: uri, bytes: nil, layer: nil, durationMs: nil, source: nil, error: nil)
-            for cb in playbackMetricCallbacks {
-                cb(metric)
+            for entry in playbackMetricEntries {
+                entry.callback(metric)
             }
 
         case AVIATION_EVT_PRELOAD_STARTED:
             let uri = String(cCharArray: event.preloadUri)
             let layer = Double(event.preloadLayer)
             let metric = PlaybackMetricEvent(type: .preloadstarted, uri: uri, bytes: nil, layer: layer, durationMs: nil, source: nil, error: nil)
-            for cb in playbackMetricCallbacks {
-                cb(metric)
+            for entry in playbackMetricEntries {
+                entry.callback(metric)
             }
 
         case AVIATION_EVT_PRELOAD_COMPLETED:
@@ -692,8 +784,8 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             let layer = Double(event.preloadLayer)
             let durationMs = Double(event.preloadDurationMs)
             let metric = PlaybackMetricEvent(type: .preloadcompleted, uri: uri, bytes: nil, layer: layer, durationMs: durationMs, source: nil, error: nil)
-            for cb in playbackMetricCallbacks {
-                cb(metric)
+            for entry in playbackMetricEntries {
+                entry.callback(metric)
             }
 
         default:
@@ -706,42 +798,39 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         switch (oldState, newState) {
         case (.loading, .ready):
             // Item loaded successfully
-            if let promise = loadPromise {
-                promise.resolve(withResult: ())
-                loadPromise = nil
-            }
+            safeResolve(loadPromise)
+            loadPromise = nil
 
         case (_, .playing):
             // Playback started/resumed
-            if let promise = playPromise {
-                promise.resolve(withResult: ())
-                playPromise = nil
-            }
+            safeResolve(playPromise)
+            playPromise = nil
             // Also resolve load promise if transitioning directly (auto-play)
-            if let promise = loadPromise {
-                promise.resolve(withResult: ())
-                loadPromise = nil
-            }
+            safeResolve(loadPromise)
+            loadPromise = nil
 
         case (_, .error):
-            // Error — reject pending promises
+            // Error — reject pending promises with actual decoder error details
+            let desc = lastErrorMessage ?? "Playback error"
+            let errCode = lastErrorCode ?? "UNKNOWN"
             let error = NSError(domain: "aviation", code: -8,
-                                userInfo: [NSLocalizedDescriptionKey: "Playback error"])
-            if let promise = loadPromise {
-                promise.reject(withError: error)
-                loadPromise = nil
-            }
-            if let promise = playPromise {
-                promise.reject(withError: error)
-                playPromise = nil
-            }
+                                userInfo: [
+                                    NSLocalizedDescriptionKey: "\(desc) [\(errCode)]",
+                                ])
+            lastErrorMessage = nil
+            lastErrorCode = nil
+            safeReject(loadPromise, error: error)
+            loadPromise = nil
+            safeReject(playPromise, error: error)
+            playPromise = nil
+            // CRSH-04: Also reject seekPromise on error
+            safeReject(seekPromise, error: error)
+            seekPromise = nil
 
         case (_, .stopped):
-            // Stopped — resolve any pending seek, reject load/play
-            if let promise = seekPromise {
-                promise.resolve(withResult: ())
-                seekPromise = nil
-            }
+            // Stopped — resolve any pending seek
+            safeResolve(seekPromise)
+            seekPromise = nil
 
         default:
             break
@@ -767,6 +856,10 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     var isLoaded: Bool {
         _state == .ready || _state == .playing || _state == .paused || _state == .buffering
     }
+
+    var availableSubtitleTracks: [SubtitleTrack] { _availableSubtitleTracks }
+
+    var availableAudioTracks: [AudioTrack] { _availableAudioTracks }
 
     // MARK: - Player Properties (sync get/set — C coordinator is source of truth)
 
@@ -813,6 +906,11 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
         DispatchQueue.main.async { [weak self] in
             guard let self, let coord = coordinator else { return }
+            if _released {
+                safeReject(promise, error: NSError(domain: "aviation", code: -10,
+                    userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
+                return
+            }
 
             // Reject pending promises
             rejectPendingPromises(reason: "Superseded by new load")
@@ -847,6 +945,11 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
         DispatchQueue.main.async { [weak self] in
             guard let self, let coord = coordinator else { return }
+            if _released {
+                safeReject(promise, error: NSError(domain: "aviation", code: -10,
+                    userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
+                return
+            }
 
             // Reject pending promises
             rejectPendingPromises(reason: "Superseded by new loadAndPlay")
@@ -878,17 +981,30 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
         DispatchQueue.main.async { [weak self] in
             guard let self, let coord = coordinator else { return }
-
-            guard _state == .ready || _state == .paused || _state == .loading || _state == .error else {
-                promise.reject(withError: NSError(domain: "aviation", code: -3,
-                                                  userInfo: [NSLocalizedDescriptionKey: "Cannot play from state '\(_state.stringValue)'"]))
+            if _released {
+                safeReject(promise, error: NSError(domain: "aviation", code: -10,
+                    userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
                 return
             }
 
-            if let old = playPromise {
-                old.reject(withError: NSError(domain: "aviation", code: -10,
-                                              userInfo: [NSLocalizedDescriptionKey: "Superseded by new play()"]))
+            // Already playing — no-op. Idle — need to load first.
+            if _state == .playing {
+                safeResolve(promise)
+                return
             }
+            if _state == .idle {
+                safeReject(promise, error: NSError(domain: "aviation", code: -3,
+                                                   userInfo: [NSLocalizedDescriptionKey: "Cannot play: no media loaded"]))
+                return
+            }
+            // Buffering = auto-resumes when data arrives.
+            if _state == .buffering {
+                safeResolve(promise)
+                return
+            }
+
+            safeReject(playPromise, error: NSError(domain: "aviation", code: -10,
+                                                   userInfo: [NSLocalizedDescriptionKey: "Superseded by new play()"]))
             playPromise = promise
 
             // Route through C coordinator — it will emit DECODER_PLAY command
@@ -898,7 +1014,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             if decoder.avPlayer?.timeControlStatus == .playing {
                 _state = .playing
                 playPromise = nil
-                promise.resolve(withResult: ())
+                safeResolve(promise)
             }
         }
 
@@ -909,8 +1025,13 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         let promise = Promise<Void>()
         DispatchQueue.main.async { [weak self] in
             guard let self, let coord = coordinator else { return }
+            if _released {
+                safeReject(promise, error: NSError(domain: "aviation", code: -10,
+                    userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
+                return
+            }
             aviation_coordinator_pause(coord)
-            promise.resolve(withResult: ())
+            self.safeResolve(promise)
         }
         return promise
     }
@@ -919,6 +1040,11 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         let promise = Promise<Void>()
         DispatchQueue.main.async { [weak self] in
             guard let self, let coord = coordinator else { return }
+            if _released {
+                safeReject(promise, error: NSError(domain: "aviation", code: -10,
+                    userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
+                return
+            }
             rejectPendingPromises(reason: "Player stopped")
             aviation_coordinator_stop(coord)
             _currentItem = nil
@@ -928,7 +1054,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
                 currentMs: 0, durationMs: 0, seekableStartMs: 0, seekableEndMs: 0,
                 isLive: false, progress: 0, liveEdgeOffsetMs: 0, isAtLiveEdge: false
             )
-            promise.resolve(withResult: ())
+            self.safeResolve(promise)
         }
         return promise
     }
@@ -937,9 +1063,12 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         let promise = Promise<Void>()
         DispatchQueue.main.async { [weak self] in
             guard let self, let coord = coordinator else { return }
-            if let old = seekPromise {
-                old.resolve(withResult: ())
+            if _released {
+                safeReject(promise, error: NSError(domain: "aviation", code: -10,
+                    userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
+                return
             }
+            safeResolve(seekPromise)
             seekPromise = promise
 
             aviation_coordinator_seek_to(coord, Int64(positionMs))
@@ -948,16 +1077,17 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                 guard let self, seekPromise === promise else { return }
                 seekPromise = nil
-                promise.resolve(withResult: ())
+                self.safeResolve(promise)
             }
         }
         return promise
     }
 
     func release() throws {
+        _released = true  // Set synchronously BEFORE async dispatch
+        rejectPendingPromises(reason: "Engine released")
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            rejectPendingPromises(reason: "Engine released")
             if let coord = coordinator {
                 aviation_coordinator_destroy(coord)
                 coordinator = nil
@@ -1037,8 +1167,8 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
         let newIndex = aviation_coordinator_skip_next(coord)
         if newIndex < 0 {
-            for cb in queueEndCallbacks {
-                cb()
+            for entry in queueEndEntries {
+                entry.callback()
             }
             let promise = Promise<Void>()
             promise.reject(withError: NSError(domain: "aviation", code: -20,
@@ -1248,8 +1378,11 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         let promise = Promise<Void>()
         DispatchQueue.global(qos: .utility).async { [weak self] in
             self?.cacheAdapter.clearCache()
-            DispatchQueue.main.async {
-                promise.resolve(withResult: ())
+            // Evict preloaded items — they may hold cache-aware assets
+            // referencing files that were just deleted.
+            self?.preloadAdapter?.clearWarmPool()
+            DispatchQueue.main.async { [weak self] in
+                self?.safeResolve(promise)
             }
         }
         return promise
@@ -1275,99 +1408,224 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
     // MARK: - Events (callback registration)
 
+    func clearCallbacks() throws {
+        // Dispatch to main to ensure serial ordering with on* async appends.
+        // Main queue is serial — clear dispatched first, then 8 appends follow in FIFO order.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            listenerGeneration += 1  // Invalidates all old wrapped closures
+            clearAllCallbacks()      // Removes stale closure references
+        }
+    }
+
     func onStateChange(callback: @escaping (PlaybackState) -> Void) throws {
         let gen = listenerGeneration
+        let id = nextCallbackId
+        nextCallbackId &+= 1  // Wrapping add (UInt32 overflow safe)
         let wrapped: (PlaybackState) -> Void = { [weak self] state in
             guard let self, listenerGeneration == gen else { return }
             callback(state)
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, listenerGeneration == gen else { return }
-            stateChangeCallbacks.append(wrapped)
+            stateChangeEntries.append(CallbackEntry(id: id, callback: wrapped))
         }
     }
 
     func onMediaPositionChange(callback: @escaping (MediaPosition) -> Void) throws {
         let gen = listenerGeneration
+        let id = nextCallbackId
+        nextCallbackId &+= 1
         let wrapped: (MediaPosition) -> Void = { [weak self] pos in
             guard let self, listenerGeneration == gen else { return }
             callback(pos)
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, listenerGeneration == gen else { return }
-            mediaPositionChangeCallbacks.append(wrapped)
+            mediaPositionChangeEntries.append(CallbackEntry(id: id, callback: wrapped))
         }
     }
 
     func onCurrentItemChange(callback: @escaping ((any HybridMediaItemSpec)?, ItemSource) -> Void) throws {
         let gen = listenerGeneration
+        let id = nextCallbackId
+        nextCallbackId &+= 1
         let wrapped: ((any HybridMediaItemSpec)?, ItemSource) -> Void = { [weak self] item, source in
             guard let self, listenerGeneration == gen else { return }
             callback(item, source)
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, listenerGeneration == gen else { return }
-            currentItemChangeCallbacks.append(wrapped)
+            currentItemChangeEntries.append(CallbackEntry(id: id, callback: wrapped))
         }
     }
 
     func onRemoteCommand(callback: @escaping (RemoteCommandEvent) -> Void) throws {
         let gen = listenerGeneration
+        let id = nextCallbackId
+        nextCallbackId &+= 1
         let wrapped: (RemoteCommandEvent) -> Void = { [weak self] event in
             guard let self, listenerGeneration == gen else { return }
             callback(event)
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, listenerGeneration == gen else { return }
-            remoteCommandCallbacks.append(wrapped)
+            remoteCommandEntries.append(CallbackEntry(id: id, callback: wrapped))
         }
     }
 
     func onError(callback: @escaping (String, String) -> Void) throws {
         let gen = listenerGeneration
+        let id = nextCallbackId
+        nextCallbackId &+= 1
         let wrapped: (String, String) -> Void = { [weak self] msg, code in
             guard let self, listenerGeneration == gen else { return }
             callback(msg, code)
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, listenerGeneration == gen else { return }
-            errorCallbacks.append(wrapped)
+            errorEntries.append(CallbackEntry(id: id, callback: wrapped))
         }
     }
 
     func onPlaybackEnded(callback: @escaping () -> Void) throws {
         let gen = listenerGeneration
+        let id = nextCallbackId
+        nextCallbackId &+= 1
         let wrapped: () -> Void = { [weak self] in
             guard let self, listenerGeneration == gen else { return }
             callback()
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, listenerGeneration == gen else { return }
-            playbackEndedCallbacks.append(wrapped)
+            playbackEndedEntries.append(CallbackEntry(id: id, callback: wrapped))
         }
     }
 
     func onQueueEnd(callback: @escaping () -> Void) throws {
         let gen = listenerGeneration
+        let id = nextCallbackId
+        nextCallbackId &+= 1
         let wrapped: () -> Void = { [weak self] in
             guard let self, listenerGeneration == gen else { return }
             callback()
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, listenerGeneration == gen else { return }
-            queueEndCallbacks.append(wrapped)
+            queueEndEntries.append(CallbackEntry(id: id, callback: wrapped))
         }
     }
 
     func onPlaybackMetric(callback: @escaping (PlaybackMetricEvent) -> Void) throws {
         let gen = listenerGeneration
+        let id = nextCallbackId
+        nextCallbackId &+= 1
         let wrapped: (PlaybackMetricEvent) -> Void = { [weak self] event in
             guard let self, listenerGeneration == gen else { return }
             callback(event)
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, listenerGeneration == gen else { return }
-            playbackMetricCallbacks.append(wrapped)
+            playbackMetricEntries.append(CallbackEntry(id: id, callback: wrapped))
+        }
+    }
+
+    func onTracksAvailable(callback: @escaping (AvailableTracks) -> Void) throws {
+        let gen = listenerGeneration
+        let id = nextCallbackId
+        nextCallbackId &+= 1
+        let wrapped: (AvailableTracks) -> Void = { [weak self] tracks in
+            guard let self, listenerGeneration == gen else { return }
+            callback(tracks)
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, listenerGeneration == gen else { return }
+            tracksAvailableEntries.append(CallbackEntry(id: id, callback: wrapped))
+        }
+    }
+
+    // MARK: - Track Selection
+    //
+    // Selections are stored so they persist across item changes.
+    // The decoder's onTracksDiscovered callback (fired after readyToPlay)
+    // triggers reapplyTrackSelections() to apply stored values to the new item.
+
+    private var _videoTrackSelection = VideoTrackSelection(type: .auto, value: nil)
+    private var _subtitleTrackSelection = SubtitleTrackSelection(type: .auto, value: nil)
+    private var _audioTrackSelection = AudioTrackSelection(type: .auto, value: nil)
+
+    func selectVideoTrack(selection: VideoTrackSelection) throws {
+        _videoTrackSelection = selection
+        applyVideoTrackToCurrentItem()
+    }
+
+    func selectSubtitleTrack(selection: SubtitleTrackSelection) throws {
+        _subtitleTrackSelection = selection
+        applySubtitleTrackToCurrentItem()
+    }
+
+    func selectAudioTrack(selection: AudioTrackSelection) throws {
+        _audioTrackSelection = selection
+        applyAudioTrackToCurrentItem()
+    }
+
+    /// Called after each new item reaches readyToPlay (from onTracksDiscovered path).
+    private func reapplyTrackSelections() {
+        applyVideoTrackToCurrentItem()
+        applySubtitleTrackToCurrentItem()
+        applyAudioTrackToCurrentItem()
+    }
+
+    private func applyVideoTrackToCurrentItem() {
+        guard let item = decoder.avPlayer?.currentItem else { return }
+        switch _videoTrackSelection.type {
+        case .auto:
+            item.preferredMaximumResolution = .zero
+        case .disabled:
+            item.preferredMaximumResolution = CGSize(width: 1, height: 1)
+        case .resolution:
+            let height = _videoTrackSelection.value.flatMap { Int($0) } ?? 0
+            item.preferredMaximumResolution = CGSize(width: Int.max, height: height)
+        case .index:
+            break // Not supported on iOS HLS
+        }
+    }
+
+    private func applySubtitleTrackToCurrentItem() {
+        guard let item = decoder.avPlayer?.currentItem,
+              item.status == .readyToPlay,
+              let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) else { return }
+        switch _subtitleTrackSelection.type {
+        case .auto:
+            item.selectMediaOptionAutomatically(in: group)
+        case .disabled:
+            item.select(nil, in: group)
+        case .language:
+            guard let lang = _subtitleTrackSelection.value else { return }
+            let options = AVMediaSelectionGroup.mediaSelectionOptions(from: group.options, with: Locale(identifier: lang))
+            if let match = options.first { item.select(match, in: group) }
+        case .index:
+            guard let indexStr = _subtitleTrackSelection.value, let index = Int(indexStr),
+                  index >= 0 && index < group.options.count else { return }
+            item.select(group.options[index], in: group)
+        }
+    }
+
+    private func applyAudioTrackToCurrentItem() {
+        guard let item = decoder.avPlayer?.currentItem,
+              item.status == .readyToPlay,
+              let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible) else { return }
+        switch _audioTrackSelection.type {
+        case .auto:
+            item.selectMediaOptionAutomatically(in: group)
+        case .language:
+            guard let lang = _audioTrackSelection.value else { return }
+            let options = AVMediaSelectionGroup.mediaSelectionOptions(from: group.options, with: Locale(identifier: lang))
+            if let match = options.first { item.select(match, in: group) }
+        case .index:
+            guard let indexStr = _audioTrackSelection.value, let index = Int(indexStr),
+                  index >= 0 && index < group.options.count else { return }
+            item.select(group.options[index], in: group)
         }
     }
 
@@ -1502,7 +1760,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             }
             // Store native handle — the coordinator passes this through in DECODER_LOAD
             // commands so the adapter can access platform-specific properties (headers, DRM, etc.)
-            core.nativeHandle = Unmanaged.passUnretained(hybrid).toOpaque()
+            core.nativeHandle = Unmanaged.passRetained(hybrid).toOpaque()
         } else {
             core.mediaType = Int32(AVIATION_MEDIA_AUDIO_ON_DEMAND.rawValue)
         }
@@ -1531,37 +1789,34 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     private func fireCurrentItemChangeCallbacks() {
         let item = _currentItem
         let source = _currentItemSource
-        for cb in currentItemChangeCallbacks {
-            cb(item, source)
+        for entry in currentItemChangeEntries {
+            entry.callback(item, source)
         }
     }
 
     private func rejectPendingPromises(reason: String) {
         let error = NSError(domain: "aviation", code: -10,
                             userInfo: [NSLocalizedDescriptionKey: reason])
-        if let promise = loadPromise {
-            promise.reject(withError: error)
-            loadPromise = nil
-        }
-        if let promise = playPromise {
-            promise.reject(withError: error)
-            playPromise = nil
-        }
-        if let promise = seekPromise {
-            promise.resolve(withResult: ())
-            seekPromise = nil
-        }
+        safeReject(loadPromise, error: error)
+        loadPromise = nil
+        safeReject(playPromise, error: error)
+        playPromise = nil
+        safeResolve(seekPromise)
+        seekPromise = nil
     }
 
     private func clearAllCallbacks() {
-        stateChangeCallbacks.removeAll()
-        mediaPositionChangeCallbacks.removeAll()
-        currentItemChangeCallbacks.removeAll()
-        remoteCommandCallbacks.removeAll()
-        errorCallbacks.removeAll()
-        playbackEndedCallbacks.removeAll()
-        queueEndCallbacks.removeAll()
-        playbackMetricCallbacks.removeAll()
+        stateChangeEntries.removeAll()
+        mediaPositionChangeEntries.removeAll()
+        currentItemChangeEntries.removeAll()
+        remoteCommandEntries.removeAll()
+        errorEntries.removeAll()
+        playbackEndedEntries.removeAll()
+        queueEndEntries.removeAll()
+        playbackMetricEntries.removeAll()
+        tracksAvailableEntries.removeAll()
+        _availableSubtitleTracks = []
+        _availableAudioTracks = []
     }
 
     // MARK: - TTFF event emission
@@ -1629,6 +1884,12 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
     deinit {
         if let coord = coordinator {
+            // CRSH-03: Remove all listeners synchronously before async destroy
+            // This eliminates the race window where decoder callbacks could fire
+            // referencing a partially-deallocated engine.
+            aviation_event_bus_remove_all_listeners(
+                aviation_coordinator_get_event_bus(coord)
+            )
             let decoderRef = self.decoder
             let nowPlayingRef = self.nowPlayingAdapter
             let drmRef = self.drmAdapter

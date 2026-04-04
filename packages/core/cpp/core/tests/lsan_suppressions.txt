@@ -1,0 +1,7 @@
+leak:libobjc.A.dylib
+leak:libxpc.dylib
+leak:libSystem.B.dylib
+leak:_fetchInitializingClassList
+leak:_setThisThreadIsInitializingClass
+leak:_xpc_collect_images
+leak:_libxpc_initializer

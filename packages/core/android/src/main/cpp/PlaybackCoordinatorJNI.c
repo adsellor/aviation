@@ -108,7 +108,7 @@ JNIEXPORT jlong JNICALL
 Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeCreate(
     JNIEnv* env, jclass clazz) {
     (void)env; (void)clazz;
-    AviationCoordinator* coord = aviation_coordinator_create();
+    AviationCoordinator* coord = aviation_coordinator_create(NULL, NULL);
     return (jlong)(intptr_t)coord;
 }
 
@@ -702,7 +702,8 @@ Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeUnsubscribeC
     if (!coord) return;
 
     AviationEventBus* bus = aviation_coordinator_get_event_bus(coord);
-    aviation_event_bus_unsubscribe_commands(bus, (uint32_t)subscriptionId);
+    void* _unused = aviation_event_bus_unsubscribe_commands(bus, (uint32_t)subscriptionId);
+    (void)_unused;
 
     pthread_mutex_lock(&gSubMutex);
     for (int i = 0; i < MAX_JNI_SUBSCRIPTIONS; i++) {
@@ -807,7 +808,8 @@ Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeUnsubscribeD
     if (!coord) return;
 
     AviationEventBus* bus = aviation_coordinator_get_event_bus(coord);
-    aviation_event_bus_unsubscribe_domain(bus, (uint32_t)subscriptionId);
+    void* _unused = aviation_event_bus_unsubscribe_domain(bus, (uint32_t)subscriptionId);
+    (void)_unused;
 
     pthread_mutex_lock(&gSubMutex);
     for (int i = 0; i < MAX_JNI_SUBSCRIPTIONS; i++) {

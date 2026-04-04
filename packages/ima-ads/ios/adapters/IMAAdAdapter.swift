@@ -127,6 +127,31 @@ class IMAAdAdapter: NSObject {
         super.init()
     }
 
+    deinit {
+        // IMAAdsLoader internally owns a WKWebView. When deallocated off the
+        // main thread (e.g., Hermes GC), WKWebView's dealloc calls
+        // removeFromSuperview which crashes. Move IMA objects to main for release.
+        let loader = adsLoader
+        let manager = adsManager
+        let displayContainer = adDisplayContainer
+        let playhead = contentPlayhead
+        let timer = progressTimer
+        if !Thread.isMainThread {
+            DispatchQueue.main.async {
+                timer?.invalidate()
+                manager?.destroy()
+                // Hold references until main thread processes this block,
+                // ensuring dealloc happens on main.
+                _ = loader
+                _ = displayContainer
+                _ = playhead
+            }
+        } else {
+            timer?.invalidate()
+            manager?.destroy()
+        }
+    }
+
     // MARK: - Configuration
 
     /// Configure the adapter with the content player and coordinator callbacks.

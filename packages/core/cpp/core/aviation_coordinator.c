@@ -20,6 +20,9 @@ struct AviationCoordinator {
     AviationQueueManager *queue;
     AviationPlaybackState state;
 
+    NativeHandleRetain retain_fn;
+    NativeHandleRelease release_fn;
+
     bool auto_play_pending;
     bool was_playing_before_interruption;
     bool in_ad_break;
@@ -79,12 +82,15 @@ static void emit_current_item_changed(AviationCoordinator *coord) {
 
 /* ─── Lifecycle ───────────────────────────────────────────────────── */
 
-AviationCoordinator *aviation_coordinator_create(void) {
+AviationCoordinator *aviation_coordinator_create(NativeHandleRetain retain_fn, NativeHandleRelease release_fn) {
     AviationCoordinator *coord = (AviationCoordinator *)calloc(1, sizeof(AviationCoordinator));
     if (!coord)
         return NULL;
 
     pthread_mutex_init(&coord->mutex, NULL);
+
+    coord->retain_fn = retain_fn;
+    coord->release_fn = release_fn;
 
     coord->event_bus = aviation_event_bus_create();
     if (!coord->event_bus) {
@@ -109,6 +115,11 @@ void aviation_coordinator_destroy(AviationCoordinator *coord) {
     if (!coord)
         return;
 
+    /* Release current item if any */
+    if (coord->context.has_current_item && coord->context.current_item.nativeHandle && coord->release_fn) {
+        coord->release_fn(coord->context.current_item.nativeHandle);
+    }
+
     aviation_event_bus_remove_all_listeners(coord->event_bus);
     aviation_event_bus_destroy(coord->event_bus);
     aviation_queue_destroy(coord->queue);
@@ -132,11 +143,21 @@ void aviation_coordinator_load(AviationCoordinator *coord, const AviationMediaIt
         apply_state_result(coord, r);
     }
 
+    /* Release old nativeHandle before replacing */
+    if (coord->context.has_current_item && coord->context.current_item.nativeHandle && coord->release_fn) {
+        coord->release_fn(coord->context.current_item.nativeHandle);
+    }
+
     /* Set the new item */
     coord->context.current_item = *item;
     coord->context.has_current_item = true;
     coord->context.item_source = (int32_t)source;
     coord->context.queue_index = queue_index;
+
+    /* Retain new nativeHandle */
+    if (item->nativeHandle && coord->retain_fn) {
+        coord->retain_fn(item->nativeHandle);
+    }
 
     /* Emit item change event */
     emit_current_item_changed(coord);
@@ -165,11 +186,21 @@ void aviation_coordinator_load_and_play(AviationCoordinator *coord, const Aviati
         apply_state_result(coord, r);
     }
 
+    /* Release old nativeHandle before replacing */
+    if (coord->context.has_current_item && coord->context.current_item.nativeHandle && coord->release_fn) {
+        coord->release_fn(coord->context.current_item.nativeHandle);
+    }
+
     /* Set the new item */
     coord->context.current_item = *item;
     coord->context.has_current_item = true;
     coord->context.item_source = (int32_t)source;
     coord->context.queue_index = queue_index;
+
+    /* Retain new nativeHandle */
+    if (item->nativeHandle && coord->retain_fn) {
+        coord->retain_fn(item->nativeHandle);
+    }
 
     /* Emit item change event */
     emit_current_item_changed(coord);
@@ -226,6 +257,11 @@ void aviation_coordinator_stop(AviationCoordinator *coord) {
     coord->auto_play_pending = false;
     AviationStateResult r = aviation_state_stop(coord->state, &coord->context);
     apply_state_result(coord, r);
+
+    /* Release nativeHandle before clearing */
+    if (coord->context.has_current_item && coord->context.current_item.nativeHandle && coord->release_fn) {
+        coord->release_fn(coord->context.current_item.nativeHandle);
+    }
 
     coord->context.has_current_item = false;
     memset(&coord->context.current_item, 0, sizeof(AviationMediaItem));
@@ -395,11 +431,21 @@ int aviation_coordinator_skip_next(AviationCoordinator *coord) {
         apply_state_result(coord, r);
     }
 
+    /* Release old nativeHandle before replacing */
+    if (coord->context.has_current_item && coord->context.current_item.nativeHandle && coord->release_fn) {
+        coord->release_fn(coord->context.current_item.nativeHandle);
+    }
+
     coord->context.current_item = *item;
     coord->context.has_current_item = true;
     coord->context.item_source = AVIATION_SOURCE_QUEUE;
     coord->context.queue_index = next_index;
     coord->auto_play_pending = true;
+
+    /* Retain new nativeHandle */
+    if (item->nativeHandle && coord->retain_fn) {
+        coord->retain_fn(item->nativeHandle);
+    }
 
     emit_current_item_changed(coord);
 
@@ -434,11 +480,21 @@ int aviation_coordinator_skip_previous(AviationCoordinator *coord) {
         apply_state_result(coord, r);
     }
 
+    /* Release old nativeHandle before replacing */
+    if (coord->context.has_current_item && coord->context.current_item.nativeHandle && coord->release_fn) {
+        coord->release_fn(coord->context.current_item.nativeHandle);
+    }
+
     coord->context.current_item = *item;
     coord->context.has_current_item = true;
     coord->context.item_source = AVIATION_SOURCE_QUEUE;
     coord->context.queue_index = prev_index;
     coord->auto_play_pending = true;
+
+    /* Retain new nativeHandle */
+    if (item->nativeHandle && coord->retain_fn) {
+        coord->retain_fn(item->nativeHandle);
+    }
 
     emit_current_item_changed(coord);
 
@@ -468,11 +524,21 @@ int aviation_coordinator_skip_to_index(AviationCoordinator *coord, int index) {
         apply_state_result(coord, r);
     }
 
+    /* Release old nativeHandle before replacing */
+    if (coord->context.has_current_item && coord->context.current_item.nativeHandle && coord->release_fn) {
+        coord->release_fn(coord->context.current_item.nativeHandle);
+    }
+
     coord->context.current_item = *item;
     coord->context.has_current_item = true;
     coord->context.item_source = AVIATION_SOURCE_QUEUE;
     coord->context.queue_index = index;
     coord->auto_play_pending = true;
+
+    /* Retain new nativeHandle */
+    if (item->nativeHandle && coord->retain_fn) {
+        coord->retain_fn(item->nativeHandle);
+    }
 
     emit_current_item_changed(coord);
 

@@ -8,6 +8,22 @@ import type { PlaybackEngine } from '../specs/PlaybackEngine.nitro';
 import type { MediaItem as MediaItemInstance } from '../specs/MediaItem.nitro';
 
 /**
+ * Type guard: checks if a value is a Nitro HybridObject MediaItem instance
+ * (as opposed to a plain MediaItemConfig object).
+ *
+ * HybridObjects created by Nitro have a `dispose()` method from the
+ * HybridObject base interface. Plain config objects do not.
+ */
+function isMediaItemInstance(value: unknown): value is MediaItemInstance {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'uri' in value &&
+    typeof (value as Record<string, unknown>).dispose === 'function'
+  );
+}
+
+/**
  * Combined player state returned by {@link usePlayer}.
  *
  * Merges playback state, media position, and bound action methods
@@ -220,8 +236,8 @@ export function usePlayer(): PlayerState {
     if (!engine) return NOT_INITIALIZED;
     
     // If it's already a MediaItem instance, use it directly
-    if (typeof uriOrConfig === 'object' && 'uri' in uriOrConfig && typeof (uriOrConfig as any).release === 'function') {
-      return engine.load(uriOrConfig as MediaItemInstance);
+    if (isMediaItemInstance(uriOrConfig)) {
+      return engine.load(uriOrConfig);
     }
     
     // Otherwise create a MediaItem from string or config

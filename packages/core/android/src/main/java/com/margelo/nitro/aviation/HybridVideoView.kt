@@ -29,8 +29,12 @@ import androidx.annotation.OptIn
 import androidx.annotation.RequiresApi
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
+import androidx.media3.common.C
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.facebook.proguard.annotations.DoNotStrip
@@ -104,6 +108,19 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
     }
 
     /**
+     * Player.Listener that re-applies subtitle and audio track selections
+     * when ExoPlayer reports new tracks (e.g., after a new source loads).
+     */
+    private val trackSelectionListener = object : Player.Listener {
+        override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+            mainHandler.post {
+                applySubtitleTrackSelection()
+                applyAudioTrackSelection()
+            }
+        }
+    }
+
+    /**
      * BroadcastReceiver for PiP remote actions (play/pause, skip forward/back).
      * PiP RemoteActions fire PendingIntents which are received here.
      */
@@ -162,6 +179,33 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
     private val fullscreenChildrenVisibility = mutableMapOf<Int, Int>()
     private var fullscreenBackCallback: androidx.activity.OnBackPressedCallback? = null
 
+    private var _selectedVideoTrack: VideoTrackSelection = VideoTrackSelection(VideoTrackSelectionType.AUTO, null)
+    override var selectedVideoTrack: VideoTrackSelection
+        get() = _selectedVideoTrack
+        set(value) {
+            if (isDebuggable(viewContext)) Log.d(TAG, "selectedVideoTrack SET: type=${value.type}, value=${value.value}")
+            _selectedVideoTrack = value
+            mainHandler.post { applyVideoTrackSelection() }
+        }
+
+    private var _selectedSubtitleTrack: SubtitleTrackSelection = SubtitleTrackSelection(SubtitleTrackSelectionType.AUTO, null)
+    override var selectedSubtitleTrack: SubtitleTrackSelection
+        get() = _selectedSubtitleTrack
+        set(value) {
+            if (isDebuggable(viewContext)) Log.d(TAG, "selectedSubtitleTrack SET: type=${value.type}, value=${value.value}")
+            _selectedSubtitleTrack = value
+            mainHandler.post { applySubtitleTrackSelection() }
+        }
+
+    private var _selectedAudioTrack: AudioTrackSelection = AudioTrackSelection(AudioTrackSelectionType.AUTO, null)
+    override var selectedAudioTrack: AudioTrackSelection
+        get() = _selectedAudioTrack
+        set(value) {
+            if (isDebuggable(viewContext)) Log.d(TAG, "selectedAudioTrack SET: type=${value.type}, value=${value.value}")
+            _selectedAudioTrack = value
+            mainHandler.post { applyAudioTrackSelection() }
+        }
+
     private var _surfaceType: SurfaceType = SurfaceType.SURFACEVIEW
     override var surfaceType: SurfaceType
         get() = _surfaceType
@@ -210,6 +254,7 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
     override val memorySize: Long get() = 256L
 
     override fun attachEngine(engine: HybridPlaybackEngineSpec) {
+        Log.d(TAG, "attachEngine CALLED engine=$engine")
         val hybridEngine = engine as? HybridPlaybackEngine ?: run {
             Log.w(TAG, "attachEngine: not a HybridPlaybackEngine")
             return
@@ -218,8 +263,9 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
         val oldEngine = attachedEngine
         attachedEngine = hybridEngine
         mainHandler.post {
-            // Remove listener from old engine's player on the main thread.
+            // Remove listeners from old engine's player on the main thread.
             oldEngine?.underlyingPlayer?.removeListener(pipPlaybackListener)
+            oldEngine?.underlyingPlayer?.removeListener(trackSelectionListener)
 
             // Notify plugins immediately so they can set up hooks on the
             // decoder adapter (ad overlay, IMA integration, etc.) BEFORE
@@ -238,8 +284,12 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
         if (exo != null) {
             playerView.player = exo
             exo.addListener(pipPlaybackListener)
+            exo.addListener(trackSelectionListener)
             if (isDebuggable(viewContext)) Log.d(TAG, "attached exo attempt=$attempt surface=$_surfaceType")
             if (_pipEnabled) updatePipParams()
+            applyVideoTrackSelection()
+            applySubtitleTrackSelection()
+            applyAudioTrackSelection()
         } else if (attempt < 50) {
             // Poll with longer window (50 × 100ms = 5s) since ExoPlayer
             // creation is deferred until the first handleLoad() call.
@@ -254,13 +304,42 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
         attachedEngine = null
         mainHandler.post {
             oldEngine?.underlyingPlayer?.removeListener(pipPlaybackListener)
+            oldEngine?.underlyingPlayer?.removeListener(trackSelectionListener)
             playerView.player = null
             // Notify plugins
             AviationVideoViewPluginRegistry.notifyDetached()
         }
     }
 
+    // MARK: - Imperative Track Selection (bypasses Fabric props)
+
+    override fun applyVideoTrack(selection: VideoTrackSelection) {
+        if (isDebuggable(viewContext)) Log.d(TAG, "applyVideoTrack: type=${selection.type}, value=${selection.value}")
+        _selectedVideoTrack = selection
+        mainHandler.post { applyVideoTrackSelection() }
+    }
+
+    override fun applySubtitleTrack(selection: SubtitleTrackSelection) {
+        if (isDebuggable(viewContext)) Log.d(TAG, "applySubtitleTrack: type=${selection.type}, value=${selection.value}")
+        _selectedSubtitleTrack = selection
+        mainHandler.post { applySubtitleTrackSelection() }
+    }
+
+    override fun applyAudioTrack(selection: AudioTrackSelection) {
+        if (isDebuggable(viewContext)) Log.d(TAG, "applyAudioTrack: type=${selection.type}, value=${selection.value}")
+        _selectedAudioTrack = selection
+        mainHandler.post { applyAudioTrackSelection() }
+    }
+
+    fun isPipSupported(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        return viewContext.packageManager.hasSystemFeature(
+            android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE
+        )
+    }
+
     override fun startPictureInPicture() {
+        Log.w(TAG, "startPictureInPicture CALLED — SDK=${Build.VERSION.SDK_INT} pipEnabled=$_pipEnabled engine=$attachedEngine")
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             Log.w(TAG, "startPiP: requires API 26+, current=${Build.VERSION.SDK_INT}")
             return
@@ -268,16 +347,20 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
         mainHandler.post {
             val activity = findActivity(container.context)
             if (activity == null) {
-                Log.e(TAG, "startPiP: could not find Activity from context")
+                Log.e(TAG, "startPiP: could not find Activity from context=${container.context}")
                 return@post
             }
+            Log.w(TAG, "startPiP: activity=$activity, isInPiP=${activity.isInPictureInPictureMode}")
             try {
-                val entered = activity.enterPictureInPictureMode(buildPipParams())
+                val params = buildPipParams()
+                Log.w(TAG, "startPiP: calling enterPictureInPictureMode with params=$params")
+                val entered = activity.enterPictureInPictureMode(params)
+                Log.w(TAG, "startPiP: enterPictureInPictureMode returned $entered")
                 if (!entered) {
                     Log.e(TAG, "startPiP: enterPictureInPictureMode returned false — check AndroidManifest supportsPictureInPicture")
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "startPiP failed: ${e.message}")
+                Log.e(TAG, "startPiP failed: ${e.message}", e)
             }
         }
     }
@@ -367,6 +450,10 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
             (activity as? androidx.activity.ComponentActivity)
                 ?.onBackPressedDispatcher?.addCallback(backCb)
 
+            // Show native Media3 controls in fullscreen
+            playerView.useController = true
+            playerView.showController()
+
             _isFullscreen = true
             onFullscreenEnter()
         }
@@ -395,6 +482,10 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
 
             // Restore playerView to container
             container.addView(playerView, matchParentLP())
+
+            // Hide native controls back to inline (JS controls take over)
+            playerView.useController = false
+            playerView.hideController()
 
             // Show system bars
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -499,9 +590,15 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
         }
         val fragment = PipHelperFragment(this)
         pipFragmentTag = fragment.fragmentTag
-        activity.supportFragmentManager.beginTransaction()
-            .add(fragment, fragment.fragmentTag)
-            .commitNowAllowingStateLoss()
+        // Post to avoid "FragmentManager is already executing transactions" when
+        // onViewAttachedToWindow fires inside a react-native-screens transaction.
+        mainHandler.post {
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                activity.supportFragmentManager.beginTransaction()
+                    .add(fragment, fragment.fragmentTag)
+                    .commitAllowingStateLoss()
+            }
+        }
     }
 
     private fun removePipHelperFragment() {
@@ -593,12 +690,184 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
         if (isDebuggable(viewContext)) Log.d(TAG, "switchSurfaceType DONE (TextureView)")
     }
 
+    private fun applyVideoTrackSelection() {
+        val exo = attachedEngine?.underlyingPlayer
+        if (exo == null) {
+            if (isDebuggable(viewContext)) Log.d(TAG, "applyVideoTrackSelection: no ExoPlayer")
+            return
+        }
+        val selection = _selectedVideoTrack
+        if (isDebuggable(viewContext)) Log.d(TAG, "applyVideoTrackSelection: type=${selection.type}, value=${selection.value}, tracks=${exo.currentTracks.groups.size}")
+
+        when (selection.type) {
+            VideoTrackSelectionType.AUTO -> {
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                    .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                    .build()
+            }
+            VideoTrackSelectionType.DISABLED -> {
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+                    .build()
+            }
+            VideoTrackSelectionType.RESOLUTION -> {
+                val height = selection.value?.toInt() ?: 0
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                    .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                    .setMaxVideoSize(Int.MAX_VALUE, height)
+                    .build()
+            }
+            VideoTrackSelectionType.INDEX -> {
+                val flatIndex = selection.value?.toInt() ?: 0
+                val resolved = findTrackByFlatIndex(exo, C.TRACK_TYPE_VIDEO, flatIndex)
+                if (resolved != null) {
+                    val (group, trackIndex) = resolved
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                        .setOverrideForType(
+                            TrackSelectionOverride(group.mediaTrackGroup, trackIndex)
+                        )
+                        .build()
+                } else {
+                    Log.w(TAG, "selectedVideoTrack index=$flatIndex: no video track at that flat index")
+                }
+            }
+        }
+    }
+
+    private fun applySubtitleTrackSelection() {
+        val exo = attachedEngine?.underlyingPlayer
+        if (exo == null) {
+            if (isDebuggable(viewContext)) Log.d(TAG, "applySubtitleTrackSelection: no ExoPlayer")
+            return
+        }
+        val selection = _selectedSubtitleTrack
+        if (isDebuggable(viewContext)) Log.d(TAG, "applySubtitleTrackSelection: type=${selection.type}, value=${selection.value}")
+
+        when (selection.type) {
+            SubtitleTrackSelectionType.AUTO -> {
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .build()
+            }
+            SubtitleTrackSelectionType.DISABLED -> {
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .build()
+            }
+            SubtitleTrackSelectionType.LANGUAGE -> {
+                val lang = selection.value
+                if (lang.isNullOrEmpty()) {
+                    Log.w(TAG, "selectedSubtitleTrack 'language' requires a value (BCP-47 code)")
+                    return
+                }
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .setPreferredTextLanguage(lang)
+                    .build()
+            }
+            SubtitleTrackSelectionType.INDEX -> {
+                val flatIndex = selection.value?.toIntOrNull() ?: 0
+                val resolved = findTrackByFlatIndex(exo, C.TRACK_TYPE_TEXT, flatIndex)
+                if (resolved != null) {
+                    val (group, trackIndex) = resolved
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .setOverrideForType(
+                            TrackSelectionOverride(group.mediaTrackGroup, trackIndex)
+                        )
+                        .build()
+                } else {
+                    Log.w(TAG, "selectedSubtitleTrack index=$flatIndex: no text track at that flat index")
+                }
+            }
+        }
+    }
+
+    private fun applyAudioTrackSelection() {
+        val exo = attachedEngine?.underlyingPlayer
+        if (exo == null) {
+            if (isDebuggable(viewContext)) Log.d(TAG, "applyAudioTrackSelection: no ExoPlayer")
+            return
+        }
+        val selection = _selectedAudioTrack
+        if (isDebuggable(viewContext)) Log.d(TAG, "applyAudioTrackSelection: type=${selection.type}, value=${selection.value}")
+
+        when (selection.type) {
+            AudioTrackSelectionType.AUTO -> {
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                    .setPreferredAudioLanguage(null)
+                    .build()
+            }
+            AudioTrackSelectionType.LANGUAGE -> {
+                val lang = selection.value
+                if (lang.isNullOrEmpty()) {
+                    Log.w(TAG, "selectedAudioTrack 'language' requires a value (BCP-47 code)")
+                    return
+                }
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                    .setPreferredAudioLanguage(lang)
+                    .build()
+            }
+            AudioTrackSelectionType.INDEX -> {
+                val flatIndex = selection.value?.toIntOrNull() ?: 0
+                val resolved = findTrackByFlatIndex(exo, C.TRACK_TYPE_AUDIO, flatIndex)
+                if (resolved != null) {
+                    val (group, trackIndex) = resolved
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                        .setOverrideForType(
+                            TrackSelectionOverride(group.mediaTrackGroup, trackIndex)
+                        )
+                        .build()
+                } else {
+                    Log.w(TAG, "selectedAudioTrack index=$flatIndex: no audio track at that flat index")
+                }
+            }
+        }
+    }
+
     private fun applyResizeMode(pv: PlayerView) {
         pv.resizeMode = when (_resizeMode) {
             ResizeMode.CONTAIN -> AspectRatioFrameLayout.RESIZE_MODE_FIT
             ResizeMode.COVER -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
             ResizeMode.STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
         }
+    }
+
+    /**
+     * Map a flat track index (as reported by track discovery) to the correct
+     * ExoPlayer (TrackGroup, trackWithinGroup) pair.
+     *
+     * Track discovery flattens all groups of a given type into a single
+     * indexed list (e.g., 3 groups with 1 track each → flat indices 0, 1, 2).
+     * ExoPlayer's TrackSelectionOverride requires the specific group + the
+     * index within that group.
+     */
+    @OptIn(UnstableApi::class)
+    private fun findTrackByFlatIndex(
+        exo: ExoPlayer,
+        trackType: @C.TrackType Int,
+        flatIndex: Int
+    ): Pair<Tracks.Group, Int>? {
+        var remaining = flatIndex
+        for (group in exo.currentTracks.groups) {
+            if (group.type != trackType) continue
+            if (remaining < group.length) {
+                return Pair(group, remaining)
+            }
+            remaining -= group.length
+        }
+        return null
     }
 
     /**
@@ -776,21 +1045,22 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
  * process death), the videoViewRef will be null and callbacks are no-ops.
  * A new fragment is created when the view re-attaches to the window.
  */
-internal class PipHelperFragment : Fragment() {
-    val fragmentTag = "PipHelper_${UUID.randomUUID()}"
+internal class PipHelperFragment : Fragment {
+    val fragmentTag: String
     private var videoViewRef: WeakReference<HybridVideoView>? = null
 
-    constructor() : super()
+    constructor() : super() {
+        fragmentTag = "PipHelper_${UUID.randomUUID()}"
+    }
 
     constructor(videoView: HybridVideoView) : super() {
+        fragmentTag = "PipHelper_${UUID.randomUUID()}"
         videoViewRef = WeakReference(videoView)
     }
 
-    override fun onPictureInPictureModeChanged(
-        isInPictureInPictureMode: Boolean,
-        newConfig: Configuration
-    ) {
-        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+    @Suppress("DEPRECATION")
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode)
         val view = videoViewRef?.get() ?: return
         if (isInPictureInPictureMode) {
             view.onPictureInPictureModeEntered()

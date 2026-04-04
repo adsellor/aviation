@@ -84,14 +84,16 @@ uint32_t aviation_event_bus_subscribe_commands(AviationEventBus *bus, AviationCo
     return id;
 }
 
-void aviation_event_bus_unsubscribe_commands(AviationEventBus *bus, uint32_t subscription_id) {
+void *aviation_event_bus_unsubscribe_commands(AviationEventBus *bus, uint32_t subscription_id) {
     if (!bus || subscription_id == 0)
-        return;
+        return NULL;
 
+    void *user_data = NULL;
     pthread_mutex_lock(&bus->mutex);
 
     for (int i = 0; i < bus->command_count; i++) {
         if (bus->command_listeners[i].id == subscription_id) {
+            user_data = bus->command_listeners[i].user_data;
             /* Shift remaining entries down */
             for (int j = i; j < bus->command_count - 1; j++) {
                 bus->command_listeners[j] = bus->command_listeners[j + 1];
@@ -102,6 +104,7 @@ void aviation_event_bus_unsubscribe_commands(AviationEventBus *bus, uint32_t sub
     }
 
     pthread_mutex_unlock(&bus->mutex);
+    return user_data;
 }
 
 void aviation_event_bus_emit_command(AviationEventBus *bus, const AviationCommandEvent *event) {
@@ -149,14 +152,16 @@ uint32_t aviation_event_bus_subscribe_domain(AviationEventBus *bus, AviationDoma
     return id;
 }
 
-void aviation_event_bus_unsubscribe_domain(AviationEventBus *bus, uint32_t subscription_id) {
+void *aviation_event_bus_unsubscribe_domain(AviationEventBus *bus, uint32_t subscription_id) {
     if (!bus || subscription_id == 0)
-        return;
+        return NULL;
 
+    void *user_data = NULL;
     pthread_mutex_lock(&bus->mutex);
 
     for (int i = 0; i < bus->domain_count; i++) {
         if (bus->domain_listeners[i].id == subscription_id) {
+            user_data = bus->domain_listeners[i].user_data;
             for (int j = i; j < bus->domain_count - 1; j++) {
                 bus->domain_listeners[j] = bus->domain_listeners[j + 1];
             }
@@ -166,6 +171,7 @@ void aviation_event_bus_unsubscribe_domain(AviationEventBus *bus, uint32_t subsc
     }
 
     pthread_mutex_unlock(&bus->mutex);
+    return user_data;
 }
 
 void aviation_event_bus_emit_domain(AviationEventBus *bus, const AviationDomainEvent *event) {

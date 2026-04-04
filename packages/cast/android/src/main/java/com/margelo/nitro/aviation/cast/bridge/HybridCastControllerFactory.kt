@@ -1,30 +1,59 @@
 package com.margelo.nitro.aviation.cast.bridge
 
+import android.util.Log
 import androidx.annotation.Keep
 import com.facebook.proguard.annotations.DoNotStrip
-
-// TODO: Import Cast SDK when available
-// import com.google.android.gms.cast.framework.CastContext
-// import com.google.android.gms.cast.framework.CastOptions
+import com.google.android.gms.cast.framework.CastContext
+import com.margelo.nitro.aviation.cast.CastConfig
+import com.margelo.nitro.aviation.cast.HybridCastControllerFactorySpec
+import com.margelo.nitro.aviation.cast.HybridCastControllerSpec
+import com.margelo.nitro.aviation.ContextHolder
+import java.util.concurrent.Executors
 
 /**
  * HybridCastControllerFactory — Factory for creating HybridCastController instances.
  *
- * NOTE: This is a stub implementation. Once play-services-cast-framework
- * is available, replace with actual CastContext initialization.
+ * Holds a strong reference to the active controller (_activeController) to prevent
+ * GC deallocation of the SessionManagerListener — mirrors the iOS pattern where
+ * HybridCastControllerFactory holds a strong reference via _activeController.
+ *
+ * CastContext is initialized via the Task-based API with applicationContext.
+ * Never use the deprecated single-argument getSharedInstance(activity).
  */
 @DoNotStrip
 @Keep
 class HybridCastControllerFactory : HybridCastControllerFactorySpec() {
     override val memorySize: Long = 64L
 
-    override fun createCastController(config: CastConfig): HybridCastControllerSpec {
-        // TODO: Initialize Cast SDK with the app ID
-        // val castOptions = CastOptions.Builder()
-        //     .setReceiverApplicationId(config.appId)
-        //     .build()
-        // CastContext.getSharedInstance(ContextHolder.appContext!!, castOptions)
+    // Strong reference prevents GC deallocation of SessionManagerListener
+    private var _activeController: HybridCastController? = null
 
-        return HybridCastController()
+    private var _castContext: CastContext? = null
+
+    private fun ensureCastContext() {
+        if (_castContext != null) return
+        val context = ContextHolder.appContext ?: run {
+            Log.e(TAG, "[Aviation.Cast] ERROR: ContextHolder not initialized")
+            return
+        }
+        CastContext.getSharedInstance(context, Executors.newSingleThreadExecutor())
+            .addOnSuccessListener { castContext ->
+                _castContext = castContext
+                Log.d(TAG, "[Aviation.Cast] CastContext initialized successfully")
+            }
+            .addOnFailureListener { e ->
+                Log.e(TAG, "[Aviation.Cast] CastContext initialization failed: ${e.message}")
+            }
+    }
+
+    override fun createCastController(config: CastConfig): HybridCastControllerSpec {
+        ensureCastContext()
+        val controller = HybridCastController()
+        _activeController = controller
+        return controller
+    }
+
+    companion object {
+        private const val TAG = "AV.Cast"
     }
 }

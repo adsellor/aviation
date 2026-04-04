@@ -10,6 +10,12 @@ import type {
   PlaybackMetricEvent,
   PreloadConfig,
   BufferConfig,
+  SubtitleTrack,
+  AudioTrack,
+  AvailableTracks,
+  VideoTrackSelection,
+  SubtitleTrackSelection,
+  AudioTrackSelection,
 } from './types.nitro';
 import type { MediaItem } from './MediaItem.nitro';
 import type { AudioSession } from './AudioSession.nitro';
@@ -97,6 +103,12 @@ export interface PlaybackEngine
 
   /** Convenience: state is 'ready', 'playing', 'paused', or 'buffering'. */
   readonly isLoaded: boolean;
+
+  /** Available subtitle tracks discovered from the current media. Empty array if none. */
+  readonly availableSubtitleTracks: SubtitleTrack[];
+
+  /** Available audio tracks discovered from the current media. Empty array if none. */
+  readonly availableAudioTracks: AudioTrack[];
 
   // ─── Player Properties (sync get/set) ───────────────────────────
 
@@ -206,6 +218,13 @@ export interface PlaybackEngine
   // The Nitro bridge translates these into native listener patterns.
   // The JS Aviation singleton fans out to multiple subscribers.
 
+  /**
+   * Clear all registered native callbacks. Called internally by
+   * wireNativeCallbacks() before re-registering to prevent accumulation.
+   * Not intended for direct use by consumers.
+   */
+  clearCallbacks(): void;
+
   /** Fires when the playback state changes. */
   onStateChange(callback: (state: PlaybackState) => void): void;
 
@@ -237,6 +256,24 @@ export interface PlaybackEngine
 
   /** Fires on playback metric events (cache, preload, TTFF). */
   onPlaybackMetric(callback: (event: PlaybackMetricEvent) => void): void;
+
+  /**
+   * Fires when available tracks are discovered from the media.
+   * Dispatched after decoder reports tracks (typically after readyToPlay on iOS,
+   * onTracksChanged on Android). Participates in clearCallbacks() lifecycle.
+   */
+  onTracksAvailable(callback: (tracks: AvailableTracks) => void): void;
+
+  // ─── Track Selection ──────────────────────────────────────────────
+
+  /** Select video track/resolution. */
+  selectVideoTrack(selection: VideoTrackSelection): void;
+
+  /** Select subtitle/caption track. */
+  selectSubtitleTrack(selection: SubtitleTrackSelection): void;
+
+  /** Select audio track. */
+  selectAudioTrack(selection: AudioTrackSelection): void;
 
   // ─── Cache Management ─────────────────────────────────────────────
 

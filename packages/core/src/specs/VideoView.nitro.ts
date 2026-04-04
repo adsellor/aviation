@@ -3,7 +3,14 @@ import type {
   HybridViewProps,
   HybridViewMethods,
 } from 'react-native-nitro-modules';
-import type { ResizeMode, SurfaceType, FullscreenConfig } from './types.nitro';
+import type {
+  ResizeMode,
+  SurfaceType,
+  FullscreenConfig,
+  VideoTrackSelection,
+  SubtitleTrackSelection,
+  AudioTrackSelection,
+} from './types.nitro';
 import type { PlaybackEngine } from './PlaybackEngine.nitro';
 
 /**
@@ -36,6 +43,15 @@ export interface VideoViewProps extends HybridViewProps {
 
   /** Called when fullscreen mode is exited. */
   onFullscreenExit: () => void;
+
+  /** Video track selection. Controls which video track/resolution is used. */
+  selectedVideoTrack: VideoTrackSelection;
+
+  /** Subtitle track selection. Controls which subtitle/caption track is displayed. */
+  selectedSubtitleTrack: SubtitleTrackSelection;
+
+  /** Audio track selection. Controls which audio track is used. */
+  selectedAudioTrack: AudioTrackSelection;
 }
 
 /**
@@ -62,6 +78,19 @@ export interface VideoViewMethods extends HybridViewMethods {
 
   /** Whether the view is currently in fullscreen mode. */
   isFullscreen(): boolean;
+
+  /**
+   * Apply video track selection imperatively.
+   * Workaround: Fabric's CachedProp does not propagate struct props
+   * on RN 0.84+, so these methods bypass the prop bridge.
+   */
+  applyVideoTrack(selection: VideoTrackSelection): void;
+
+  /** Apply subtitle track selection imperatively. */
+  applySubtitleTrack(selection: SubtitleTrackSelection): void;
+
+  /** Apply audio track selection imperatively. */
+  applyAudioTrack(selection: AudioTrackSelection): void;
 }
 
 /**

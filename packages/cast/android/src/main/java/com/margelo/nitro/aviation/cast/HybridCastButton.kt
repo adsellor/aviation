@@ -1,24 +1,22 @@
 package com.margelo.nitro.aviation.cast
 
 import android.content.Context
+import android.graphics.Color
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
+import android.util.Log
 import android.view.View
-import android.widget.FrameLayout
 import androidx.annotation.Keep
+import androidx.mediarouter.app.MediaRouteButton
 import com.facebook.proguard.annotations.DoNotStrip
+import com.google.android.gms.cast.framework.CastButtonFactory
 import com.margelo.nitro.aviation.ContextHolder
 
-// TODO: Import Cast SDK when available
-// import com.google.android.gms.cast.framework.CastButtonFactory
-// import androidx.mediarouter.app.MediaRouteButton
-
 /**
- * HybridCastButton — Nitro HybridView for the Google Cast device picker button.
+ * HybridCastButton — Nitro HybridView wrapping MediaRouteButton for Google Cast device picker.
  *
- * On Android, this will wrap MediaRouteButton from the Cast SDK.
- * Currently a stub using an empty FrameLayout until the SDK is installed.
- *
- * NOTE: Replace the FrameLayout with MediaRouteButton + CastButtonFactory.setUpMediaRouteButton()
- * when play-services-cast-framework is available.
+ * Renders an Android MediaRouteButton wired to CastContext via CastButtonFactory.
+ * Supports optional tintColor via PorterDuffColorFilter on the button's drawable.
  */
 @DoNotStrip
 @Keep
@@ -28,18 +26,25 @@ class HybridCastButton(context: Context? = null) : HybridCastButtonSpec() {
         ?: ContextHolder.appContext
         ?: throw IllegalStateException("ContextHolder not initialized")
 
-    // TODO: Replace with MediaRouteButton
-    // private val mediaRouteButton = MediaRouteButton(viewContext).apply {
-    //     CastButtonFactory.setUpMediaRouteButton(viewContext, this)
-    // }
-    private val placeholder = FrameLayout(viewContext)
+    private val mediaRouteButton = MediaRouteButton(viewContext).also {
+        CastButtonFactory.setUpMediaRouteButton(viewContext, it)
+    }
 
-    override val view: View get() = placeholder
+    override val view: View get() = mediaRouteButton
     override val memorySize: Long get() = 64L
 
     override var tintColor: String = ""
         set(value) {
             field = value
-            // TODO: Apply tint to MediaRouteButton via drawable color filter
+            if (value.isNotEmpty()) {
+                try {
+                    val color = Color.parseColor(if (value.startsWith("#")) value else "#$value")
+                    mediaRouteButton.post {
+                        mediaRouteButton.drawable?.colorFilter = PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN)
+                    }
+                } catch (e: IllegalArgumentException) {
+                    Log.w("AV.Cast", "Invalid tint color: $value")
+                }
+            }
         }
 }

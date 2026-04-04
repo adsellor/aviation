@@ -1,0 +1,38 @@
+{
+  "git": {
+    "requireBranch": false,
+    "requireCleanWorkingDir": false,
+    "commitMessage": "chore: release @react-native-aviation/core v${version}",
+    "tagName": "@react-native-aviation/core@${version}",
+    "tagAnnotation": "Release @react-native-aviation/core v${version}",
+    "commitsPath": "packages/core",
+    "push": false
+  },
+  "github": {
+    "release": false
+  },
+  "npm": {
+    "publish": true,
+    "publishPath": ".",
+    "tag": "latest",
+    "otp": false,
+    "ignoreVersion": false,
+    "skipChecks": false,
+    "timeout": 10
+  },
+  "hooks": {
+    "before:init": [
+      "npm run typecheck",
+      "npm run nitrogen"
+    ],
+    "after:bump": "npm run prepare",
+    "after:release": "echo Successfully released @react-native-aviation/core v${version} to npm."
+  },
+  "plugins": {
+    "@release-it/conventional-changelog": {
+      "preset": "angular",
+      "infile": "CHANGELOG.md",
+      "header": "# Changelog\n\nAll notable changes to @react-native-aviation/core will be documented in this file.\n"
+    }
+  }
+}

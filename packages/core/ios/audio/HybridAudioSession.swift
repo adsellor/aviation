@@ -47,7 +47,7 @@ class HybridAudioSession: HybridAudioSessionSpec {
             var categoryOptions: AVAudioSession.CategoryOptions = []
             if config.mixWithOthers == true { categoryOptions.insert(.mixWithOthers) }
             if config.duckOthers == true { categoryOptions.insert(.duckOthers) }
-            if config.allowBluetooth == true { categoryOptions.insert(.allowBluetooth) }
+            if config.allowBluetooth == true { categoryOptions.insert(.allowBluetoothA2DP) }
             if config.allowAirPlay == true { categoryOptions.insert(.allowAirPlay) }
 
             let avCategory = mapCategory(config.category)
@@ -86,6 +86,8 @@ class HybridAudioSession: HybridAudioSessionSpec {
     // MARK: - NotificationCenter observers (NO KVO)
 
     private func setupObservers() {
+        teardownObservers()
+
         interruptionObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: session,

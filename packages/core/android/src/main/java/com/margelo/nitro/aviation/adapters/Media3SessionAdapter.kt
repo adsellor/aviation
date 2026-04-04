@@ -64,6 +64,9 @@ class Media3SessionAdapter(private val context: Context) {
     private var skipIntervalMs: Double = 15000.0
     private var manualInfo: NowPlayingInfo? = null
     private var lastMetadataItemUri: String? = null
+    
+    // Metadata deduplication for energy optimization
+    private var lastPushedMetadata: Bundle? = null
 
     // MARK: - Player.Listener for metadata refresh
 
@@ -275,7 +278,7 @@ class Media3SessionAdapter(private val context: Context) {
             }.build()
 
             val updatedItem = currentItem.buildUpon()
-                .setMediaMetadata(newMetadata)
+                .setMediaMetadataIfChanged(newMetadata)
                 .build()
 
             player.replaceMediaItem(player.currentMediaItemIndex, updatedItem)
@@ -327,7 +330,7 @@ class Media3SessionAdapter(private val context: Context) {
                 manual.artworkUri?.let { setArtworkUri(Uri.parse(it)) }
             }.build()
             val updatedItem = currentItem.buildUpon()
-                .setMediaMetadata(newMetadata)
+                .setMediaMetadataIfChanged(newMetadata)
                 .build()
             player.replaceMediaItem(player.currentMediaItemIndex, updatedItem)
             return
@@ -369,6 +372,44 @@ class Media3SessionAdapter(private val context: Context) {
         ): ListenableFuture<SessionResult> {
             return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_NOT_SUPPORTED))
         }
+    }
+    
+    // MARK: - Metadata deduplication helper
+    
+    /**
+     * Update MediaSession metadata only if it differs from last pushed state.
+     * Reduces redundant IPC overhead for energy optimization.
+     */
+    private fun MediaSession.Builder.setMediaMetadataIfChanged(metadata: androidx.media3.common.MediaMetadata): MediaSession.Builder {
+        // Convert metadata to Bundle for comparison
+        val newBundle = Bundle().apply {
+            metadata.title?.let { putString("title", it.toString()) }
+            metadata.artist?.let { putString("artist", it.toString()) }
+            metadata.albumTitle?.let { putString("album", it.toString()) }
+            metadata.artworkUri?.let { putString("artworkUri", it.toString()) }
+        }
+        
+        // Check if metadata actually changed
+        if (isBundleEqual(newBundle, lastPushedMetadata)) {
+            // Skip redundant update
+            return this
+        }
+        
+        // Update cached state
+        lastPushedMetadata = newBundle
+        
+        // Push to MediaSession
+        return this.setMediaMetadata(metadata)
+    }
+    
+    private fun isBundleEqual(a: Bundle?, b: Bundle?): Boolean {
+        if (a == null && b == null) return true
+        if (a == null || b == null) return false
+        if (a.keySet() != b.keySet()) return false
+        for (key in a.keySet()) {
+            if (a.get(key) != b.get(key)) return false
+        }
+        return true
     }
 
     // MARK: - Private: command configuration

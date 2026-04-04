@@ -33,6 +33,7 @@ function subscribeQueue(cb: () => void): () => void {
   const unsubs = [
     store.subscribeQueue(cb),
     store.subscribeCurrentItem(cb),
+    store.subscribeCastState(cb),
   ];
   return () => unsubs.forEach((u) => u());
 }
@@ -70,7 +71,11 @@ export function useQueueState(): QueueStateInfo {
     if (!Aviation.isSetup) return IDLE_QUEUE;
 
     const engine = Aviation.getEngine();
-    const currentIndex = engine.queueIndex;
+    // During cast sessions, the store's queueIndex is updated by
+    // onQueueItemChanged (receiver auto-advance), while the native
+    // engine's queueIndex remains stale. Read from store when casting.
+    const castActive = Aviation.getCastController() !== undefined;
+    const currentIndex = castActive ? store.queueIndex : engine.queueIndex;
     const count = engine.queueCount;
     const repeatMode = engine.repeatMode;
     const shuffleEnabled = engine.shuffleEnabled;

@@ -29,6 +29,13 @@ class HybridPlaybackEngineFactory: HybridPlaybackEngineFactorySpec {
         instance = engine
         HybridPlaybackEngine.current = engine
 
+        // Define CallbackBox at method level so both subscribe and unsubscribe blocks can reference it.
+        // Box wraps the Swift closure so it can be passed through C's void* user_data.
+        class CallbackBox {
+            let callback: (Int32, Int32) -> Void
+            init(_ callback: @escaping (Int32, Int32) -> Void) { self.callback = callback }
+        }
+
         // Populate the ObjC registry for cross-package access (e.g., IMA ads plugin).
         // The registry uses pure ObjC types so plugin packages can import it
         // without needing to import the Aviation C++ module.
@@ -52,10 +59,6 @@ class HybridPlaybackEngineFactory: HybridPlaybackEngineFactorySpec {
 
             // Create a retained reference to the callback block so it survives
             // the C function pointer boundary. Store in a Box to pass through void*.
-            class CallbackBox {
-                let callback: (Int32, Int32) -> Void
-                init(_ callback: @escaping (Int32, Int32) -> Void) { self.callback = callback }
-            }
             let box = CallbackBox(callback)
             let boxPtr = Unmanaged.passRetained(box).toOpaque()
 
@@ -74,7 +77,10 @@ class HybridPlaybackEngineFactory: HybridPlaybackEngineFactorySpec {
 
         AviationEngineRegistry.domainEventUnsubscribeBlock = { [weak engine] subscriptionId in
             guard let engine, let bus = engine.eventBus else { return }
-            aviation_event_bus_unsubscribe_domain(bus, subscriptionId)
+            let userData = aviation_event_bus_unsubscribe_domain(bus, subscriptionId)
+            if let userData {
+                Unmanaged<CallbackBox>.fromOpaque(userData).release()
+            }
         }
 
         AviationEngineRegistry.emitAdDomainEventBlock = { [weak engine] type, breakIndex, breakTimeMs, totalAdsInBreak, adId, title, durationMs, currentMs, adIndexInBreak, adTotalAdsInBreak, isSkippable, skipOffsetMs, errorMessage in

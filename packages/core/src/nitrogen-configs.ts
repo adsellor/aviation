@@ -30,6 +30,9 @@ export const VideoViewConfig = {
     surfaceType: true,
     onFullscreenEnter: true,
     onFullscreenExit: true,
+    selectedVideoTrack: true,
+    selectedSubtitleTrack: true,
+    selectedAudioTrack: true,
     hybridRef: true,
   },
 };

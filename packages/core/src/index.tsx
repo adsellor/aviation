@@ -2,6 +2,7 @@
 
 export { Aviation } from './Aviation';
 export type { SetupOptions, RemoteCommandHandler } from './Aviation';
+export type { LogLevel, AviationLogger } from './logger';
 
 // ─── Errors ─────────────────────────────────────────────────────────
 
@@ -12,6 +13,8 @@ export type { AviationErrorCode } from './errors';
 
 export { usePlayer } from './hooks/usePlayer';
 export type { PlayerState } from './hooks/usePlayer';
+export { usePlayerActions } from './hooks/usePlayerActions';
+export type { PlayerActions } from './hooks/usePlayerActions';
 export { usePlayback } from './hooks/usePlayback';
 export type { PlaybackInfo } from './hooks/usePlayback';
 export { useMediaPosition } from './hooks/useMediaPosition';
@@ -69,6 +72,15 @@ export type {
   FullscreenConfig,
   CastState,
   CastDevice,
+  VideoTrackSelection,
+  VideoTrackSelectionType,
+  SubtitleTrackSelection,
+  SubtitleTrackSelectionType,
+  AudioTrackSelection,
+  AudioTrackSelectionType,
+  SubtitleTrack,
+  AudioTrack,
+  AvailableTracks,
 } from './specs/types.nitro';
 
 // Ads controller interface (for plugin implementors)

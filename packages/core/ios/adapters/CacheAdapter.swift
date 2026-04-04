@@ -1,6 +1,7 @@
 import AVFoundation
 import CommonCrypto
 import Foundation
+import UniformTypeIdentifiers
 
 // MARK: - Constants
 
@@ -193,7 +194,6 @@ class CacheAdapter: NSObject {
             return nil
         }
 
-        let parts = host.split(separator: "_", maxSplits: 2, omittingEmptySubsequences: false)
         // Split on "__" — scheme__host
         guard let separatorRange = host.range(of: "__") else { return nil }
         let originalScheme = String(host[host.startIndex ..< separatorRange.lowerBound])
@@ -224,8 +224,14 @@ class CacheAdapter: NSObject {
 
     // MARK: - Cache Read/Write
 
+    /// Cached content with its metadata.
+    struct CachedContent {
+        let data: Data
+        let contentType: String? // UTI
+    }
+
     /// Check if data exists in cache for the given URL.
-    private func cachedData(for url: URL) -> Data? {
+    private func cachedContent(for url: URL) -> CachedContent? {
         let key = Self.cacheKey(for: url)
         let filePath = cacheFilePath(for: key)
 
@@ -233,27 +239,33 @@ class CacheAdapter: NSObject {
             return nil
         }
 
-        // Update LRU access time
+        // Update LRU access time and read content type
         metadataLock.lock()
         metadata[key]?.lastAccessDate = Date()
+        let contentType = metadata[key]?.contentType
         metadataLock.unlock()
 
-        return try? Data(contentsOf: filePath)
+        guard let data = try? Data(contentsOf: filePath) else { return nil }
+        return CachedContent(data: data, contentType: contentType)
     }
 
     /// Write data to cache for the given URL.
-    private func writeToCache(data: Data, for url: URL, contentType: String?) {
+    /// - Parameter mimeType: The MIME type from the HTTP response, converted to UTI for storage.
+    private func writeToCache(data: Data, for url: URL, mimeType: String?) {
         let key = Self.cacheKey(for: url)
         let filePath = cacheFilePath(for: key)
 
         do {
             try data.write(to: filePath)
 
+            // Convert MIME type to UTI for AVAssetResourceLoadingContentInformationRequest
+            let uti = Self.utiFromMIME(mimeType) ?? Self.utiFromURL(url)
+
             let entry = CacheEntry(
                 key: key,
                 sizeBytes: Int64(data.count),
                 lastAccessDate: Date(),
-                contentType: contentType
+                contentType: uti
             )
 
             metadataLock.lock()
@@ -335,8 +347,14 @@ class CacheAdapter: NSObject {
         var request = URLRequest(url: url)
         headers?.forEach { request.setValue($1, forHTTPHeaderField: $0) }
 
-        // Apply byte range if the loading request specifies one
-        if loadingRequest.dataRequest?.requestsAllDataToEndOfResource == false,
+        // Only add Range header for pure data requests (no content info probe).
+        // When AVPlayer probes for content info, we need the full response headers
+        // (especially Content-Length for the total file size). Sending a Range
+        // request would return 206 with a partial Content-Length, causing AVPlayer
+        // to think the file is tiny and fail with -12860.
+        let isDataOnlyRequest = loadingRequest.contentInformationRequest == nil
+        if isDataOnlyRequest,
+           loadingRequest.dataRequest?.requestsAllDataToEndOfResource == false,
            let dataRequest = loadingRequest.dataRequest
         {
             let start = dataRequest.requestedOffset
@@ -345,31 +363,39 @@ class CacheAdapter: NSObject {
         }
 
         let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
-            guard let self else { return }
+            guard !loadingRequest.isCancelled else { return }
 
             if let error {
-                if !loadingRequest.isCancelled {
-                    loadingRequest.finishLoading(with: error)
-                }
+                loadingRequest.finishLoading(with: error)
                 return
             }
 
             guard let data, let httpResponse = response as? HTTPURLResponse else {
-                if !loadingRequest.isCancelled {
-                    loadingRequest.finishLoading(with: NSError(
-                        domain: "Aviation.Cache",
-                        code: -1,
-                        userInfo: [NSLocalizedDescriptionKey: "No data received"]
-                    ))
-                }
+                loadingRequest.finishLoading(with: NSError(
+                    domain: "Aviation.Cache",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "No data received"]
+                ))
                 return
             }
 
             // Fill content information if requested
             if let contentInfoRequest = loadingRequest.contentInformationRequest {
-                contentInfoRequest.contentType = httpResponse.mimeType
-                if let contentLength = httpResponse.value(forHTTPHeaderField: "Content-Length"),
-                   let length = Int64(contentLength)
+                contentInfoRequest.contentType = CacheAdapter.utiFromMIME(httpResponse.mimeType) ?? CacheAdapter.utiFromURL(url)
+
+                // For 206 (partial) responses, parse Content-Range for total size:
+                //   "bytes 0-1/12345678" → total = 12345678
+                // For 200 (full) responses, use Content-Length directly.
+                if httpResponse.statusCode == 206,
+                   let contentRange = httpResponse.value(forHTTPHeaderField: "Content-Range"),
+                   let slashIndex = contentRange.lastIndex(of: "/")
+                {
+                    let totalStr = contentRange[contentRange.index(after: slashIndex)...]
+                    if let total = Int64(totalStr) {
+                        contentInfoRequest.contentLength = total
+                    }
+                } else if let contentLength = httpResponse.value(forHTTPHeaderField: "Content-Length"),
+                          let length = Int64(contentLength)
                 {
                     contentInfoRequest.contentLength = length
                 }
@@ -380,14 +406,11 @@ class CacheAdapter: NSObject {
             loadingRequest.dataRequest?.respond(with: data)
 
             // Cache the response (only for complete, non-range responses)
-            let statusCode = httpResponse.statusCode
-            if statusCode == 200 {
-                writeToCache(data: data, for: url, contentType: httpResponse.mimeType)
+            if let self, httpResponse.statusCode == 200 {
+                self.writeToCache(data: data, for: url, mimeType: httpResponse.mimeType)
             }
 
-            if !loadingRequest.isCancelled {
-                loadingRequest.finishLoading()
-            }
+            loadingRequest.finishLoading()
         }
 
         taskLock.lock()
@@ -412,20 +435,22 @@ extension CacheAdapter: AVAssetResourceLoaderDelegate {
         }
 
         // Check disk cache first
-        if let cachedData = cachedData(for: originalURL) {
+        if let cached = cachedContent(for: originalURL) {
             // Cache hit — serve from disk
             if let contentInfoRequest = loadingRequest.contentInformationRequest {
-                contentInfoRequest.contentLength = Int64(cachedData.count)
+                contentInfoRequest.contentLength = Int64(cached.data.count)
                 contentInfoRequest.isByteRangeAccessSupported = true
+                // Set content type from stored UTI, or infer from URL extension
+                contentInfoRequest.contentType = cached.contentType ?? Self.utiFromURL(originalURL)
             }
 
             if let dataRequest = loadingRequest.dataRequest {
                 let offset = Int(dataRequest.requestedOffset)
                 let length = dataRequest.requestedLength
-                let end = min(offset + length, cachedData.count)
-                if offset < cachedData.count {
+                let end = min(offset + length, cached.data.count)
+                if offset < cached.data.count {
                     let range = offset ..< end
-                    dataRequest.respond(with: cachedData.subdata(in: range))
+                    dataRequest.respond(with: cached.data.subdata(in: range))
                 }
             }
 
@@ -492,6 +517,29 @@ extension CacheAdapter: CommandInterceptor {
         context.preparedAsset = createCacheAwareAsset(url: url, headers: context.nativeItem?.headers)
 
         next()
+    }
+}
+
+// MARK: - UTI Helpers
+
+extension CacheAdapter {
+    /// Convert a MIME type string to a UTI string for AVAssetResourceLoadingContentInformationRequest.
+    static func utiFromMIME(_ mimeType: String?) -> String? {
+        guard let mimeType, !mimeType.isEmpty else { return nil }
+        if let utType = UTType(mimeType: mimeType) {
+            return utType.identifier
+        }
+        return nil
+    }
+
+    /// Infer a UTI from a URL's file extension (fallback when MIME type is unavailable).
+    static func utiFromURL(_ url: URL) -> String? {
+        let ext = url.pathExtension.lowercased()
+        guard !ext.isEmpty else { return nil }
+        if let utType = UTType(filenameExtension: ext) {
+            return utType.identifier
+        }
+        return nil
     }
 }
 

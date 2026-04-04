@@ -11,6 +11,7 @@
  * - Aviation.ts stays focused on public API + wiring
  */
 import { AviationError, mapNativeErrorCode } from './errors';
+import { log } from './logger';
 import type { MediaItem as MediaItemHybrid } from './specs/MediaItem.nitro';
 import type {
   PlaybackState,
@@ -199,6 +200,7 @@ export const store = {
   // ─── Mutators (Aviation.ts calls these) ─────────────────────────
 
   setPlaybackState(state: PlaybackState): void {
+    log.verbose('store', 'playback state', { state });
     _playbackState = state;
     if (state !== 'error') {
       _error = undefined;
@@ -216,6 +218,7 @@ export const store = {
     source: ItemSource,
     queueIndex: number
   ): void {
+    log.verbose('store', 'current item', { uri: item?.uri, source, queueIndex });
     _currentItem = item;
     _currentItemSource = source;
     _queueIndex = queueIndex;
@@ -224,6 +227,7 @@ export const store = {
   },
 
   setError(message: string, nativeCode: string): void {
+    log.error('store', 'error set', { message, nativeCode });
     const code = mapNativeErrorCode(nativeCode);
     _error = new AviationError(code, message, nativeCode);
     notifySet(_errorListeners);
@@ -231,10 +235,12 @@ export const store = {
   },
 
   notifyQueueEnd(): void {
+    log.verbose('store', 'queue end notified');
     notifySet(_queueListeners);
   },
 
   setPlaybackMetric(event: PlaybackMetricEvent): void {
+    log.verbose('store', 'playback metric', { type: event.type });
     _lastPlaybackMetric = event;
     notifySet(_playbackMetricListeners);
 
@@ -251,21 +257,25 @@ export const store = {
 
   // Ad state mutators
   setAdPlaying(adBreak: AdBreakInfo): void {
+    log.verbose('store', 'ad break started');
     _isPlayingAd = true;
     _currentAdBreak = adBreak;
     notifySet(_adStateListeners);
   },
   setAdBreakEnded(): void {
+    log.verbose('store', 'ad break ended');
     _isPlayingAd = false;
     _currentAdBreak = undefined;
     _currentAd = undefined;
     notifySet(_adStateListeners);
   },
   setCurrentAd(ad: AdInfo | undefined): void {
+    log.verbose('store', 'current ad updated', { hasAd: !!ad });
     _currentAd = ad;
     notifySet(_adStateListeners);
   },
   clearAdState(): void {
+    log.verbose('store', 'ad state cleared');
     _isPlayingAd = false;
     _currentAdBreak = undefined;
     _currentAd = undefined;
@@ -274,6 +284,7 @@ export const store = {
 
   // Cast state mutator
   setCastState(snapshot: CastStateSnapshot): void {
+    log.verbose('store', 'cast state', { state: snapshot.state, isConnected: snapshot.isConnected });
     _castStateSnapshot = snapshot;
     notifySet(_castStateListeners);
   },
@@ -281,6 +292,7 @@ export const store = {
   // ─── Reset (called by Aviation.teardown()) ──────────────────────
 
   reset(): void {
+    log.verbose('store', 'store reset');
     // Reset all snapshot values
     _playbackState = 'idle';
     _mediaPosition = { ...IDLE_POSITION };

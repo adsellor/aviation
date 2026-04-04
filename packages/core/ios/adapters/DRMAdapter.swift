@@ -194,7 +194,7 @@ class DRMAdapter: NSObject, CommandInterceptor, AVContentKeySessionDelegate {
         headers?.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
 
         URLSession.shared.dataTask(with: request) { [weak self] data, _, error in
-            if let error {
+            if error != nil {
                 // Retry once with exponential backoff (1 second delay)
                 DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
                     self?.fetchCertificateRetry(from: url, headers: headers, completion: completion)
@@ -249,7 +249,7 @@ class DRMAdapter: NSObject, CommandInterceptor, AVContentKeySessionDelegate {
         headers?.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
 
         URLSession.shared.dataTask(with: request) { [weak self] data, _, error in
-            if let error {
+            if error != nil {
                 // Retry once with 2-second backoff
                 DispatchQueue.global().asyncAfter(deadline: .now() + 2.0) {
                     self?.requestLicenseRetry(spc: spc, from: licenseUrl, headers: headers, completion: completion)

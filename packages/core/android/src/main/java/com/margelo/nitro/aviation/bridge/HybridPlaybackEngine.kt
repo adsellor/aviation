@@ -6,7 +6,11 @@ import android.os.Looper
 import android.util.Log
 import androidx.annotation.Keep
 import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
 import com.facebook.proguard.annotations.DoNotStrip
 import com.margelo.nitro.aviation.ContextHolder
 import com.margelo.nitro.aviation.HybridAudioSessionSpec
@@ -18,6 +22,15 @@ import com.margelo.nitro.aviation.NowPlayingInfo
 import com.margelo.nitro.aviation.PlaybackMetricEvent
 import com.margelo.nitro.aviation.PlaybackMetricType
 import com.margelo.nitro.aviation.PlaybackState
+import com.margelo.nitro.aviation.SubtitleTrack
+import com.margelo.nitro.aviation.AudioTrack
+import com.margelo.nitro.aviation.AvailableTracks
+import com.margelo.nitro.aviation.AudioTrackSelection
+import com.margelo.nitro.aviation.AudioTrackSelectionType
+import com.margelo.nitro.aviation.SubtitleTrackSelection
+import com.margelo.nitro.aviation.SubtitleTrackSelectionType
+import com.margelo.nitro.aviation.VideoTrackSelection
+import com.margelo.nitro.aviation.VideoTrackSelectionType
 import com.margelo.nitro.aviation.RemoteCommand
 import com.margelo.nitro.aviation.RemoteCommandEvent
 import com.margelo.nitro.aviation.RepeatMode
@@ -40,7 +53,6 @@ import java.lang.ref.WeakReference
 import com.margelo.nitro.aviation.player.HybridAudioSession
 import com.margelo.nitro.aviation.player.HybridMediaItem
 import com.margelo.nitro.core.Promise
-import java.util.concurrent.CopyOnWriteArrayList
 
 private const val TAG = "Aviation.Engine"
 
@@ -218,6 +230,10 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     private var playPromise: Promise<Unit>? = null
     private var seekPromise: Promise<Unit>? = null
 
+    /** Last decoder error details for promise rejections. */
+    private var lastErrorMessage: String? = null
+    private var lastErrorCode: String? = null
+
     // MARK: - EventBus subscription IDs
 
     private var commandSubId: Int = 0
@@ -233,14 +249,27 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     // MARK: - JS callbacks
 
-    private val stateChangeCallbacks = CopyOnWriteArrayList<(PlaybackState) -> Unit>()
-    private val mediaPositionChangeCallbacks = CopyOnWriteArrayList<(MediaPosition) -> Unit>()
-    private val currentItemChangeCallbacks = CopyOnWriteArrayList<(HybridMediaItemSpec?, ItemSource) -> Unit>()
-    private val remoteCommandCallbacks = CopyOnWriteArrayList<(RemoteCommandEvent) -> Unit>()
-    private val errorCallbacks = CopyOnWriteArrayList<(String, String) -> Unit>()
-    private val playbackEndedCallbacks = CopyOnWriteArrayList<() -> Unit>()
-    private val queueEndCallbacks = CopyOnWriteArrayList<() -> Unit>()
-    private val playbackMetricCallbacks = CopyOnWriteArrayList<(PlaybackMetricEvent) -> Unit>()
+    // Single shared lock for all 8 callback arrays.
+    // Acquired briefly for snapshot-copy or clear — never held during callback invocation.
+    private val callbackLock = Any()
+
+    // Subscription-ID tracking (mirrors C event bus pattern, per D-04)
+    private var nextCallbackId: Int = 1
+
+    private val stateChangeCallbacks = ArrayList<(PlaybackState) -> Unit>()
+    private val mediaPositionChangeCallbacks = ArrayList<(MediaPosition) -> Unit>()
+    private val currentItemChangeCallbacks = ArrayList<(HybridMediaItemSpec?, ItemSource) -> Unit>()
+    private val remoteCommandCallbacks = ArrayList<(RemoteCommandEvent) -> Unit>()
+    private val errorCallbacks = ArrayList<(String, String) -> Unit>()
+    private val playbackEndedCallbacks = ArrayList<() -> Unit>()
+    private val queueEndCallbacks = ArrayList<() -> Unit>()
+    private val playbackMetricCallbacks = ArrayList<(PlaybackMetricEvent) -> Unit>()
+    private val tracksAvailableCallbacks = ArrayList<(AvailableTracks) -> Unit>()
+
+    // MARK: - Track state (cached for sync property reads)
+
+    @Volatile private var _availableSubtitleTracks: Array<SubtitleTrack> = emptyArray()
+    @Volatile private var _availableAudioTracks: Array<AudioTrack> = emptyArray()
 
     // MARK: - Session attached flag
 
@@ -266,7 +295,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 error = null
             )
             callbackHandler.post {
-                for (cb in playbackMetricCallbacks) cb(metric)
+                val snapshot: List<(PlaybackMetricEvent) -> Unit>
+                synchronized(callbackLock) { snapshot = ArrayList(playbackMetricCallbacks) }
+                for (cb in snapshot) cb(metric)
             }
         }
         pipeline.addInterceptor(cacheAdapter) // Cache is second in chain
@@ -282,7 +313,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             },
             metricCallback = { metric ->
                 callbackHandler.post {
-                    for (cb in playbackMetricCallbacks) cb(metric)
+                    val snapshot: List<(PlaybackMetricEvent) -> Unit>
+                    synchronized(callbackLock) { snapshot = ArrayList(playbackMetricCallbacks) }
+                    for (cb in snapshot) cb(metric)
                 }
             }
         )
@@ -333,6 +366,18 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         decoder.callbacks.onBitrateChange = { bitrateBps ->
             coordinator.onDecoderBitrateChanged(bitrateBps)
         }
+
+        decoder.callbacks.onTracksDiscovered = { subtitleTracks, audioTracks ->
+            // Cache for sync property reads (volatile ensures visibility)
+            _availableSubtitleTracks = subtitleTracks
+            _availableAudioTracks = audioTracks
+
+            // Fire JS callbacks (already on callbackHandler thread from decoder)
+            val tracks = AvailableTracks(subtitleTracks = subtitleTracks, audioTracks = audioTracks)
+            val snapshot: List<(AvailableTracks) -> Unit>
+            synchronized(callbackLock) { snapshot = ArrayList(tracksAvailableCallbacks) }
+            for (cb in snapshot) cb(tracks)
+        }
     }
 
     /** Subscribe to the C coordinator's EventBus for command and domain events. */
@@ -381,7 +426,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             // Always notify JS
             val event = RemoteCommandEvent(command = command, positionMs = positionMs, intervalMs = intervalMs)
             callbackHandler.post {
-                for (cb in remoteCommandCallbacks) cb(event)
+                val snapshot: List<(RemoteCommandEvent) -> Unit>
+                synchronized(callbackLock) { snapshot = ArrayList(remoteCommandCallbacks) }
+                for (cb in snapshot) cb(event)
             }
         }
     }
@@ -394,6 +441,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         positionMs: Long, rate: Double, volume: Double,
         muted: Boolean, nativeHandle: Long
     ) {
+        if (released) return  // Guard: no event processing after release()
         when (type) {
             CMD_DECODER_LOAD -> {
                 // TTFF: capture total start time
@@ -415,6 +463,10 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                     }
                     ttffUri = ctx.uri
                     ttffDecoderStart = SystemClock.elapsedRealtime()
+
+                    // Reset stale track state from previous item
+                    _availableSubtitleTracks = emptyArray()
+                    _availableAudioTracks = emptyArray()
 
                     // Check for warm pool MediaSource first
                     if (ctx.preloadedMediaSource != null) {
@@ -502,6 +554,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         rate: Double, volume: Double, muted: Boolean,
         videoBitrateBps: Long, audioBitrateBps: Long
     ) {
+        if (released) return  // Guard: no event processing after release()
         when (type) {
             EVT_STATE_CHANGED -> {
                 val newPlaybackState = intToPlaybackState(newState)
@@ -542,7 +595,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                         bytes = null, layer = null, error = null
                     )
                     callbackHandler.post {
-                        for (cb in playbackMetricCallbacks) {
+                        val snapshot: List<(PlaybackMetricEvent) -> Unit>
+                        synchronized(callbackLock) { snapshot = ArrayList(playbackMetricCallbacks) }
+                        for (cb in snapshot) {
                             cb(totalMetric)
                             cb(decoderMetric)
                         }
@@ -554,9 +609,11 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                     ttffPending = false
                 }
 
-                if (stateChangeCallbacks.isNotEmpty()) {
+                val stateSnapshot: List<(PlaybackState) -> Unit>
+                synchronized(callbackLock) { stateSnapshot = ArrayList(stateChangeCallbacks) }
+                if (stateSnapshot.isNotEmpty()) {
                     callbackHandler.post {
-                        for (cb in stateChangeCallbacks) cb(newPlaybackState)
+                        for (cb in stateSnapshot) cb(newPlaybackState)
                     }
                 }
 
@@ -596,10 +653,12 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                     isAtLiveEdge = atLiveEdge
                 )
 
-                if (mediaPositionChangeCallbacks.isNotEmpty()) {
+                val posSnapshot: List<(MediaPosition) -> Unit>
+                synchronized(callbackLock) { posSnapshot = ArrayList(mediaPositionChangeCallbacks) }
+                if (posSnapshot.isNotEmpty()) {
                     val pos = _mediaPosition
                     callbackHandler.post {
-                        for (cb in mediaPositionChangeCallbacks) cb(pos)
+                        for (cb in posSnapshot) cb(pos)
                     }
                 }
             }
@@ -639,16 +698,23 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             }
 
             EVT_PLAYBACK_ENDED -> {
+                val endedSnapshot: List<() -> Unit>
+                synchronized(callbackLock) { endedSnapshot = ArrayList(playbackEndedCallbacks) }
                 callbackHandler.post {
-                    for (cb in playbackEndedCallbacks) cb()
+                    for (cb in endedSnapshot) cb()
                 }
                 // Auto-advance queue via C coordinator
                 handleQueueAutoAdvance()
             }
 
             EVT_ERROR_OCCURRED -> {
+                // Capture for promise rejections — fires before state change to ERROR
+                lastErrorMessage = errorMessage
+                lastErrorCode = errorCode
+                val errorSnapshot: List<(String, String) -> Unit>
+                synchronized(callbackLock) { errorSnapshot = ArrayList(errorCallbacks) }
                 callbackHandler.post {
-                    for (cb in errorCallbacks) cb(errorMessage, errorCode)
+                    for (cb in errorSnapshot) cb(errorMessage, errorCode)
                 }
             }
 
@@ -665,8 +731,10 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             }
 
             EVT_QUEUE_END -> {
+                val queueEndSnapshot: List<() -> Unit>
+                synchronized(callbackLock) { queueEndSnapshot = ArrayList(queueEndCallbacks) }
                 callbackHandler.post {
-                    for (cb in queueEndCallbacks) cb()
+                    for (cb in queueEndSnapshot) cb()
                 }
             }
 
@@ -691,11 +759,18 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 loadPromise = null
             }
             newState == PlaybackState.ERROR -> {
-                val error = RuntimeException("Playback error")
+                val desc = lastErrorMessage ?: "Playback error"
+                val errCode = lastErrorCode ?: "UNKNOWN"
+                val error = RuntimeException("$desc [$errCode]")
+                lastErrorMessage = null
+                lastErrorCode = null
                 loadPromise?.safeReject(error)
                 loadPromise = null
                 playPromise?.safeReject(error)
                 playPromise = null
+                // CRSH-04: Also reject seekPromise on error
+                seekPromise?.safeReject(error)
+                seekPromise = null
             }
             newState == PlaybackState.STOPPED -> {
                 seekPromise?.safeResolve()
@@ -726,6 +801,10 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             return s == PlaybackState.READY || s == PlaybackState.PLAYING ||
                    s == PlaybackState.PAUSED || s == PlaybackState.BUFFERING
         }
+
+    override val availableSubtitleTracks: Array<SubtitleTrack> get() = _availableSubtitleTracks
+
+    override val availableAudioTracks: Array<AudioTrack> get() = _availableAudioTracks
 
     // MARK: - Player Properties (sync get/set — C coordinator is source of truth)
 
@@ -849,10 +928,21 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 return@post
             }
 
+            // Idle — need to load first.
+            if (currentState == PlaybackState.IDLE) {
+                promise.safeReject(RuntimeException("Cannot play: no media loaded"))
+                return@post
+            }
+            // Buffering = auto-resumes when data arrives.
+            if (currentState == PlaybackState.BUFFERING) {
+                promise.safeResolve()
+                return@post
+            }
             if (currentState != PlaybackState.READY &&
                 currentState != PlaybackState.PAUSED &&
                 currentState != PlaybackState.LOADING &&
-                currentState != PlaybackState.ERROR
+                currentState != PlaybackState.ERROR &&
+                currentState != PlaybackState.STOPPED
             ) {
                 promise.safeReject(RuntimeException("Cannot play from state '${currentState.name.lowercase()}'"))
                 return@post
@@ -937,6 +1027,12 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             coordinator.destroy()
             decoder.handleDestroy()
             sessionAdapter.detach()
+            // OkHttp cleanup: dispatched to background thread — evictAll() closes
+            // sockets which throws NetworkOnMainThreadException on main thread.
+            callbackHandler.post {
+                okHttpClient.dispatcher.executorService.shutdown()
+                okHttpClient.connectionPool.evictAll()
+            }
             callbackThread.quitSafely()
         }
     }
@@ -1023,8 +1119,10 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     override fun skipToNext(): Promise<Unit> {
         val newIndex = coordinator.skipNext()
         if (newIndex < 0) {
+            val skipNextSnapshot: List<() -> Unit>
+            synchronized(callbackLock) { skipNextSnapshot = ArrayList(queueEndCallbacks) }
             callbackHandler.post {
-                for (cb in queueEndCallbacks) cb()
+                for (cb in skipNextSnapshot) cb()
             }
             val promise = Promise<Unit>()
             promise.safeReject(RuntimeException("Queue ended"))
@@ -1244,7 +1342,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             if (listenerGeneration == gen) callback(s)
         }
         mainHandler.post {
-            if (listenerGeneration == gen) stateChangeCallbacks.add(wrapped)
+            if (listenerGeneration == gen) {
+                synchronized(callbackLock) { stateChangeCallbacks.add(wrapped) }
+            }
         }
     }
 
@@ -1254,7 +1354,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             if (listenerGeneration == gen) callback(pos)
         }
         mainHandler.post {
-            if (listenerGeneration == gen) mediaPositionChangeCallbacks.add(wrapped)
+            if (listenerGeneration == gen) {
+                synchronized(callbackLock) { mediaPositionChangeCallbacks.add(wrapped) }
+            }
         }
     }
 
@@ -1264,7 +1366,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             if (listenerGeneration == gen) callback(item, source)
         }
         mainHandler.post {
-            if (listenerGeneration == gen) currentItemChangeCallbacks.add(wrapped)
+            if (listenerGeneration == gen) {
+                synchronized(callbackLock) { currentItemChangeCallbacks.add(wrapped) }
+            }
         }
     }
 
@@ -1274,7 +1378,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             if (listenerGeneration == gen) callback(event)
         }
         mainHandler.post {
-            if (listenerGeneration == gen) remoteCommandCallbacks.add(wrapped)
+            if (listenerGeneration == gen) {
+                synchronized(callbackLock) { remoteCommandCallbacks.add(wrapped) }
+            }
         }
     }
 
@@ -1284,7 +1390,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             if (listenerGeneration == gen) callback(msg, code)
         }
         mainHandler.post {
-            if (listenerGeneration == gen) errorCallbacks.add(wrapped)
+            if (listenerGeneration == gen) {
+                synchronized(callbackLock) { errorCallbacks.add(wrapped) }
+            }
         }
     }
 
@@ -1294,7 +1402,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             if (listenerGeneration == gen) callback()
         }
         mainHandler.post {
-            if (listenerGeneration == gen) playbackEndedCallbacks.add(wrapped)
+            if (listenerGeneration == gen) {
+                synchronized(callbackLock) { playbackEndedCallbacks.add(wrapped) }
+            }
         }
     }
 
@@ -1304,7 +1414,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             if (listenerGeneration == gen) callback()
         }
         mainHandler.post {
-            if (listenerGeneration == gen) queueEndCallbacks.add(wrapped)
+            if (listenerGeneration == gen) {
+                synchronized(callbackLock) { queueEndCallbacks.add(wrapped) }
+            }
         }
     }
 
@@ -1314,8 +1426,153 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             if (listenerGeneration == gen) callback(event)
         }
         mainHandler.post {
-            if (listenerGeneration == gen) playbackMetricCallbacks.add(wrapped)
+            if (listenerGeneration == gen) {
+                synchronized(callbackLock) { playbackMetricCallbacks.add(wrapped) }
+            }
         }
+    }
+
+    override fun onTracksAvailable(callback: (AvailableTracks) -> Unit) {
+        val gen = listenerGeneration
+        val wrapped: (AvailableTracks) -> Unit = { tracks ->
+            if (listenerGeneration == gen) callback(tracks)
+        }
+        mainHandler.post {
+            if (listenerGeneration == gen) {
+                synchronized(callbackLock) { tracksAvailableCallbacks.add(wrapped) }
+            }
+        }
+    }
+
+    override fun onTracksAvailable(callback: (tracks: AvailableTracks) -> Unit) {
+        val gen = listenerGeneration
+        val wrapped: (AvailableTracks) -> Unit = { tracks ->
+            if (listenerGeneration == gen) callback(tracks)
+        }
+        mainHandler.post {
+            if (listenerGeneration == gen) tracksAvailableCallbacks.add(wrapped)
+        }
+    }
+
+    // MARK: - Track Selection
+
+    @OptIn(UnstableApi::class)
+    override fun selectVideoTrack(selection: VideoTrackSelection) {
+        val exo = decoder.exoPlayer ?: return
+        when (selection.type) {
+            VideoTrackSelectionType.AUTO -> {
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                    .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                    .build()
+            }
+            VideoTrackSelectionType.DISABLED -> {
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+                    .build()
+            }
+            VideoTrackSelectionType.RESOLUTION -> {
+                val height = selection.value?.toInt() ?: 0
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                    .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                    .setMaxVideoSize(Int.MAX_VALUE, height)
+                    .build()
+            }
+            VideoTrackSelectionType.INDEX -> {
+                val flatIndex = selection.value?.toInt() ?: 0
+                val resolved = findTrackByFlatIndex(exo, C.TRACK_TYPE_VIDEO, flatIndex)
+                if (resolved != null) {
+                    val (group, trackIndex) = resolved
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, trackIndex))
+                        .build()
+                }
+            }
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    override fun selectSubtitleTrack(selection: SubtitleTrackSelection) {
+        val exo = decoder.exoPlayer ?: return
+        when (selection.type) {
+            SubtitleTrackSelectionType.AUTO -> {
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .build()
+            }
+            SubtitleTrackSelectionType.DISABLED -> {
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .build()
+            }
+            SubtitleTrackSelectionType.LANGUAGE -> {
+                val lang = selection.value ?: return
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .setPreferredTextLanguage(lang)
+                    .build()
+            }
+            SubtitleTrackSelectionType.INDEX -> {
+                val flatIndex = selection.value?.toIntOrNull() ?: 0
+                val resolved = findTrackByFlatIndex(exo, C.TRACK_TYPE_TEXT, flatIndex)
+                if (resolved != null) {
+                    val (group, trackIndex) = resolved
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, trackIndex))
+                        .build()
+                }
+            }
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    override fun selectAudioTrack(selection: AudioTrackSelection) {
+        val exo = decoder.exoPlayer ?: return
+        when (selection.type) {
+            AudioTrackSelectionType.AUTO -> {
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                    .setPreferredAudioLanguage(null)
+                    .build()
+            }
+            AudioTrackSelectionType.LANGUAGE -> {
+                val lang = selection.value ?: return
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                    .setPreferredAudioLanguage(lang)
+                    .build()
+            }
+            AudioTrackSelectionType.INDEX -> {
+                val flatIndex = selection.value?.toIntOrNull() ?: 0
+                val resolved = findTrackByFlatIndex(exo, C.TRACK_TYPE_AUDIO, flatIndex)
+                if (resolved != null) {
+                    val (group, trackIndex) = resolved
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, trackIndex))
+                        .build()
+                }
+            }
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun findTrackByFlatIndex(exo: ExoPlayer, trackType: @C.TrackType Int, flatIndex: Int): Pair<Tracks.Group, Int>? {
+        var remaining = flatIndex
+        for (group in exo.currentTracks.groups) {
+            if (group.type != trackType) continue
+            if (remaining < group.length) return Pair(group, remaining)
+            remaining -= group.length
+        }
+        return null
     }
 
     // MARK: - Public: Player access (for VideoView and ads adapters)
@@ -1339,11 +1596,13 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     }
 
     private fun fireCurrentItemChangeCallbacks() {
-        if (currentItemChangeCallbacks.isNotEmpty()) {
+        val snapshot: List<(HybridMediaItemSpec?, ItemSource) -> Unit>
+        synchronized(callbackLock) { snapshot = ArrayList(currentItemChangeCallbacks) }
+        if (snapshot.isNotEmpty()) {
             val item = _currentItem
             val source = _currentItemSource
             callbackHandler.post {
-                for (cb in currentItemChangeCallbacks) cb(item, source)
+                for (cb in snapshot) cb(item, source)
             }
         }
     }
@@ -1358,15 +1617,27 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         seekPromise = null
     }
 
+    override fun clearCallbacks() {
+        // Increment generation to invalidate all old wrapped closures, then clear arrays.
+        // Called from JS wireNativeCallbacks() before the 8 on* calls.
+        listenerGeneration++
+        clearAllCallbacks()
+    }
+
     private fun clearAllCallbacks() {
-        stateChangeCallbacks.clear()
-        mediaPositionChangeCallbacks.clear()
-        currentItemChangeCallbacks.clear()
-        remoteCommandCallbacks.clear()
-        errorCallbacks.clear()
-        playbackEndedCallbacks.clear()
-        queueEndCallbacks.clear()
-        playbackMetricCallbacks.clear()
+        synchronized(callbackLock) {
+            stateChangeCallbacks.clear()
+            mediaPositionChangeCallbacks.clear()
+            currentItemChangeCallbacks.clear()
+            remoteCommandCallbacks.clear()
+            errorCallbacks.clear()
+            playbackEndedCallbacks.clear()
+            queueEndCallbacks.clear()
+            playbackMetricCallbacks.clear()
+            tracksAvailableCallbacks.clear()
+        }
+        _availableSubtitleTracks = emptyArray()
+        _availableAudioTracks = emptyArray()
     }
 
     // MARK: - Preload helpers

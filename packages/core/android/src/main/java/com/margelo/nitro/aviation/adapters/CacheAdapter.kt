@@ -93,11 +93,15 @@ class CacheAdapter(context: Context, private val okHttpClient: OkHttpClient) : C
 
         // Check if content is cached
         val contentUri = context.uri
-        val isCached = cache.isCached(contentUri, 0, C.LENGTH_UNSET.toLong())
+        val isCached = try {
+            cache.isCached(contentUri, 0, 1)
+        } catch (_: Exception) { false }
 
         if (isCached) {
             context.cacheHit = true
-            val cachedBytes = cache.getCachedBytes(contentUri, 0, C.LENGTH_UNSET.toLong())
+            val cachedBytes = try {
+                cache.getCachedBytes(contentUri, 0, Long.MAX_VALUE - 1)
+            } catch (_: Exception) { 0L }
             cacheEventEmitter?.invoke(EVT_CACHE_HIT, contentUri, cachedBytes)
         } else {
             cacheEventEmitter?.invoke(EVT_CACHE_MISS, contentUri, 0)
@@ -116,24 +120,29 @@ class CacheAdapter(context: Context, private val okHttpClient: OkHttpClient) : C
     // MARK: - Cache queries
 
     /** Check if a URI has any cached content. */
-    fun isCached(uri: String): Boolean = cache.isCached(uri, 0, C.LENGTH_UNSET.toLong())
+    fun isCached(uri: String): Boolean = try {
+        cache.isCached(uri, 0, 1)
+    } catch (_: Exception) {
+        false
+    }
 
     /**
      * Create a CacheDataSource.Factory that wraps the given upstream factory.
      *
      * Flags:
      * - FLAG_IGNORE_CACHE_ON_ERROR: falls back to network if cache read fails
-     * - FLAG_IGNORE_CACHE_FOR_UNSET_LENGTH_REQUESTS: skips caching for
-     *   unknown-length requests (defense-in-depth for live streams)
+     *
+     * Note: FLAG_IGNORE_CACHE_FOR_UNSET_LENGTH_REQUESTS was removed because it
+     * prevents caching for progressive downloads — ExoPlayer opens data sources
+     * with length=LENGTH_UNSET ("read to end"), which the flag treats as "unknown
+     * length" and bypasses the cache entirely. Live streams (the intended target)
+     * are already excluded by the interceptor's isLive guard.
      */
     fun createCacheDataSourceFactory(upstream: DataSource.Factory): CacheDataSource.Factory {
         return CacheDataSource.Factory()
             .setCache(cache)
             .setUpstreamDataSourceFactory(upstream)
-            .setFlags(
-                CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR
-                    or CacheDataSource.FLAG_IGNORE_CACHE_FOR_UNSET_LENGTH_REQUESTS
-            )
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
     }
 
     /**

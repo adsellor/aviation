@@ -35,7 +35,7 @@ typedef struct AviationCoordinator AviationCoordinator;
 /* ─── Lifecycle ───────────────────────────────────────────────────── */
 
 /** Create a new coordinator. Caller must destroy with aviation_coordinator_destroy(). */
-AviationCoordinator *aviation_coordinator_create(void);
+AviationCoordinator *aviation_coordinator_create(NativeHandleRetain retain_fn, NativeHandleRelease release_fn);
 
 /** Destroy a coordinator and free all resources. */
 void aviation_coordinator_destroy(AviationCoordinator *coord);

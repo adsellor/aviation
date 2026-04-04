@@ -1,5 +1,7 @@
 import AVFoundation
 import Foundation
+import Combine
+import NitroModules
 
 // MARK: - DecoderState (mirrors C++ aviation::DecoderState)
 
@@ -35,6 +37,10 @@ struct DecoderEventCallbacks {
 
     /// Called when the observed bitrate changes (from AVPlayerItem access log).
     var onBitrateChange: ((_ bitrateBps: Int64) -> Void)?
+
+    /// Called when subtitle/audio tracks are discovered from the media.
+    /// Typically fired once per item after readyToPlay when AVMediaSelectionGroups are available.
+    var onTracksDiscovered: ((_ subtitleTracks: [SubtitleTrack], _ audioTracks: [AudioTrack]) -> Void)?
 }
 
 // MARK: - AVPlayerDecoderAdapter
@@ -86,9 +92,17 @@ class AVPlayerDecoderAdapter: NSObject {
     private var bufferKeepUpObservation: NSKeyValueObservation?
     private var bufferFullObservation: NSKeyValueObservation?
 
-    // MARK: - Time observer
+    // MARK: - Time observer (legacy)
 
     private var timeObserver: Any?
+
+    // MARK: - Async position streaming (replaces timer)
+    
+    private var positionStreamTask: Task<Void, Never>?
+    private var positionPublisher: AnyPublisher<Double, Never>?
+    private var lastReportedPosition: Double = -1
+    private var lastPositionUpdateTime: TimeInterval = 0
+    private var isScrubbing = false
 
     // MARK: - Notification observers
 
@@ -323,6 +337,94 @@ class AVPlayerDecoderAdapter: NSObject {
         return buffered.isFinite ? buffered * 1000.0 : 0
     }
 
+    // MARK: - Track discovery
+
+    /// Discover subtitle and audio tracks from AVMediaSelectionGroups.
+    /// Called once per item after readyToPlay status is observed.
+    ///
+    /// iOS track model:
+    /// - AVAsset has AVMediaSelectionGroup per media characteristic
+    /// - .legible group contains subtitle/caption tracks (VTT, TTML, CEA-608/708)
+    /// - .audible group contains audio tracks (language variants, commentary)
+    /// - Each group has AVMediaSelectionOption entries with locale, display name, characteristics
+    ///
+    /// CEA-608/708 detection:
+    /// Options with AVMediaCharacteristic.transcribesSpokenDialogForAccessibility
+    /// are closed captions (CC). This covers both CEA-608 and CEA-708 tracks.
+    ///
+    /// Forced subtitles:
+    /// Options with AVMediaCharacteristic.containsOnlyForcedSubtitles are forced tracks.
+    private func discoverTracks() {
+        guard let asset = avPlayerItem?.asset else { return }
+
+        let legibleGroup = asset.mediaSelectionGroup(forMediaCharacteristic: .legible)
+        let audibleGroup = asset.mediaSelectionGroup(forMediaCharacteristic: .audible)
+
+        var subtitleTracks: [SubtitleTrack] = []
+        var audioTracks: [AudioTrack] = []
+
+        // Parse subtitle/caption tracks from legible group
+        if let group = legibleGroup {
+            for (idx, option) in group.options.enumerated() {
+                let language = option.locale?.identifier
+                    .replacingOccurrences(of: "_", with: "-") ?? ""
+                let label = option.displayName
+
+                // CEA-608/708 closed captions have the accessibility transcription characteristic
+                let isCC = option.hasMediaCharacteristic(.transcribesSpokenDialogForAccessibility)
+
+                // Forced subtitles (foreign-language-only segments)
+                let isForced = option.hasMediaCharacteristic(.containsOnlyForcedSubtitles)
+
+                subtitleTracks.append(
+                    SubtitleTrack(
+                        index: Double(idx),
+                        language: language,
+                        label: label,
+                        isForced: isForced,
+                        isClosedCaption: isCC
+                    )
+                )
+            }
+        }
+
+        // Parse audio tracks from audible group
+        if let group = audibleGroup {
+            for (idx, option) in group.options.enumerated() {
+                let language = option.locale?.identifier
+                    .replacingOccurrences(of: "_", with: "-") ?? ""
+                let label = option.displayName
+
+                // Get channel count from the associated AVAssetTrack's format descriptions
+                var channelCount: Int = 0
+                if let asset = avPlayerItem?.asset {
+                    let audioAssetTracks = asset.tracks(withMediaType: .audio)
+                    if idx < audioAssetTracks.count {
+                        for desc in audioAssetTracks[idx].formatDescriptions {
+                            let fmtDesc = desc as! CMFormatDescription
+                            if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc) {
+                                channelCount = Int(asbd.pointee.mChannelsPerFrame)
+                                break
+                            }
+                        }
+                    }
+                }
+
+                audioTracks.append(
+                    AudioTrack(
+                        index: Double(idx),
+                        language: language,
+                        label: label,
+                        channelCount: Double(channelCount)
+                    )
+                )
+            }
+        }
+
+        // Fire callback (even if both arrays are empty -- consumer decides what to show)
+        callbacks.onTracksDiscovered?(subtitleTracks, audioTracks)
+    }
+
     // MARK: - KVO observations
 
     //
@@ -370,11 +472,16 @@ class AVPlayerDecoderAdapter: NSObject {
         itemStatusObservation = item.observe(
             \.status,
             options: [.new, .initial]
-        ) { [weak self] item, _ in
-            let status = item.status
-            let itemError = item.error
+        ) { [weak self] observedItem, _ in
+            let status = observedItem.status
+            let itemError = observedItem.error
             DispatchQueue.main.async { [weak self] in
-                self?.handleItemStatusChange(status, error: itemError)
+                guard let self else { return }
+                // Guard against stale callbacks: if the observed item is no longer
+                // the current item, this is a leftover dispatch from a previous item's
+                // KVO firing during teardown. Ignore it.
+                guard observedItem === avPlayerItem else { return }
+                handleItemStatusChange(status, error: itemError)
             }
         }
     }
@@ -386,6 +493,7 @@ class AVPlayerDecoderAdapter: NSObject {
             guard !itemIsReady else { return } // Deduplicate
             itemIsReady = true
             callbacks.onStateChanged?(.ready)
+            discoverTracks()
 
         case .failed:
             let errorMsg = error?.localizedDescription ?? "AVPlayerItem failed"
@@ -429,36 +537,129 @@ class AVPlayerDecoderAdapter: NSObject {
     private func setupTimeObserver() {
         guard let player = avPlayer else { return }
         removeTimeObserver()
-
-        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
-        timeObserver = player.addPeriodicTimeObserver(
-            forInterval: interval, queue: .main
-        ) { [weak self] time in
+        
+        // Create async stream for position updates
+        positionStreamTask = Task { [weak self] in
             guard let self else { return }
-            let posMs = CMTimeGetSeconds(time) * 1000.0
-            guard posMs.isFinite else { return }
 
-            let durMs = durationMs
-            let seekStart = seekableStartMs
-            let seekEnd = seekableEndMs
-            let isLive = isLiveStream
+            // Create position stream using AsyncStream
+            let positionStream = AsyncStream<Double> { continuation in
+                // Use Combine publishers for reactive updates
+                let ratePublisher: AnyPublisher<Double, Never> = player.publisher(for: \.rate)
+                    .map { _ in self.getCurrentPosition() }
+                    .eraseToAnyPublisher()
 
-            callbacks.onTimeUpdate?(posMs, durMs, seekStart, seekEnd, isLive)
+                let statusPublisher: AnyPublisher<Double, Never> = player.publisher(for: \.status)
+                    .map { _ in self.getCurrentPosition() }
+                    .eraseToAnyPublisher()
 
-            // Check for bitrate changes from the access log
-            if let accessLog = avPlayerItem?.accessLog(),
-               let lastEvent = accessLog.events.last
-            {
-                let bitrate = Int64(lastEvent.observedBitrate)
-                if bitrate > 0, bitrate != lastReportedBitrate {
-                    lastReportedBitrate = bitrate
-                    callbacks.onBitrateChange?(bitrate)
+                let timeControlPublisher: AnyPublisher<Double, Never> = player.publisher(for: \.timeControlStatus)
+                    .map { _ in self.getCurrentPosition() }
+                    .eraseToAnyPublisher()
+
+                // Combine all publishers
+                let combinedPublisher = Publishers.Merge3(
+                    ratePublisher,
+                    statusPublisher,
+                    timeControlPublisher
+                )
+
+                // For smooth playback updates, add a timer publisher that only emits when playing
+                let playbackTimer = Timer.publish(every: 0.1, on: .main, in: .common)
+                    .autoconnect()
+                    .compactMap { _ -> Double? in
+                        guard player.rate > 0 else { return nil }
+                        return self.getCurrentPosition()
+                    }
+
+                // Merge all sources
+                let allPublishers = Publishers.Merge(combinedPublisher, playbackTimer)
+                    .removeDuplicates { (old: Double, new: Double) in
+                        // Skip if position hasn't changed significantly
+                        Swift.abs(old - new) < 50  // 50ms threshold
+                    }
+
+                // Subscribe and yield to stream
+                let cancellable = allPublishers.sink { position in
+                    continuation.yield(position)
                 }
+
+                // Store cancellable for cleanup
+                continuation.onTermination = { _ in
+                    cancellable.cancel()
+                }
+            }
+            
+            // Consume the stream with smart throttling
+            for await position in positionStream {
+                await self.handlePositionUpdate(position)
+            }
+        }
+    }
+
+    private func getCurrentPosition() -> Double {
+        guard let player = avPlayer else { return 0 }
+        let time = player.currentTime()
+        guard time.isValid && time.isNumeric else { return 0 }
+        return CMTimeGetSeconds(time) * 1000.0
+    }
+
+    @MainActor
+    private func handlePositionUpdate(_ posMs: Double) async {
+        guard posMs.isFinite else { return }
+        
+        // Smart throttling based on activity
+        let now = CACurrentMediaTime()
+        let player = avPlayer
+        let rate = player?.rate ?? 0
+        
+        // Determine if we're scrubbing
+        isScrubbing = Swift.abs(rate) > 1.1 || player?.timeControlStatus == .waitingToPlayAtSpecifiedRate
+
+        // Adaptive throttling
+        let minInterval = isScrubbing ? 0.05 : 0.5  // 50ms scrubbing, 500ms normal
+        let positionDelta = Swift.abs(posMs - lastReportedPosition)
+        let timeSinceLastUpdate = now - lastPositionUpdateTime
+        
+        // Skip if too soon and position hasn't jumped
+        if timeSinceLastUpdate < minInterval && positionDelta < 100 {
+            return
+        }
+        
+        lastReportedPosition = posMs
+        lastPositionUpdateTime = now
+        
+        // Gather metadata
+        let durMs = durationMs
+        let seekStart = seekableStartMs
+        let seekEnd = seekableEndMs
+        let isLive = isLiveStream
+        
+        // Push update
+        callbacks.onTimeUpdate?(posMs, durMs, seekStart, seekEnd, isLive)
+        
+        // Check bitrate changes
+        if let accessLog = avPlayerItem?.accessLog(),
+           let lastEvent = accessLog.events.last {
+            let bitrate = Int64(lastEvent.observedBitrate)
+            if bitrate > 0, bitrate != lastReportedBitrate {
+                lastReportedBitrate = bitrate
+                callbacks.onBitrateChange?(bitrate)
             }
         }
     }
 
     private func removeTimeObserver() {
+        // Cancel async stream task
+        positionStreamTask?.cancel()
+        positionStreamTask = nil
+        
+        // Reset state
+        lastReportedPosition = -1
+        lastPositionUpdateTime = 0
+        isScrubbing = false
+        
+        // Remove old timer observer if it exists (for cleanup of old code)
         if let observer = timeObserver {
             avPlayer?.removeTimeObserver(observer)
             timeObserver = nil
@@ -474,7 +675,7 @@ class AVPlayerDecoderAdapter: NSObject {
             NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
             ) { [weak self] _ in
-                guard let self else { return }
+                guard let self, item === avPlayerItem else { return }
                 if loopEnabled {
                     // Loop: seek back to start and keep playing
                     avPlayer?.seek(to: .zero)
@@ -489,7 +690,7 @@ class AVPlayerDecoderAdapter: NSObject {
             NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main
             ) { [weak self] notification in
-                guard let self else { return }
+                guard let self, item === avPlayerItem else { return }
                 let error = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
                 callbacks.onError?(
                     error?.localizedDescription ?? "Playback failed",

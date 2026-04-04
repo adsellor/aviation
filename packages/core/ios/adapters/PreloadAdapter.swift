@@ -73,6 +73,9 @@ class PreloadAdapter: NSObject, CommandInterceptor {
     private var activeDownloads: Set<String> = []
     private var domainSubscriptionId: UInt32 = 0
     private var memoryWarningObserver: NSObjectProtocol?
+    private var backgroundObserver: NSObjectProtocol?
+    private var foregroundObserver: NSObjectProtocol?
+    private var isBackgrounded: Bool = false
 
     // MARK: - Initialization
 
@@ -92,6 +95,7 @@ class PreloadAdapter: NSObject, CommandInterceptor {
 
         subscribeToDomainEvents()
         subscribeToMemoryWarning()
+        subscribeToBackgroundNotifications()
     }
 
     // MARK: - CommandInterceptor
@@ -172,6 +176,58 @@ class PreloadAdapter: NSObject, CommandInterceptor {
                     NSLog("[Aviation.Preload] Memory warning — evicted %d warm pool items", count)
                 #endif
             }
+        }
+    }
+
+    // MARK: - Background/Foreground Notifications
+
+    private func subscribeToBackgroundNotifications() {
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.pausePreloading()
+        }
+
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.resumePreloading()
+        }
+    }
+
+    private func pausePreloading() {
+        preloadQueue.async { [weak self] in
+            guard let self else { return }
+            isBackgrounded = true
+
+            let downloadCount = activeDownloads.count
+
+            // Cancel any active URLSessionDataTasks for preload downloads
+            // Since we're using URLSession.shared.dataTask, we can't easily track individual tasks
+            // The downloads will complete or fail on their own, but we prevent new ones
+            activeDownloads.removeAll()
+
+            #if DEBUG
+                NSLog("[Aviation.Preload] Background pause - cancelled %d active downloads", downloadCount)
+            #endif
+        }
+    }
+
+    private func resumePreloading() {
+        preloadQueue.async { [weak self] in
+            guard let self else { return }
+            isBackgrounded = false
+
+            #if DEBUG
+                NSLog("[Aviation.Preload] Foreground resume - preloading enabled")
+            #endif
+
+            // Resume processing preload queue from where it left off
+            // This will be triggered naturally by the next domain event
         }
     }
 
@@ -257,8 +313,9 @@ class PreloadAdapter: NSObject, CommandInterceptor {
 
     /// Pre-download content to disk cache via background URLSession.
     private func preloadLayer1(uri: String, item: any HybridMediaItemSpec) {
-        // Skip if already cached
+        // Skip if already cached or app is backgrounded
         guard !cacheAdapter.isCached(uri: uri) else { return }
+        guard !isBackgrounded else { return }
 
         // Skip DRM and live content
         guard !item.hasDrm else { return }
@@ -325,6 +382,7 @@ class PreloadAdapter: NSObject, CommandInterceptor {
     /// Construct an AVPlayerItem through the adapter pipeline (DRM + Cache).
     private func preloadLayer2(uri: String, item: any HybridMediaItemSpec) {
         guard let pipeline else { return }
+        guard !isBackgrounded else { return }
 
         // Skip DRM content for warm pool (DRM sessions can't be pre-shared easily)
         guard !item.hasDrm else { return }
@@ -454,6 +512,22 @@ class PreloadAdapter: NSObject, CommandInterceptor {
 
     // MARK: - Teardown
 
+    /// Evict all warm pool items. Called when cache is cleared to prevent
+    /// stale preloaded items from referencing deleted cache files.
+    func clearWarmPool() {
+        preloadQueue.async { [weak self] in
+            guard let self else { return }
+            let count = warmPool.count
+            warmPool.removeAll()
+            warmPoolTimestamps.removeAll()
+            if count > 0 {
+                #if DEBUG
+                    NSLog("[Aviation.Preload] Cache cleared — evicted %d warm pool items", count)
+                #endif
+            }
+        }
+    }
+
     /// Clean up all preload state. Called by engine on destroy.
     func teardown() {
         // Unsubscribe from domain events
@@ -466,6 +540,16 @@ class PreloadAdapter: NSObject, CommandInterceptor {
         if let observer = memoryWarningObserver {
             NotificationCenter.default.removeObserver(observer)
             memoryWarningObserver = nil
+        }
+
+        // Remove background/foreground observers
+        if let observer = backgroundObserver {
+            NotificationCenter.default.removeObserver(observer)
+            backgroundObserver = nil
+        }
+        if let observer = foregroundObserver {
+            NotificationCenter.default.removeObserver(observer)
+            foregroundObserver = nil
         }
 
         // Cancel active downloads (they'll just fail silently)

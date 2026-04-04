@@ -17,6 +17,38 @@ export interface CastConfig {
   messageNamespace?: string;
 }
 
+/**
+ * CastMediaItem — Media item for Cast queue operations.
+ * Maps to GCKMediaInformation (iOS) / MediaInfo (Android) on the native side.
+ */
+export interface CastMediaItem {
+  /** Media URI (must be HTTPS for Cast receiver). */
+  uri: string;
+  /** Display title on Cast receiver. */
+  title?: string;
+  /** Artwork URL for Cast receiver UI. */
+  imageUrl?: string;
+  /** MIME type (e.g., 'video/mp4', 'audio/mpeg'). Defaults to 'video/mp4'. */
+  contentType?: string;
+  /** Duration hint in milliseconds. Used for queue preloading. */
+  durationMs?: number;
+}
+
+/**
+ * CastMediaStatus — Status of media playback on the Cast receiver.
+ */
+export type CastMediaStatus =
+  | 'idle'
+  | 'playing'
+  | 'paused'
+  | 'buffering'
+  | 'loading';
+
+/**
+ * CastRepeatMode — Repeat mode for Cast receiver queue.
+ */
+export type CastRepeatMode = 'off' | 'one' | 'all';
+
 // ─── CastController — Full spec ─────────────────────────────────────
 
 /**
@@ -73,6 +105,67 @@ export interface CastController
 
   /** Called when Cast device disconnects. */
   onDisconnected(callback: () => void): void;
+
+  // ─── Volume Control ────────────────────────────────────────────
+  // Uses device-level volume via GCKCastSession.setDeviceVolume (iOS)
+  // and CastSession.setVolume (Android). NOT stream-level volume.
+
+  /** Set Cast device stream volume (0.0 to 1.0). */
+  setVolume(level: number): void;
+
+  /** Set Cast device mute state. */
+  setMuted(muted: boolean): void;
+
+  /** Set Cast device hardware volume (0.0 to 1.0). */
+  setDeviceVolume(level: number): void;
+
+  /** Current stream volume level (0.0 to 1.0). */
+  readonly currentVolume: number;
+
+  /** Current mute state. */
+  readonly isMuted: boolean;
+
+  /** Called when Cast device volume or mute state changes. */
+  onVolumeChanged(callback: (volume: number, muted: boolean) => void): void;
+
+  // ─── Queue Management ──────────────────────────────────────────
+
+  /** Load a queue of items on the Cast receiver and start playback at startIndex. */
+  loadQueue(items: CastMediaItem[], startIndex: number, startPositionMs: number): Promise<void>;
+
+  /** Skip to next item in Cast queue. */
+  queueNext(): void;
+
+  /** Skip to previous item in Cast queue. */
+  queuePrev(): void;
+
+  /** Set repeat mode on Cast receiver queue. */
+  setRepeatMode(mode: CastRepeatMode): void;
+
+  /** Insert a media item into the Cast queue before the given item ID (0 = append). */
+  insertQueueItem(item: CastMediaItem, beforeItemId: number): void;
+
+  /** Remove a media item from the Cast queue by item ID. */
+  removeQueueItem(itemId: number): void;
+
+  /** Reorder Cast queue items. Items are moved to the position before beforeItemId (0 = end). */
+  reorderQueueItems(itemIds: number[], beforeItemId: number): void;
+
+  // ─── Media Status ──────────────────────────────────────────────
+
+  /** Called when Cast receiver media status changes (play, pause, buffer, idle). */
+  onMediaStatusUpdated(callback: (status: CastMediaStatus) => void): void;
+
+  /** Called when the currently playing queue item changes (e.g., receiver auto-advance). Passes the new cast queue item ID. */
+  onQueueItemChanged(callback: (itemId: number) => void): void;
+
+  /** Set playback rate on Cast receiver (0.5 to 2.0). */
+  setPlaybackRate(rate: number): void;
+
+  // ─── Position (for session transfer) ───────────────────────────
+
+  /** Last known playback position on Cast device in milliseconds. */
+  readonly currentPositionMs: number;
 }
 
 // ─── Factory ────────────────────────────────────────────────────────

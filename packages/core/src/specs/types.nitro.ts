@@ -58,6 +58,76 @@ export type DrmType = 'fairplay' | 'widevine' | 'clearkey';
 
 export type ResizeMode = 'contain' | 'cover' | 'stretch';
 
+export type VideoTrackSelectionType = 'auto' | 'disabled' | 'resolution' | 'index';
+
+export interface VideoTrackSelection {
+  type: VideoTrackSelectionType;
+  value?: number;
+}
+
+// ─── Subtitle & Audio Track Selection ────────────────────────────────
+
+export type SubtitleTrackSelectionType = 'auto' | 'disabled' | 'language' | 'index';
+
+export interface SubtitleTrackSelection {
+  type: SubtitleTrackSelectionType;
+  /** BCP-47 language code when type is 'language', track index when type is 'index'. */
+  value?: string;
+}
+
+export type AudioTrackSelectionType = 'auto' | 'language' | 'index';
+
+export interface AudioTrackSelection {
+  type: AudioTrackSelectionType;
+  /** BCP-47 language code when type is 'language', track index when type is 'index'. */
+  value?: string;
+}
+
+// ─── Track Info Structs ─────────────────────────────────────────────
+
+/**
+ * SubtitleTrack — Metadata for an available subtitle/caption track.
+ * Populated by decoder adapters from AVMediaSelectionOption (iOS) or
+ * TrackGroup Format (Android).
+ */
+export interface SubtitleTrack {
+  /** Zero-based index within the subtitle track group. */
+  index: number;
+  /** BCP-47 language code (e.g., 'en', 'es', 'fr'). Empty string if unknown. */
+  language: string;
+  /** Human-readable label (e.g., 'English', 'English (CC)'). Empty string if unavailable. */
+  label: string;
+  /** Whether this is a forced subtitle (e.g., foreign language segments only). */
+  isForced: boolean;
+  /** Whether this is a closed caption track (CEA-608/708). */
+  isClosedCaption: boolean;
+}
+
+/**
+ * AudioTrack — Metadata for an available audio track.
+ * Populated by decoder adapters from AVMediaSelectionOption (iOS) or
+ * TrackGroup Format (Android).
+ */
+export interface AudioTrack {
+  /** Zero-based index within the audio track group. */
+  index: number;
+  /** BCP-47 language code (e.g., 'en', 'es'). Empty string if unknown. */
+  language: string;
+  /** Human-readable label (e.g., 'English', 'Commentary'). Empty string if unavailable. */
+  label: string;
+  /** Number of audio channels (2 = stereo, 6 = 5.1, etc.). 0 if unknown. */
+  channelCount: number;
+}
+
+/**
+ * AvailableTracks — Container for all discovered tracks.
+ * Fired via onTracksAvailable when the decoder reports available tracks.
+ */
+export interface AvailableTracks {
+  subtitleTracks: SubtitleTrack[];
+  audioTracks: AudioTrack[];
+}
+
 export type SurfaceType = 'surfaceView' | 'textureView';
 
 export type RemoteCommand =
@@ -328,6 +398,30 @@ export interface CastDevice {
   name: string;
   /** Device type. */
   type: 'airplay' | 'chromecast' | 'unknown';
+}
+
+// ─── Track Selection ──────────────────────────────────────────────
+
+// Track selection types and interfaces are already defined earlier in the file
+
+export interface SubtitleTrack {
+  index: number;
+  language: string;
+  label: string;
+  isForced: boolean;
+  isClosedCaption: boolean;
+}
+
+export interface AudioTrack {
+  index: number;
+  language: string;
+  label: string;
+  channelCount: number;
+}
+
+export interface AvailableTracks {
+  subtitleTracks: SubtitleTrack[];
+  audioTracks: AudioTrack[];
 }
 
 // ─── Bitrate Configuration ────────────────────────────────────────
