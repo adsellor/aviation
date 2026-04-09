@@ -19,6 +19,10 @@ Pod::Spec.new do |s|
     "cpp/**/*.{h,c}",
   ]
 
+  # Exclude test files — XCTest is not available in app targets and
+  # CocoaPods would fail to compile them when resolving a local path dep.
+  s.exclude_files = "ios/tests/**"
+
   # C domain core headers must be public so Swift can import them
   # via the auto-generated umbrella header.
   s.public_header_files = [

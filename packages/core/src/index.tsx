@@ -1,15 +1,20 @@
-// ─── Top-level API ──────────────────────────────────────────────────
 
 export { Aviation } from './Aviation';
-export type { SetupOptions, RemoteCommandHandler } from './Aviation';
+export type {
+  SetupOptions,
+  SetQueueOptions,
+  RemoteCommandHandler,
+} from './Aviation';
+export type { MediaPlugin } from './plugins/MediaPlugin';
+export { CachePlugin } from './plugins/CachePlugin';
+export { PreloadPlugin } from './plugins/PreloadPlugin';
+export { BufferPlugin } from './plugins/BufferPlugin';
 export type { LogLevel, AviationLogger } from './logger';
 
-// ─── Errors ─────────────────────────────────────────────────────────
 
 export { AviationError } from './errors';
 export type { AviationErrorCode } from './errors';
 
-// ─── Singleton-backed hooks ─────────────────────────────────────────
 
 export { usePlayer } from './hooks/usePlayer';
 export type { PlayerState } from './hooks/usePlayer';
@@ -17,7 +22,13 @@ export { usePlayerActions } from './hooks/usePlayerActions';
 export type { PlayerActions } from './hooks/usePlayerActions';
 export { usePlayback } from './hooks/usePlayback';
 export type { PlaybackInfo } from './hooks/usePlayback';
+export { usePlaybackFor } from './hooks/usePlaybackFor';
+export type {
+  ScopedPlaybackInfo,
+  PlaybackItemRef,
+} from './hooks/usePlaybackFor';
 export { useMediaPosition } from './hooks/useMediaPosition';
+export { useMediaPositionFor } from './hooks/useMediaPositionFor';
 export { useQueueState } from './hooks/useQueueState';
 export type { QueueStateInfo } from './hooks/useQueueState';
 export { useAdState } from './hooks/useAdState';
@@ -25,23 +36,12 @@ export type { AdStateInfo } from './hooks/useAdState';
 export { useCastState } from './hooks/useCastState';
 export type { CastStateInfo } from './hooks/useCastState';
 
-// ─── Imperative API ─────────────────────────────────────────────────
 
 export { PlaybackEngine } from './imperative/PlaybackEngine';
 export { AudioSession } from './imperative/AudioSession';
 export { MediaItem } from './imperative/MediaItem';
 
-// ─── Components ─────────────────────────────────────────────────────
 
-export { VideoView } from './components/VideoView';
-export { AirPlayButton } from './components/AirPlayButton';
-
-// ─── Types ──────────────────────────────────────────────────────────
-
-export type { VideoViewProps, VideoViewRef } from './components/VideoView';
-export type { AirPlayButtonProps } from './components/AirPlayButton';
-
-// Re-export spec types for consumers
 export type {
   PlaybackState,
   MediaType,
@@ -55,8 +55,6 @@ export type {
   RemoteCommand,
   RemoteCommandEvent,
   DrmType,
-  ResizeMode,
-  SurfaceType,
   RouteChangeReason,
   ItemSource,
   AdBreakInfo,
@@ -69,7 +67,6 @@ export type {
   PreloadConfig,
   BufferConfig,
   CacheConfig,
-  FullscreenConfig,
   CastState,
   CastDevice,
   VideoTrackSelection,
@@ -90,3 +87,15 @@ export type { AdsController } from './specs/AdsController.nitro';
 export type { PlaybackEngine as PlaybackEngineInstance } from './specs/PlaybackEngine.nitro';
 export type { AudioSession as AudioSessionInstance } from './specs/AudioSession.nitro';
 export type { MediaItem as MediaItemInstance } from './specs/MediaItem.nitro';
+
+// Re-export view specs and configs for the video package
+export type {
+  VideoViewProps as NitroVideoViewProps,
+  VideoViewMethods,
+  VideoView as NitroVideoView,
+} from './specs/VideoView.nitro';
+export type {
+  AirPlayButtonProps as NitroAirPlayButtonProps,
+  AirPlayButtonMethods,
+} from './specs/AirPlayButton.nitro';
+export { VideoViewConfig, AirPlayButtonConfig } from './nitrogen-configs';

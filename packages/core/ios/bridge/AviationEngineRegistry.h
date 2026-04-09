@@ -102,6 +102,21 @@ NS_ASSUME_NONNULL_BEGIN
 /// Convenience: call clearAdModeBlock if set.
 + (void)clearNowPlayingAdMode;
 
+// MARK: - Engine State Change Subscription
+
+/// Block to subscribe to engine playback state changes.
+/// Takes a state-change callback (state as int32: 0=idle,1=loading,2=ready,3=playing,4=paused,5=buffering,6=stopped,7=error)
+/// and returns an unsubscribe block. Set by core when the engine is wired.
+/// IMA uses this to hook into 'ready' state without importing HybridPlaybackEngine.
+@property (class, nonatomic, copy, nullable) void (^ _Nullable (^stateChangeSubscribeBlock)(void (^_Nonnull callback)(int32_t state)))(void);
+
+// MARK: - Ad Tag URL
+
+/// The current ad tag URL set via VideoView's adTagUrl prop.
+/// IMA plugin reads this during onVideoViewAttached to decide whether to
+/// run a pre-roll. Empty string means no ads for the current VideoView.
+@property (class, nonatomic, copy) NSString *adTagUrl;
+
 // MARK: - VideoView Plugin Registry
 
 /// Register a plugin to receive VideoView lifecycle callbacks.

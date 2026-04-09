@@ -139,10 +139,12 @@ class HybridAudioSession(private val context: Context) : HybridAudioSessionSpec(
     override fun deactivate(): Promise<Unit> {
         val promise = Promise<Unit>()
         try {
+            // Unregister the AudioDeviceCallback before abandoning focus so the
+            // framework doesn't dispatch a final route-change event against a
+            // session we're actively tearing down.
+            unregisterAudioDeviceCallback()
             focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
             isActive = false
-            // Unregister AudioDeviceCallback to prevent leaks.
-            unregisterAudioDeviceCallback()
             promise.resolve(Unit)
         } catch (e: Exception) {
             promise.reject(e)

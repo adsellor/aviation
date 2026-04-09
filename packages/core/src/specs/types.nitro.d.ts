@@ -16,6 +16,25 @@ export type PlaybackState = 'idle' | 'loading' | 'ready' | 'playing' | 'paused' 
  */
 export type MediaType = 'audioOnDemand' | 'videoOnDemand' | 'audioLive' | 'videoLive';
 /**
+ * VideoMediaType — Media types valid for VideoView.
+ */
+export type VideoMediaType = 'videoOnDemand' | 'videoLive';
+/**
+ * VideoSource — Source configuration for VideoView.
+ */
+export interface VideoSource {
+    uri: string;
+    mediaType: VideoMediaType;
+    headers?: Record<string, string>;
+    drmType?: DrmType;
+    drmLicenseUri?: string;
+    drmHeaders?: Record<string, string>;
+    startPositionMs?: number;
+    title?: string;
+    artist?: string;
+    artworkUri?: string;
+}
+/**
  * ItemSource — How the current media item was loaded.
  *
  * Tracks the origin of the current item so consumers (UI, analytics)
@@ -40,7 +59,7 @@ export interface AudioSessionConfig {
 }
 export interface MediaItemConfig {
     uri: string;
-    mediaType?: MediaType;
+    mediaType: MediaType;
     mimeType?: string;
     title?: string;
     artist?: string;

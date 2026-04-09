@@ -75,6 +75,13 @@ class PreloadAdapter(
     /** Time-to-live for warm pool items in milliseconds (configurable via setPreloadConfig). */
     var ttlMs: Long = 300_000L // 5 minutes
 
+    /**
+     * Per-item size cap for Layer 1 pre-downloads, in bytes.
+     * Once the cached portion exceeds this, the in-flight CacheWriter is cancelled.
+     * Default 100 MB. Set to 0 to disable.
+     */
+    var maxBytesPerItem: Long = 100L * 1024L * 1024L
+
     // Warm pool: pre-constructed MediaSource instances keyed by URI
     private val warmPool = ConcurrentHashMap<String, MediaSource>()
     private val warmPoolTimestamps = ConcurrentHashMap<String, Long>()
@@ -198,12 +205,28 @@ class PreloadAdapter(
                 }
                 val cacheFactory = cacheAdapter.createCacheDataSourceFactory(upstream)
                 val dataSpec = DataSpec(Uri.parse(uri))
+
+                // Lazily assigned so the progress listener can cancel its owner when the budget is hit.
+                val budget = maxBytesPerItem
+                val writerRef = arrayOfNulls<CacheWriter>(1)
+                val progress = if (budget > 0L) {
+                    CacheWriter.ProgressListener { _, bytesCached, _ ->
+                        if (bytesCached > budget) {
+                            writerRef[0]?.cancel()
+                            Log.w(TAG, "L1 cancelled $uri — exceeded maxBytesPerItem ($budget bytes)")
+                        }
+                    }
+                } else {
+                    null
+                }
+
                 val cacheWriter = CacheWriter(
                     cacheFactory.createDataSource(),
                     dataSpec,
                     /* temporaryBuffer= */ null,
-                    /* progressListener= */ null
+                    progress
                 )
+                writerRef[0] = cacheWriter
 
                 activeDownloads[uri] = cacheWriter
                 cacheWriter.cache()

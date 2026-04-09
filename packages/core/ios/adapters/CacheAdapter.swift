@@ -139,6 +139,34 @@ class CacheAdapter: NSObject {
         #endif
     }
 
+    /// Cancel all in-flight network requests and drop references.
+    /// Call during engine teardown so pending completions free their resources
+    /// promptly rather than running to completion on dropped handlers.
+    func teardown() {
+        taskLock.lock()
+        let cancelled = activeTasks.count
+        for task in activeTasks {
+            task.cancel()
+        }
+        activeTasks.removeAll()
+        taskLock.unlock()
+        #if DEBUG
+            if cancelled > 0 {
+                NSLog("%@ teardown — cancelled %d in-flight network tasks", kTag, cancelled)
+            }
+        #endif
+    }
+
+    deinit {
+        // Defensive: if teardown() was not called explicitly, still cancel pending tasks.
+        taskLock.lock()
+        for task in activeTasks {
+            task.cancel()
+        }
+        activeTasks.removeAll()
+        taskLock.unlock()
+    }
+
     /// Set the C event bus pointer for cache hit/miss event emission.
     func setEventBus(_ bus: OpaquePointer?) {
         eventBusPtr = bus
@@ -366,11 +394,18 @@ class CacheAdapter: NSObject {
             guard !loadingRequest.isCancelled else { return }
 
             if let error {
+                // Cancellations are expected (e.g. user seeks away) — log everything else
+                // at warn level so release-build cache failures are observable, not silent.
+                let nsErr = error as NSError
+                if nsErr.domain != NSURLErrorDomain || nsErr.code != NSURLErrorCancelled {
+                    NSLog("%@ fetch failed for %@: %@", kTag, url.absoluteString, error.localizedDescription)
+                }
                 loadingRequest.finishLoading(with: error)
                 return
             }
 
             guard let data, let httpResponse = response as? HTTPURLResponse else {
+                NSLog("%@ fetch failed for %@: no data received", kTag, url.absoluteString)
                 loadingRequest.finishLoading(with: NSError(
                     domain: "Aviation.Cache",
                     code: -1,

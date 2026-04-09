@@ -51,6 +51,12 @@ class PreloadAdapter: NSObject, CommandInterceptor {
     /// Time-to-live for warm pool items in seconds (configurable via setPreloadConfig)
     var ttlSeconds: TimeInterval = 300
 
+    /// Per-item size cap for Layer 1 pre-downloads, in bytes.
+    /// If the server reports Content-Length above this, the download is skipped
+    /// (we will still stream the item via the normal cache path at play time).
+    /// Default 100 MB. Set to 0 to disable the cap.
+    var maxBytesPerItem: Int64 = 100 * 1024 * 1024
+
     /// Whether preloading is enabled. When false, intercept() passes through
     /// and background preloading is skipped.
     var enabled: Bool = false
@@ -70,7 +76,8 @@ class PreloadAdapter: NSObject, CommandInterceptor {
     private let preloadQueue = DispatchQueue(label: "aviation.preload")
     private var warmPool: [String: AVPlayerItem] = [:]
     private var warmPoolTimestamps: [String: Date] = [:]
-    private var activeDownloads: Set<String> = []
+    /// Tracks in-flight Layer 1 download tasks so teardown/pause can cancel them.
+    private var activeDownloads: [String: URLSessionDownloadTask] = [:]
     private var domainSubscriptionId: UInt32 = 0
     private var memoryWarningObserver: NSObjectProtocol?
     private var backgroundObserver: NSObjectProtocol?
@@ -206,9 +213,10 @@ class PreloadAdapter: NSObject, CommandInterceptor {
 
             let downloadCount = activeDownloads.count
 
-            // Cancel any active URLSessionDataTasks for preload downloads
-            // Since we're using URLSession.shared.dataTask, we can't easily track individual tasks
-            // The downloads will complete or fail on their own, but we prevent new ones
+            // Cancel all tracked download tasks and drop the references.
+            for (_, task) in activeDownloads {
+                task.cancel()
+            }
             activeDownloads.removeAll()
 
             #if DEBUG
@@ -272,7 +280,7 @@ class PreloadAdapter: NSObject, CommandInterceptor {
                 for (uri, item) in upcomingItems {
                     // Skip if already warm or actively downloading
                     guard warmPool[uri] == nil,
-                          !activeDownloads.contains(uri) else { continue }
+                          activeDownloads[uri] == nil else { continue }
 
                     // Layer 1: Pre-download to disk cache (if not already cached)
                     preloadLayer1(uri: uri, item: item)
@@ -301,7 +309,7 @@ class PreloadAdapter: NSObject, CommandInterceptor {
             for item in items {
                 let uri = item.uri
                 guard warmPool[uri] == nil,
-                      !activeDownloads.contains(uri) else { continue }
+                      activeDownloads[uri] == nil else { continue }
 
                 preloadLayer1(uri: uri, item: item)
                 preloadLayer2(uri: uri, item: item)
@@ -311,7 +319,12 @@ class PreloadAdapter: NSObject, CommandInterceptor {
 
     // MARK: - Layer 1: Cache Pre-download
 
-    /// Pre-download content to disk cache via background URLSession.
+    /// Pre-download content to disk cache via a streaming URLSession download task.
+    ///
+    /// Uses `downloadTask` (streams to a temp file on disk) instead of `dataTask`
+    /// (which buffers the entire response in RAM) so large assets cannot OOM the
+    /// process during preload. The `maxBytesPerItem` budget short-circuits
+    /// downloads whose Content-Length exceeds the cap.
     private func preloadLayer1(uri: String, item: any HybridMediaItemSpec) {
         // Skip if already cached or app is backgrounded
         guard !cacheAdapter.isCached(uri: uri) else { return }
@@ -325,7 +338,6 @@ class PreloadAdapter: NSObject, CommandInterceptor {
         guard let url = URL(string: uri) else { return }
 
         let startTime = CFAbsoluteTimeGetCurrent()
-        activeDownloads.insert(uri)
         emitPreloadEvent(type: AVIATION_EVT_PRELOAD_STARTED, uri: uri, layer: 1)
 
         // Background download with low priority
@@ -339,41 +351,67 @@ class PreloadAdapter: NSObject, CommandInterceptor {
             }
         }
 
-        let task = URLSession.shared.dataTask(with: request) { [weak self] data, _, error in
+        let budget = maxBytesPerItem
+        let task = URLSession.shared.downloadTask(with: request) { [weak self] tempURL, response, error in
             guard let self else { return }
 
             preloadQueue.async {
-                self.activeDownloads.remove(uri)
+                self.activeDownloads.removeValue(forKey: uri)
 
                 if let error {
-                    NSLog("[Aviation.Preload] L1 download failed for %@: %@", uri, error.localizedDescription)
-                    // Emit PRELOAD_FAILED — no dedicated C event type, so just log
+                    // Cancellations are expected during eviction/teardown — don't log at error level.
+                    let nsErr = error as NSError
+                    if nsErr.domain != NSURLErrorDomain || nsErr.code != NSURLErrorCancelled {
+                        NSLog("[Aviation.Preload] L1 download failed for %@: %@", uri, error.localizedDescription)
+                    }
                     return
                 }
 
-                guard let data, !data.isEmpty else {
+                guard let tempURL else {
                     NSLog("[Aviation.Preload] L1 empty response for %@", uri)
                     return
                 }
 
-                // Write to cache directory using cache key
+                // Enforce the per-item byte budget using reported Content-Length.
+                if budget > 0,
+                   let http = response as? HTTPURLResponse,
+                   http.expectedContentLength > 0,
+                   http.expectedContentLength > budget
+                {
+                    NSLog(
+                        "[Aviation.Preload] L1 skipped %@ — %lld bytes exceeds maxBytesPerItem (%lld)",
+                        uri, http.expectedContentLength, budget
+                    )
+                    try? FileManager.default.removeItem(at: tempURL)
+                    return
+                }
+
+                // Move the streamed temp file into the cache directory under the cache key.
                 let cacheKey = CacheAdapter.cacheKey(for: url)
                 let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
                 let cacheDir = cachesDir.appendingPathComponent("aviation_media_cache")
                 let filePath = cacheDir.appendingPathComponent(cacheKey)
 
                 do {
-                    try data.write(to: filePath)
+                    try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                    if FileManager.default.fileExists(atPath: filePath.path) {
+                        try FileManager.default.removeItem(at: filePath)
+                    }
+                    try FileManager.default.moveItem(at: tempURL, to: filePath)
+                    let attrs = try? FileManager.default.attributesOfItem(atPath: filePath.path)
+                    let bytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
                     let durationMs = Int64((CFAbsoluteTimeGetCurrent() - startTime) * 1000)
                     self.emitPreloadEvent(type: AVIATION_EVT_PRELOAD_COMPLETED, uri: uri, layer: 1, durationMs: durationMs)
                     #if DEBUG
-                        NSLog("[Aviation.Preload] L1 cached %@ (%d bytes, %lldms)", uri, data.count, durationMs)
+                        NSLog("[Aviation.Preload] L1 cached %@ (%lld bytes, %lldms)", uri, bytes, durationMs)
                     #endif
                 } catch {
                     NSLog("[Aviation.Preload] L1 write failed for %@: %@", uri, error.localizedDescription)
                 }
             }
         }
+
+        activeDownloads[uri] = task
         task.resume()
     }
 
@@ -450,7 +488,8 @@ class PreloadAdapter: NSObject, CommandInterceptor {
 
     // MARK: - Eviction
 
-    /// Remove warm pool items that are no longer in the upcoming set.
+    /// Remove warm pool items that are no longer in the upcoming set and
+    /// cancel any in-flight Layer 1 downloads for the same URIs.
     private func evictStaleItems(upcomingURIs: Set<String>) {
         let staleKeys = warmPool.keys.filter { !upcomingURIs.contains($0) }
         for key in staleKeys {
@@ -459,6 +498,16 @@ class PreloadAdapter: NSObject, CommandInterceptor {
             #if DEBUG
                 NSLog("[Aviation.Preload] Evicted stale warm pool item: %@", key)
             #endif
+        }
+
+        let staleDownloadKeys = activeDownloads.keys.filter { !upcomingURIs.contains($0) }
+        for key in staleDownloadKeys {
+            if let task = activeDownloads.removeValue(forKey: key) {
+                task.cancel()
+                #if DEBUG
+                    NSLog("[Aviation.Preload] Cancelled stale download: %@", key)
+                #endif
+            }
         }
     }
 
@@ -552,7 +601,10 @@ class PreloadAdapter: NSObject, CommandInterceptor {
             foregroundObserver = nil
         }
 
-        // Cancel active downloads (they'll just fail silently)
+        // Cancel active downloads so the temp files are released promptly.
+        for (_, task) in activeDownloads {
+            task.cancel()
+        }
         activeDownloads.removeAll()
 
         // Clear warm pool

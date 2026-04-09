@@ -173,8 +173,8 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     // MARK: - Adapters
 
     private val okHttpClient = OkHttpClient()
-    private val decoder = ExoPlayerDecoderAdapter(context)
-    private val sessionAdapter = Media3SessionAdapter(context)
+    private var decoder: com.margelo.nitro.aviation.ports.DecoderPort? = null
+    private val sessionAdapter: com.margelo.nitro.aviation.ports.NowPlayingPort = Media3SessionAdapter(context)
     private val cacheAdapter = CacheAdapter(context, okHttpClient)
 
     // MARK: - Pipeline
@@ -256,7 +256,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     // Subscription-ID tracking (mirrors C event bus pattern, per D-04)
     private var nextCallbackId: Int = 1
 
-    private val stateChangeCallbacks = ArrayList<(PlaybackState) -> Unit>()
+     private val stateChangeCallbacks = LinkedHashMap<Int, (PlaybackState) -> Unit>()
     private val mediaPositionChangeCallbacks = ArrayList<(MediaPosition) -> Unit>()
     private val currentItemChangeCallbacks = ArrayList<(HybridMediaItemSpec?, ItemSource) -> Unit>()
     private val remoteCommandCallbacks = ArrayList<(RemoteCommandEvent) -> Unit>()
@@ -321,9 +321,27 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         )
         pipeline.addInterceptor(preloadAdapter) // Preload is third in chain
 
-        wireDecoderCallbacks()
         wireSessionCallbacks()
         subscribeToCoordinatorEvents()
+    }
+
+    // MARK: - Decoder Registration
+
+    /**
+     * Activate the default platform decoder (ExoPlayer).
+     * Called by plugins during setup. Core never creates a decoder itself.
+     */
+    override fun activateDefaultDecoder() {
+        if (decoder != null) return // already activated
+        registerDecoder(ExoPlayerDecoderAdapter(context))
+    }
+
+    /**
+     * Register a decoder adapter. Wires callbacks to the C coordinator.
+     */
+    fun registerDecoder(newDecoder: com.margelo.nitro.aviation.ports.DecoderPort) {
+        decoder = newDecoder
+        wireDecoderCallbacks()
     }
 
     // MARK: - Memory pressure callbacks
@@ -345,6 +363,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     /** Wire the decoder adapter's callbacks to feed into the C coordinator. */
     private fun wireDecoderCallbacks() {
+        val decoder = this.decoder ?: return
         decoder.callbacks.onStateChanged = { decoderState ->
             coordinator.onDecoderStateChanged(decoderState.ordinal)
         }
@@ -442,8 +461,15 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         muted: Boolean, nativeHandle: Long
     ) {
         if (released) return  // Guard: no event processing after release()
+        // Decoder commands require a registered decoder. Non-decoder commands
+        // (audio session, etc.) are handled below regardless.
+        val decoder = this.decoder
         when (type) {
             CMD_DECODER_LOAD -> {
+                if (decoder == null) {
+                    Log.w(TAG, "DECODER_LOAD — no decoder registered. Call activateDefaultDecoder() first.")
+                    return
+                }
                 // TTFF: capture total start time
                 ttffTotalStart = SystemClock.elapsedRealtime()
                 ttffPending = true
@@ -502,22 +528,22 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                     if (BuildConfig.DEBUG) Log.d(TAG, "Play suppressed by command guard (ad break active)")
                     return
                 }
-                decoder.handlePlay()
+                decoder?.handlePlay()
             }
-            CMD_DECODER_PAUSE -> decoder.handlePause()
+            CMD_DECODER_PAUSE -> decoder?.handlePause()
             CMD_DECODER_SEEK -> {
                 // IMA command guard: suppress seek during ad breaks (defense-in-depth)
                 if (commandGuard?.shouldSuppressCommand(CMD_DECODER_SEEK) == true) {
                     if (BuildConfig.DEBUG) Log.d(TAG, "Seek suppressed by command guard (ad break active)")
                     return
                 }
-                decoder.handleSeek(positionMs.toDouble())
+                decoder?.handleSeek(positionMs.toDouble())
             }
-            CMD_DECODER_STOP -> decoder.handleStop()
-            CMD_DECODER_DESTROY -> decoder.handleDestroy()
-            CMD_DECODER_SET_RATE -> decoder.handleSetRate(rate)
-            CMD_DECODER_SET_VOLUME -> decoder.handleSetVolume(volume)
-            CMD_DECODER_SET_MUTED -> decoder.handleSetMuted(muted, volume)
+            CMD_DECODER_STOP -> decoder?.handleStop()
+            CMD_DECODER_DESTROY -> decoder?.handleDestroy()
+            CMD_DECODER_SET_RATE -> decoder?.handleSetRate(rate)
+            CMD_DECODER_SET_VOLUME -> decoder?.handleSetVolume(volume)
+            CMD_DECODER_SET_MUTED -> decoder?.handleSetMuted(muted, volume)
             CMD_AUDIO_SESSION_ACTIVATE -> {
                 // Android handles audio focus via AudioAttributes on the ExoPlayer instance.
                 // No explicit session activate needed — AudioAttributes.USAGE_MEDIA is set.
@@ -610,7 +636,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 }
 
                 val stateSnapshot: List<(PlaybackState) -> Unit>
-                synchronized(callbackLock) { stateSnapshot = ArrayList(stateChangeCallbacks) }
+                synchronized(callbackLock) { stateSnapshot = ArrayList(stateChangeCallbacks.values) }
                 if (stateSnapshot.isNotEmpty()) {
                     callbackHandler.post {
                         for (cb in stateSnapshot) cb(newPlaybackState)
@@ -834,7 +860,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         set(value) {
             _loop = value
             coordinator.setLoop(value)
-            decoder.setLoop(value)
+            decoder?.setLoop(value)
         }
 
     // MARK: - Playback Commands (routed through C coordinator)
@@ -1025,7 +1051,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             drmAdapter.teardown()
             try { context.unregisterComponentCallbacks(memoryCallbacks) } catch (_: Exception) {}
             coordinator.destroy()
-            decoder.handleDestroy()
+            decoder?.handleDestroy()
             sessionAdapter.detach()
             // OkHttp cleanup: dispatched to background thread — evictAll() closes
             // sockets which throws NetworkOnMainThreadException on main thread.
@@ -1287,7 +1313,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             maxBufferMs = config.maxBufferMs?.toInt(),
             playBufferMs = config.playBufferMs?.toInt()
         )
-        decoder.bufferConfig = bufferData
+        (decoder as? ExoPlayerDecoderAdapter)?.bufferConfig = bufferData
     }
 
     // MARK: - Cache Max Size
@@ -1330,21 +1356,26 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     override fun setAudioSession(session: HybridAudioSessionSpec) {
         val audioSession = session as? HybridAudioSession ?: return
         audioSession.audioAttributes?.let { attrs ->
-            decoder.setAudioAttributes(attrs)
+            decoder?.setAudioAttributes(attrs)
         }
     }
 
     // MARK: - Events (callback registration)
 
-    override fun onStateChange(callback: (state: PlaybackState) -> Unit) {
+    // Synchronous callback registration: previously each method posted to
+    // mainHandler, which created a race where the C coordinator could
+    // emit an event before main-handler had run the registration post.
+    // Now we register under callbackLock immediately so events emitted
+    // right after registration always see the new entries.
+    override fun onStateChange(callback: (state: PlaybackState) -> Unit): () -> Unit {
         val gen = listenerGeneration
+        val id = nextCallbackId++
         val wrapped: (PlaybackState) -> Unit = { s ->
             if (listenerGeneration == gen) callback(s)
         }
-        mainHandler.post {
-            if (listenerGeneration == gen) {
-                synchronized(callbackLock) { stateChangeCallbacks.add(wrapped) }
-            }
+        synchronized(callbackLock) { stateChangeCallbacks[id] = wrapped }
+        return {
+            synchronized(callbackLock) { stateChangeCallbacks.remove(id) }
         }
     }
 
@@ -1353,11 +1384,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         val wrapped: (MediaPosition) -> Unit = { pos ->
             if (listenerGeneration == gen) callback(pos)
         }
-        mainHandler.post {
-            if (listenerGeneration == gen) {
-                synchronized(callbackLock) { mediaPositionChangeCallbacks.add(wrapped) }
-            }
-        }
+        synchronized(callbackLock) { mediaPositionChangeCallbacks.add(wrapped) }
     }
 
     override fun onCurrentItemChange(callback: (item: HybridMediaItemSpec?, source: ItemSource) -> Unit) {
@@ -1365,11 +1392,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         val wrapped: (HybridMediaItemSpec?, ItemSource) -> Unit = { item, source ->
             if (listenerGeneration == gen) callback(item, source)
         }
-        mainHandler.post {
-            if (listenerGeneration == gen) {
-                synchronized(callbackLock) { currentItemChangeCallbacks.add(wrapped) }
-            }
-        }
+        synchronized(callbackLock) { currentItemChangeCallbacks.add(wrapped) }
     }
 
     override fun onRemoteCommand(callback: (event: RemoteCommandEvent) -> Unit) {
@@ -1377,11 +1400,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         val wrapped: (RemoteCommandEvent) -> Unit = { event ->
             if (listenerGeneration == gen) callback(event)
         }
-        mainHandler.post {
-            if (listenerGeneration == gen) {
-                synchronized(callbackLock) { remoteCommandCallbacks.add(wrapped) }
-            }
-        }
+        synchronized(callbackLock) { remoteCommandCallbacks.add(wrapped) }
     }
 
     override fun onError(callback: (message: String, code: String) -> Unit) {
@@ -1389,11 +1408,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         val wrapped: (String, String) -> Unit = { msg, code ->
             if (listenerGeneration == gen) callback(msg, code)
         }
-        mainHandler.post {
-            if (listenerGeneration == gen) {
-                synchronized(callbackLock) { errorCallbacks.add(wrapped) }
-            }
-        }
+        synchronized(callbackLock) { errorCallbacks.add(wrapped) }
     }
 
     override fun onPlaybackEnded(callback: () -> Unit) {
@@ -1401,11 +1416,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         val wrapped: () -> Unit = {
             if (listenerGeneration == gen) callback()
         }
-        mainHandler.post {
-            if (listenerGeneration == gen) {
-                synchronized(callbackLock) { playbackEndedCallbacks.add(wrapped) }
-            }
-        }
+        synchronized(callbackLock) { playbackEndedCallbacks.add(wrapped) }
     }
 
     override fun onQueueEnd(callback: () -> Unit) {
@@ -1413,11 +1424,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         val wrapped: () -> Unit = {
             if (listenerGeneration == gen) callback()
         }
-        mainHandler.post {
-            if (listenerGeneration == gen) {
-                synchronized(callbackLock) { queueEndCallbacks.add(wrapped) }
-            }
-        }
+        synchronized(callbackLock) { queueEndCallbacks.add(wrapped) }
     }
 
     override fun onPlaybackMetric(callback: (PlaybackMetricEvent) -> Unit) {
@@ -1425,11 +1432,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         val wrapped: (PlaybackMetricEvent) -> Unit = { event ->
             if (listenerGeneration == gen) callback(event)
         }
-        mainHandler.post {
-            if (listenerGeneration == gen) {
-                synchronized(callbackLock) { playbackMetricCallbacks.add(wrapped) }
-            }
-        }
+        synchronized(callbackLock) { playbackMetricCallbacks.add(wrapped) }
     }
 
     override fun onTracksAvailable(callback: (AvailableTracks) -> Unit) {
@@ -1437,28 +1440,14 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         val wrapped: (AvailableTracks) -> Unit = { tracks ->
             if (listenerGeneration == gen) callback(tracks)
         }
-        mainHandler.post {
-            if (listenerGeneration == gen) {
-                synchronized(callbackLock) { tracksAvailableCallbacks.add(wrapped) }
-            }
-        }
-    }
-
-    override fun onTracksAvailable(callback: (tracks: AvailableTracks) -> Unit) {
-        val gen = listenerGeneration
-        val wrapped: (AvailableTracks) -> Unit = { tracks ->
-            if (listenerGeneration == gen) callback(tracks)
-        }
-        mainHandler.post {
-            if (listenerGeneration == gen) tracksAvailableCallbacks.add(wrapped)
-        }
+        synchronized(callbackLock) { tracksAvailableCallbacks.add(wrapped) }
     }
 
     // MARK: - Track Selection
 
     @OptIn(UnstableApi::class)
     override fun selectVideoTrack(selection: VideoTrackSelection) {
-        val exo = decoder.exoPlayer ?: return
+        val exo = decoder?.exoPlayer ?: return
         when (selection.type) {
             VideoTrackSelectionType.AUTO -> {
                 exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
@@ -1496,7 +1485,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     @OptIn(UnstableApi::class)
     override fun selectSubtitleTrack(selection: SubtitleTrackSelection) {
-        val exo = decoder.exoPlayer ?: return
+        val exo = decoder?.exoPlayer ?: return
         when (selection.type) {
             SubtitleTrackSelectionType.AUTO -> {
                 exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
@@ -1533,7 +1522,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     @OptIn(UnstableApi::class)
     override fun selectAudioTrack(selection: AudioTrackSelection) {
-        val exo = decoder.exoPlayer ?: return
+        val exo = decoder?.exoPlayer ?: return
         when (selection.type) {
             AudioTrackSelectionType.AUTO -> {
                 exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
@@ -1579,7 +1568,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     /** Expose the underlying ExoPlayer so VideoView can attach
      *  and ads adapters (e.g., IMA) can integrate. */
-    val underlyingPlayer get() = decoder.exoPlayer
+    val underlyingPlayer get() = decoder?.exoPlayer
 
     /** Expose the decoder adapter for ads integration (e.g., to set playerBuilderCustomizer). */
     val decoderAdapter get() = decoder
@@ -1619,9 +1608,13 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     override fun clearCallbacks() {
         // Increment generation to invalidate all old wrapped closures, then clear arrays.
-        // Called from JS wireNativeCallbacks() before the 8 on* calls.
-        listenerGeneration++
-        clearAllCallbacks()
+        // Called from JS wireNativeCallbacks() before the on* calls. Synchronous +
+        // locked so subsequent event emissions can't see stale entries between
+        // the increment and the clear.
+        synchronized(callbackLock) {
+            listenerGeneration++
+            clearAllCallbacks()
+        }
     }
 
     private fun clearAllCallbacks() {
@@ -1680,7 +1673,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     private fun ensureSessionAttached() {
         if (sessionAttached) return
-        val exoPlayer = decoder.exoPlayer ?: return
+        val exoPlayer = decoder?.exoPlayer ?: return
         sessionAttached = true
 
         sessionAdapter.attach(

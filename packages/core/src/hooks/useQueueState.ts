@@ -1,4 +1,4 @@
-import { useSyncExternalStore, useRef, useCallback } from 'react';
+import { useSyncExternalStore, useRef } from 'react';
 import { Aviation } from '../Aviation';
 import { store } from '../store';
 import type { MediaItem } from '../specs/MediaItem.nitro';
@@ -67,15 +67,21 @@ function subscribeQueue(cb: () => void): () => void {
 export function useQueueState(): QueueStateInfo {
   const ref = useRef<QueueStateInfo>(IDLE_QUEUE);
 
-  const getSnapshot = useCallback(() => {
-    if (!Aviation.isSetup) return IDLE_QUEUE;
+  const getSnapshot = () => {
+    const engine = Aviation.tryGetEngine();
+    if (!engine) return IDLE_QUEUE;
 
-    const engine = Aviation.getEngine();
-    // During cast sessions, the store's queueIndex is updated by
-    // onQueueItemChanged (receiver auto-advance), while the native
-    // engine's queueIndex remains stale. Read from store when casting.
-    const castActive = Aviation.getCastController() !== undefined;
-    const currentIndex = castActive ? store.queueIndex : engine.queueIndex;
+    // Read currentIndex from the store, not from engine.queueIndex.
+    //
+    // The store is updated by the wired onCurrentItemChange callback
+    // and the cast queue-item-changed handler, so it's the same source
+    // of truth our subscription listens to. Using engine.queueIndex
+    // here would be reading a different signal (the native sync
+    // getter) than the one driving re-renders, so when the callback
+    // chain has any hiccup the hook stays at its initial cached value
+    // even though a fresh engine.queueIndex read would have the
+    // correct number.
+    const currentIndex = store.queueIndex;
     const count = engine.queueCount;
     const repeatMode = engine.repeatMode;
     const shuffleEnabled = engine.shuffleEnabled;
@@ -101,7 +107,7 @@ export function useQueueState(): QueueStateInfo {
       shuffleEnabled,
     };
     return ref.current;
-  }, []);
+  };
 
   return useSyncExternalStore(subscribeQueue, getSnapshot);
 }

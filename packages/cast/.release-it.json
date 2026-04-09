@@ -1,13 +1,5 @@
 {
-  "git": {
-    "requireBranch": false,
-    "requireCleanWorkingDir": false,
-    "commitMessage": "chore: release @react-native-aviation/cast v${version}",
-    "tagName": "@react-native-aviation/cast@${version}",
-    "tagAnnotation": "Release @react-native-aviation/cast v${version}",
-    "commitsPath": "packages/cast",
-    "push": false
-  },
+  "git": false,
   "github": {
     "release": false
   },

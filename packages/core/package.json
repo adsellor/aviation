@@ -4,9 +4,10 @@
     "access": "public",
     "registry": "https://registry.npmjs.org/"
   },
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Unified React Native Audio/Video Media Library",
   "main": "./lib/module/index.js",
+  "source": "./src/index.tsx",
   "types": "./lib/typescript/index.d.ts",
   "exports": {
     ".": {
@@ -34,7 +35,12 @@
     "!**/__tests__",
     "!**/__fixtures__",
     "!**/__mocks__",
-    "!**/.*"
+    "!**/.*",
+    "!**/tests",
+    "!**/*test*",
+    "!**/*Test*",
+    "!**/MemoryLeakTests*",
+    "!**/test_memory_leaks*"
   ],
   "scripts": {
     "prepare": "bob build",

@@ -45,6 +45,10 @@ interface AviationVideoViewPlugin {
 object AviationVideoViewPluginRegistry {
     private val plugins = mutableListOf<AviationVideoViewPlugin>()
 
+    /** The current ad tag URL set via VideoView's adTagUrl prop. */
+    @Volatile
+    var adTagUrl: String = ""
+
     fun register(plugin: AviationVideoViewPlugin) {
         synchronized(plugins) {
             if (!plugins.contains(plugin)) {

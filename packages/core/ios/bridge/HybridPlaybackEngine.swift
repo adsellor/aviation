@@ -54,9 +54,9 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
     private var coordinator: OpaquePointer? // AviationCoordinator*
 
-    // MARK: - Decoder adapter
+    // MARK: - Decoder adapter (injected via activateDefaultDecoder or registerDecoder)
 
-    private let decoder = AVPlayerDecoderAdapter()
+    private var decoder: DecoderPort?
 
     // MARK: - Cache adapter
 
@@ -164,6 +164,20 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
     private var nextCallbackId: UInt32 = 1
 
+    /// Guards all callback entry arrays. Registration from JS happens
+    /// synchronously under this lock; firing callbacks (which originates
+    /// from main-queue domain-event dispatch) acquires the lock briefly
+    /// to copy the entry array, then iterates the copy outside the lock
+    /// to avoid holding it across user JS code.
+    ///
+    /// Previously registration used `DispatchQueue.main.async` for thread
+    /// safety, which created a race: the C coordinator could emit an
+    /// event (and that event's main-queue dispatch could land) before
+    /// the registration's main-queue dispatch had run, so the entries
+    /// array was empty when the event fired and the JS callback never
+    /// got the first state transition.
+    private let callbackLock = NSLock()
+
     private var stateChangeEntries: [CallbackEntry<(PlaybackState) -> Void>] = []
     private var mediaPositionChangeEntries: [CallbackEntry<(MediaPosition) -> Void>] = []
     private var currentItemChangeEntries: [CallbackEntry<((any HybridMediaItemSpec)?, ItemSource) -> Void>] = []
@@ -187,7 +201,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     private var compactCommands: [RemoteCommand] = []
     private var skipIntervalMs: Double = 15000
     private var overriddenCommands: Set<String> = []
-    private lazy var nowPlayingAdapter: MPNowPlayingAdapter = {
+    private lazy var nowPlayingAdapter: NowPlayingPort = {
         let adapter = MPNowPlayingAdapter()
         adapter.onRemoteCommand = { [weak self] command, positionMs, intervalMs in
             guard let self else { return }
@@ -197,7 +211,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             }
             // Always notify JS
             let event = RemoteCommandEvent(command: command, positionMs: positionMs, intervalMs: intervalMs)
-            for entry in remoteCommandEntries {
+            for entry in snapshotRemoteCommandEntries() {
                 entry.callback(event)
             }
         }
@@ -251,12 +265,29 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             pipeline.addInterceptor(preload) // Preload is third (after DRM, Cache)
         }
 
-        wireDecoderCallbacks()
         subscribeToCoordinatorEvents()
+    }
+
+    // MARK: - Decoder Registration
+
+    /// Activate the default platform decoder (AVPlayer).
+    /// Called by plugins during setup. Core never creates a decoder itself.
+    func activateDefaultDecoder() throws {
+        guard decoder == nil else { return } // already activated
+        let adapter = AVPlayerDecoderAdapter()
+        registerDecoder(adapter)
+    }
+
+    /// Register a decoder adapter. Wires callbacks and populates the cross-package registry.
+    func registerDecoder(_ newDecoder: DecoderPort) {
+        decoder = newDecoder
+        wireDecoderCallbacks()
+        AviationEngineRegistry.avPlayer = newDecoder.avPlayer
     }
 
     /// Wire the decoder adapter's callbacks to feed into the C coordinator.
     private func wireDecoderCallbacks() {
+        guard let decoder else { return }
         decoder.callbacks.onStateChanged = { [weak self] decoderState in
             guard let self, let coord = coordinator else { return }
             #if DEBUG
@@ -319,7 +350,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
             // Fire JS callbacks
             let tracks = AvailableTracks(subtitleTracks: subtitleTracks, audioTracks: audioTracks)
-            for entry in tracksAvailableEntries {
+            for entry in snapshotTracksAvailableEntries() {
                 entry.callback(tracks)
             }
         }
@@ -414,6 +445,10 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
         switch cmdType {
         case AVIATION_CMD_DECODER_LOAD:
+            guard let decoder else {
+                NSLog("[Aviation] DECODER_LOAD — no decoder registered. Call activateDefaultDecoder() first.")
+                break
+            }
             // TTFF: capture total start time at load initiation
             ttffTotalStart = CFAbsoluteTimeGetCurrent()
             ttffPending = true
@@ -429,7 +464,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             _availableAudioTracks = []
 
             pipeline.dispatchLoad(event: event, context: context) { [weak self] ctx in
-                guard let self else { return }
+                guard let self, let decoder = self.decoder else { return }
 
                 // TTFF: determine source and capture decoder start.
                 // Warm pool is only valid if content is still cached (not cleared).
@@ -492,6 +527,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             }
 
         case AVIATION_CMD_DECODER_PLAY:
+            guard let decoder else { break }
             // IMA command guard: suppress play during ad breaks (defense-in-depth)
             if AviationEngineRegistry.commandGuardBlock?(UInt32(AVIATION_CMD_DECODER_PLAY.rawValue)) == true {
                 #if DEBUG
@@ -502,9 +538,10 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             decoder.handlePlay()
 
         case AVIATION_CMD_DECODER_PAUSE:
-            decoder.handlePause()
+            decoder?.handlePause()
 
         case AVIATION_CMD_DECODER_SEEK:
+            guard let decoder else { break }
             // IMA command guard: suppress seek during ad breaks (defense-in-depth)
             if AviationEngineRegistry.commandGuardBlock?(UInt32(AVIATION_CMD_DECODER_SEEK.rawValue)) == true {
                 #if DEBUG
@@ -523,19 +560,19 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             ))
 
         case AVIATION_CMD_DECODER_STOP:
-            decoder.handleStop()
+            decoder?.handleStop()
 
         case AVIATION_CMD_DECODER_DESTROY:
-            decoder.handleDestroy()
+            decoder?.handleDestroy()
 
         case AVIATION_CMD_DECODER_SET_RATE:
-            decoder.handleSetRate(event.rate)
+            decoder?.handleSetRate(event.rate)
 
         case AVIATION_CMD_DECODER_SET_VOLUME:
-            decoder.handleSetVolume(event.volume)
+            decoder?.handleSetVolume(event.volume)
 
         case AVIATION_CMD_DECODER_SET_MUTED:
-            decoder.handleSetMuted(event.muted)
+            decoder?.handleSetMuted(event.muted)
 
         case AVIATION_CMD_AUDIO_SESSION_ACTIVATE:
             do {
@@ -582,7 +619,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
                 NSLog("[Aviation] Engine: %@ -> %@",
                       String(describing: oldState), String(describing: newState))
             #endif
-            for entry in stateChangeEntries {
+            for entry in snapshotStateEntries() {
                 entry.callback(newState)
             }
 
@@ -610,10 +647,11 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
                 let ttffSourceEnum = TtffSource(fromString: ttffSource == "warm_pool" ? "warmPool" : (ttffSource == "cache_hit" ? "cacheHit" : "cold"))
                 let totalMetric = PlaybackMetricEvent(type: .ttfftotal, uri: ttffUri, bytes: nil, layer: nil, durationMs: ttffTotalMs, source: ttffSourceEnum, error: nil)
                 let decoderMetric = PlaybackMetricEvent(type: .ttffdecoder, uri: ttffUri, bytes: nil, layer: nil, durationMs: ttffDecoderMs, source: ttffSourceEnum, error: nil)
-                for entry in playbackMetricEntries {
+                let metricEntries = snapshotPlaybackMetricEntries()
+                for entry in metricEntries {
                     entry.callback(totalMetric)
                 }
-                for entry in playbackMetricEntries {
+                for entry in metricEntries {
                     entry.callback(decoderMetric)
                 }
             }
@@ -712,7 +750,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             }
 
         case AVIATION_EVT_PLAYBACK_ENDED:
-            for entry in playbackEndedEntries {
+            for entry in snapshotPlaybackEndedEntries() {
                 entry.callback()
             }
             // Auto-advance is now handled by the C coordinator internally
@@ -729,7 +767,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             // handlePromisesForStateChange rejects pending promises.
             lastErrorMessage = message
             lastErrorCode = code
-            for entry in errorEntries {
+            for entry in snapshotErrorEntries() {
                 entry.callback(message, code)
             }
 
@@ -753,21 +791,21 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             break
 
         case AVIATION_EVT_QUEUE_END:
-            for entry in queueEndEntries {
+            for entry in snapshotQueueEndEntries() {
                 entry.callback()
             }
 
         case AVIATION_EVT_CACHE_HIT:
             let uri = String(cCharArray: event.cacheUri)
             let metric = PlaybackMetricEvent(type: .cachehit, uri: uri, bytes: Double(event.cacheBytes), layer: nil, durationMs: nil, source: nil, error: nil)
-            for entry in playbackMetricEntries {
+            for entry in snapshotPlaybackMetricEntries() {
                 entry.callback(metric)
             }
 
         case AVIATION_EVT_CACHE_MISS:
             let uri = String(cCharArray: event.cacheUri)
             let metric = PlaybackMetricEvent(type: .cachemiss, uri: uri, bytes: nil, layer: nil, durationMs: nil, source: nil, error: nil)
-            for entry in playbackMetricEntries {
+            for entry in snapshotPlaybackMetricEntries() {
                 entry.callback(metric)
             }
 
@@ -775,7 +813,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             let uri = String(cCharArray: event.preloadUri)
             let layer = Double(event.preloadLayer)
             let metric = PlaybackMetricEvent(type: .preloadstarted, uri: uri, bytes: nil, layer: layer, durationMs: nil, source: nil, error: nil)
-            for entry in playbackMetricEntries {
+            for entry in snapshotPlaybackMetricEntries() {
                 entry.callback(metric)
             }
 
@@ -784,7 +822,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             let layer = Double(event.preloadLayer)
             let durationMs = Double(event.preloadDurationMs)
             let metric = PlaybackMetricEvent(type: .preloadcompleted, uri: uri, bytes: nil, layer: layer, durationMs: durationMs, source: nil, error: nil)
-            for entry in playbackMetricEntries {
+            for entry in snapshotPlaybackMetricEntries() {
                 entry.callback(metric)
             }
 
@@ -892,7 +930,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         set {
             _loop = newValue
             if let coord = coordinator { aviation_coordinator_set_loop(coord, newValue) }
-            decoder.setLoop(newValue)
+            decoder?.setLoop(newValue)
         }
     }
 
@@ -1011,7 +1049,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             aviation_coordinator_play(coord)
 
             // Fallback: if decoder is already playing, resolve immediately
-            if decoder.avPlayer?.timeControlStatus == .playing {
+            if decoder?.avPlayer?.timeControlStatus == .playing {
                 _state = .playing
                 playPromise = nil
                 safeResolve(promise)
@@ -1094,12 +1132,15 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             }
             drmAdapter?.teardown()
             preloadAdapter?.teardown()
-            decoder.handleDestroy()
+            cacheAdapter.teardown()
+            decoder?.handleDestroy()
             nowPlayingAdapter.teardown()
             _currentItem = nil
             _state = .idle
+            callbackLock.lock()
             listenerGeneration += 1
             clearAllCallbacks()
+            callbackLock.unlock()
         }
     }
 
@@ -1167,7 +1208,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
         let newIndex = aviation_coordinator_skip_next(coord)
         if newIndex < 0 {
-            for entry in queueEndEntries {
+            for entry in snapshotQueueEndEntries() {
                 entry.callback()
             }
             let promise = Promise<Void>()
@@ -1355,7 +1396,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     func setBufferConfig(config: BufferConfig) throws {
         // maxBufferMs applies to iOS (preferredForwardBufferDuration)
         if let maxMs = config.maxBufferMs {
-            decoder.maxBufferDuration = maxMs / 1000.0
+            decoder?.maxBufferDuration = maxMs / 1000.0
         }
         // minBufferMs and playBufferMs are Android-only, no-op on iOS
     }
@@ -1409,30 +1450,37 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     // MARK: - Events (callback registration)
 
     func clearCallbacks() throws {
-        // Dispatch to main to ensure serial ordering with on* async appends.
-        // Main queue is serial — clear dispatched first, then 8 appends follow in FIFO order.
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            listenerGeneration += 1  // Invalidates all old wrapped closures
-            clearAllCallbacks()      // Removes stale closure references
-        }
+        // Synchronous under lock — must happen before any subsequent
+        // engine command can emit events, otherwise handlers fire on
+        // stale entries.
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
+        listenerGeneration += 1  // Invalidates any in-flight wrapped closures
+        clearAllCallbacks()
     }
 
-    func onStateChange(callback: @escaping (PlaybackState) -> Void) throws {
+    func onStateChange(callback: @escaping (PlaybackState) -> Void) throws -> () -> Void {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
         let gen = listenerGeneration
         let id = nextCallbackId
-        nextCallbackId &+= 1  // Wrapping add (UInt32 overflow safe)
+        nextCallbackId &+= 1
         let wrapped: (PlaybackState) -> Void = { [weak self] state in
             guard let self, listenerGeneration == gen else { return }
             callback(state)
         }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, listenerGeneration == gen else { return }
-            stateChangeEntries.append(CallbackEntry(id: id, callback: wrapped))
+        stateChangeEntries.append(CallbackEntry(id: id, callback: wrapped))
+        return { [weak self] in
+            guard let self else { return }
+            self.callbackLock.lock()
+            self.stateChangeEntries.removeAll { $0.id == id }
+            self.callbackLock.unlock()
         }
     }
 
     func onMediaPositionChange(callback: @escaping (MediaPosition) -> Void) throws {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
         let gen = listenerGeneration
         let id = nextCallbackId
         nextCallbackId &+= 1
@@ -1440,13 +1488,12 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             guard let self, listenerGeneration == gen else { return }
             callback(pos)
         }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, listenerGeneration == gen else { return }
-            mediaPositionChangeEntries.append(CallbackEntry(id: id, callback: wrapped))
-        }
+        mediaPositionChangeEntries.append(CallbackEntry(id: id, callback: wrapped))
     }
 
     func onCurrentItemChange(callback: @escaping ((any HybridMediaItemSpec)?, ItemSource) -> Void) throws {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
         let gen = listenerGeneration
         let id = nextCallbackId
         nextCallbackId &+= 1
@@ -1454,13 +1501,12 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             guard let self, listenerGeneration == gen else { return }
             callback(item, source)
         }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, listenerGeneration == gen else { return }
-            currentItemChangeEntries.append(CallbackEntry(id: id, callback: wrapped))
-        }
+        currentItemChangeEntries.append(CallbackEntry(id: id, callback: wrapped))
     }
 
     func onRemoteCommand(callback: @escaping (RemoteCommandEvent) -> Void) throws {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
         let gen = listenerGeneration
         let id = nextCallbackId
         nextCallbackId &+= 1
@@ -1468,13 +1514,12 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             guard let self, listenerGeneration == gen else { return }
             callback(event)
         }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, listenerGeneration == gen else { return }
-            remoteCommandEntries.append(CallbackEntry(id: id, callback: wrapped))
-        }
+        remoteCommandEntries.append(CallbackEntry(id: id, callback: wrapped))
     }
 
     func onError(callback: @escaping (String, String) -> Void) throws {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
         let gen = listenerGeneration
         let id = nextCallbackId
         nextCallbackId &+= 1
@@ -1482,13 +1527,12 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             guard let self, listenerGeneration == gen else { return }
             callback(msg, code)
         }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, listenerGeneration == gen else { return }
-            errorEntries.append(CallbackEntry(id: id, callback: wrapped))
-        }
+        errorEntries.append(CallbackEntry(id: id, callback: wrapped))
     }
 
     func onPlaybackEnded(callback: @escaping () -> Void) throws {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
         let gen = listenerGeneration
         let id = nextCallbackId
         nextCallbackId &+= 1
@@ -1496,13 +1540,12 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             guard let self, listenerGeneration == gen else { return }
             callback()
         }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, listenerGeneration == gen else { return }
-            playbackEndedEntries.append(CallbackEntry(id: id, callback: wrapped))
-        }
+        playbackEndedEntries.append(CallbackEntry(id: id, callback: wrapped))
     }
 
     func onQueueEnd(callback: @escaping () -> Void) throws {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
         let gen = listenerGeneration
         let id = nextCallbackId
         nextCallbackId &+= 1
@@ -1510,13 +1553,12 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             guard let self, listenerGeneration == gen else { return }
             callback()
         }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, listenerGeneration == gen else { return }
-            queueEndEntries.append(CallbackEntry(id: id, callback: wrapped))
-        }
+        queueEndEntries.append(CallbackEntry(id: id, callback: wrapped))
     }
 
     func onPlaybackMetric(callback: @escaping (PlaybackMetricEvent) -> Void) throws {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
         let gen = listenerGeneration
         let id = nextCallbackId
         nextCallbackId &+= 1
@@ -1524,13 +1566,12 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             guard let self, listenerGeneration == gen else { return }
             callback(event)
         }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, listenerGeneration == gen else { return }
-            playbackMetricEntries.append(CallbackEntry(id: id, callback: wrapped))
-        }
+        playbackMetricEntries.append(CallbackEntry(id: id, callback: wrapped))
     }
 
     func onTracksAvailable(callback: @escaping (AvailableTracks) -> Void) throws {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
         let gen = listenerGeneration
         let id = nextCallbackId
         nextCallbackId &+= 1
@@ -1538,10 +1579,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             guard let self, listenerGeneration == gen else { return }
             callback(tracks)
         }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, listenerGeneration == gen else { return }
-            tracksAvailableEntries.append(CallbackEntry(id: id, callback: wrapped))
-        }
+        tracksAvailableEntries.append(CallbackEntry(id: id, callback: wrapped))
     }
 
     // MARK: - Track Selection
@@ -1577,7 +1615,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     }
 
     private func applyVideoTrackToCurrentItem() {
-        guard let item = decoder.avPlayer?.currentItem else { return }
+        guard let item = decoder?.avPlayer?.currentItem else { return }
         switch _videoTrackSelection.type {
         case .auto:
             item.preferredMaximumResolution = .zero
@@ -1592,7 +1630,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     }
 
     private func applySubtitleTrackToCurrentItem() {
-        guard let item = decoder.avPlayer?.currentItem,
+        guard let item = decoder?.avPlayer?.currentItem,
               item.status == .readyToPlay,
               let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) else { return }
         switch _subtitleTrackSelection.type {
@@ -1612,7 +1650,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     }
 
     private func applyAudioTrackToCurrentItem() {
-        guard let item = decoder.avPlayer?.currentItem,
+        guard let item = decoder?.avPlayer?.currentItem,
               item.status == .readyToPlay,
               let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible) else { return }
         switch _audioTrackSelection.type {
@@ -1639,7 +1677,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
     /// Expose the underlying AVPlayer so VideoView can attach its AVPlayerLayer
     /// and ads adapters (e.g., IMA) can create content playhead trackers.
-    var underlyingPlayer: AVPlayer? { decoder.avPlayer }
+    var underlyingPlayer: AVPlayer? { decoder?.avPlayer }
 
     /// Expose the coordinator pointer for ads adapters that need direct C API access.
     var coordinatorPtr: OpaquePointer? { coordinator }
@@ -1786,10 +1824,59 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
     // MARK: - Helpers
 
+    /// Snapshot a callback-entry array under the lock so iteration can
+    /// proceed without holding the lock across user JS callbacks (which
+    /// could call back into native code that touches the same arrays).
+    private func snapshotCurrentItemEntries() -> [CallbackEntry<((any HybridMediaItemSpec)?, ItemSource) -> Void>] {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
+        return currentItemChangeEntries
+    }
+    private func snapshotStateEntries() -> [CallbackEntry<(PlaybackState) -> Void>] {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
+        return stateChangeEntries
+    }
+    private func snapshotMediaPositionEntries() -> [CallbackEntry<(MediaPosition) -> Void>] {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
+        return mediaPositionChangeEntries
+    }
+    private func snapshotRemoteCommandEntries() -> [CallbackEntry<(RemoteCommandEvent) -> Void>] {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
+        return remoteCommandEntries
+    }
+    private func snapshotErrorEntries() -> [CallbackEntry<(String, String) -> Void>] {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
+        return errorEntries
+    }
+    private func snapshotPlaybackEndedEntries() -> [CallbackEntry<() -> Void>] {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
+        return playbackEndedEntries
+    }
+    private func snapshotQueueEndEntries() -> [CallbackEntry<() -> Void>] {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
+        return queueEndEntries
+    }
+    private func snapshotPlaybackMetricEntries() -> [CallbackEntry<(PlaybackMetricEvent) -> Void>] {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
+        return playbackMetricEntries
+    }
+    private func snapshotTracksAvailableEntries() -> [CallbackEntry<(AvailableTracks) -> Void>] {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
+        return tracksAvailableEntries
+    }
+
     private func fireCurrentItemChangeCallbacks() {
         let item = _currentItem
         let source = _currentItemSource
-        for entry in currentItemChangeEntries {
+        for entry in snapshotCurrentItemEntries() {
             entry.callback(item, source)
         }
     }
@@ -1896,7 +1983,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             DispatchQueue.main.async {
                 drmRef?.teardown()
                 aviation_coordinator_destroy(coord)
-                decoderRef.handleDestroy()
+                decoderRef?.handleDestroy()
                 nowPlayingRef.teardown()
             }
             coordinator = nil

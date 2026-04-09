@@ -10,7 +10,7 @@ import UIKit
  *
  * Supports tintColor and activeTintColor via CSS hex color strings.
  */
-class HybridAirPlayButton: HybridAirPlayButtonSpec {
+class HybridAirPlayButton: HybridAirPlayButtonSpec, RecyclableView {
     // MARK: - HybridView
 
     let view: UIView
@@ -54,6 +54,20 @@ class HybridAirPlayButton: HybridAirPlayButtonSpec {
         routePicker = picker
         view = picker
         super.init()
+    }
+
+    // MARK: - RecyclableView
+
+    /// Reset the button to a pristine state so Fabric can reuse it for a
+    /// different logical instance without stale tint colors bleeding across.
+    func prepareForRecycle() {
+        _tintColor = ""
+        _activeTintColor = ""
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            routePicker.tintColor = nil
+            routePicker.activeTintColor = nil
+        }
     }
 }
 

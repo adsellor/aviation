@@ -40,7 +40,6 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
             return PlaybackCoordinatorJNI(ptr)
         }
 
-        // ─── JNI native method declarations ──────────────────────────
 
         @JvmStatic private external fun nativeCreate(): Long
         @JvmStatic private external fun nativeDestroy(ptr: Long)
@@ -157,7 +156,6 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
         )
     }
 
-    // ─── Callback interfaces (called from C via JNI) ─────────────────
 
     /**
      * Callback interface for command events from the C EventBus.
@@ -190,7 +188,6 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
         )
     }
 
-    // ─── Public API ──────────────────────────────────────────────────
 
     val isValid: Boolean get() = nativePtr != 0L
 
@@ -258,7 +255,6 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
         nativeSetLoop(nativePtr, loop)
     }
 
-    // ─── Queue operations ──────────────────────────────────────────
 
     fun queueSet(
         itemIds: Array<String>, uris: Array<String>, mediaTypes: IntArray,
@@ -355,7 +351,6 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
         nativeQueueAutoAdvance(nativePtr)
     }
 
-    // ─── Ad break coordination ─────────────────────────────────────
 
     fun contentPauseRequested() {
         if (nativePtr == 0L) return
@@ -372,7 +367,6 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
         return nativeIsInAdBreak(nativePtr)
     }
 
-    // ─── Decoder events ──────────────────────────────────────────────
 
     fun onDecoderStateChanged(decoderState: Int) {
         if (nativePtr == 0L) return
@@ -403,7 +397,6 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
         nativeOnInterruption(nativePtr, began, shouldResume)
     }
 
-    // ─── State queries ───────────────────────────────────────────────
 
     fun getCurrentState(): Int {
         if (nativePtr == 0L) return 0
@@ -415,7 +408,6 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
     fun getMuted(): Boolean = if (nativePtr != 0L) nativeGetMuted(nativePtr) else false
     fun getLoop(): Boolean = if (nativePtr != 0L) nativeGetLoop(nativePtr) else false
 
-    // ─── EventBus subscriptions ──────────────────────────────────────
 
     fun subscribeCommands(callback: CommandEventCallback): Int {
         if (nativePtr == 0L) return 0
@@ -437,28 +429,24 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
         nativeUnsubscribeDomain(nativePtr, subscriptionId)
     }
 
-    // ─── Cache event emission ────────────────────────────────────────
 
     fun emitDomainCacheEvent(type: Int, uri: String, bytes: Long) {
         if (nativePtr == 0L) return
         nativeEmitDomainCacheEvent(nativePtr, type, uri, bytes)
     }
 
-    // ─── Preload event emission ──────────────────────────────────────
 
     fun emitDomainPreloadEvent(type: Int, uri: String, layer: Int, durationMs: Long, error: String?) {
         if (nativePtr == 0L) return
         nativeEmitDomainPreloadEvent(nativePtr, type, uri, layer, durationMs, error)
     }
 
-    // ─── TTFF event emission ─────────────────────────────────────────
 
     fun emitDomainTtffEvent(ttffMs: Long, source: String, uri: String) {
         if (nativePtr == 0L) return
         nativeEmitDomainTtffEvent(nativePtr, ttffMs, source, uri)
     }
 
-    // ─── Ad event emission ───────────────────────────────────────────
 
     fun emitDomainAdEvent(
         type: Int,
@@ -479,7 +467,6 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
         )
     }
 
-    // ─── Lifecycle ───────────────────────────────────────────────────
 
     fun destroy() {
         if (nativePtr == 0L) return

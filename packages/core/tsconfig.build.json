@@ -3,5 +3,5 @@
   "compilerOptions": {
     "stripInternal": true
   },
-  "exclude": ["node_modules", "lib", "nitrogen"]
+  "exclude": ["node_modules", "lib", "nitrogen", "src/__tests__"]
 }

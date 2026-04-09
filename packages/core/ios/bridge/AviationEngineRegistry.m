@@ -16,6 +16,8 @@ static void (^_emitAdDomainEventBlock)(int32_t type,
     BOOL isSkippable, double skipOffsetMs,
     NSString * _Nullable errorMessage) = nil;
 static NSHashTable<id<AviationVideoViewPlugin>> *_videoViewPlugins = nil;
+static NSString *_adTagUrl = @"";
+static void (^ _Nullable (^_stateChangeSubscribeBlock)(void (^_Nonnull)(int32_t)))(void) = nil;
 
 @implementation AviationEngineRegistry
 
@@ -107,6 +109,26 @@ static NSHashTable<id<AviationVideoViewPlugin>> *_videoViewPlugins = nil;
 
 + (void)setEmitAdDomainEventBlock:(void (^)(int32_t, int32_t, double, int32_t, NSString *, NSString *, double, double, int32_t, int32_t, BOOL, double, NSString *))block {
     _emitAdDomainEventBlock = [block copy];
+}
+
+// MARK: - Engine State Change Subscription
+
++ (void (^ _Nullable (^)(void (^_Nonnull)(int32_t)))(void))stateChangeSubscribeBlock {
+    return _stateChangeSubscribeBlock;
+}
+
++ (void)setStateChangeSubscribeBlock:(void (^ _Nullable (^)(void (^_Nonnull)(int32_t)))(void))block {
+    _stateChangeSubscribeBlock = [block copy];
+}
+
+// MARK: - Ad Tag URL
+
++ (NSString *)adTagUrl {
+    return _adTagUrl ?: @"";
+}
+
++ (void)setAdTagUrl:(NSString *)adTagUrl {
+    _adTagUrl = [adTagUrl copy] ?: @"";
 }
 
 // MARK: - VideoView Plugin Registry

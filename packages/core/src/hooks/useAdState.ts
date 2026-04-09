@@ -1,4 +1,4 @@
-import { useSyncExternalStore, useRef, useCallback } from 'react';
+import { useSyncExternalStore, useRef } from 'react';
 import { store } from '../store';
 import type { AdBreakInfo, AdInfo } from '../specs/types.nitro';
 
@@ -45,7 +45,7 @@ function subscribeAdState(cb: () => void): () => void {
 export function useAdState(): AdStateInfo {
   const ref = useRef<AdStateInfo>(IDLE_AD_STATE);
 
-  const getSnapshot = useCallback(() => {
+  const getSnapshot = () => {
     const isPlayingAd = store.isPlayingAd;
     const currentAdBreak = store.currentAdBreak;
     const currentAd = store.currentAd;
@@ -65,7 +65,7 @@ export function useAdState(): AdStateInfo {
       currentAd,
     };
     return ref.current;
-  }, []);
+  };
 
   return useSyncExternalStore(subscribeAdState, getSnapshot);
 }

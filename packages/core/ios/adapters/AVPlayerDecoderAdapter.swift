@@ -70,7 +70,7 @@ struct DecoderEventCallbacks {
 /// This is enforced by the caller (HybridPlaybackEngine.handleCommandEvent)
 /// via dispatchPrecondition. We can't use @MainActor because the engine
 /// itself is non-isolated (Nitro calls it from the JS thread).
-class AVPlayerDecoderAdapter: NSObject {
+class AVPlayerDecoderAdapter: NSObject, DecoderPort {
     // MARK: - Callbacks
 
     /// Set these before issuing any commands. The bridge sets them at init.

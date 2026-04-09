@@ -1,8 +1,5 @@
-// ─── Main API ───────────────────────────────────────────────────────
-
 export { enableIMAds, disableIMAds } from './IMAds';
-
-// ─── Re-export core types for convenience ───────────────────────────
+export { IMAdsPlugin } from './IMAdsPlugin';
 
 export type {
   AdsController,

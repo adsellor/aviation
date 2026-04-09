@@ -148,22 +148,34 @@ export function setCastController(
         return; // Skip single-item loadMedia path below
       }
 
-      // XFER-01: Transfer single item to cast at current position
+      // XFER-01: Transfer single item to cast at current position.
+      //
+      // We route the single-item case through loadQueue (with a 1-element
+      // list) rather than loadMedia + seekTo, because loadQueue accepts a
+      // startPositionMs that the native side applies atomically inside the
+      // MediaLoadRequestData. The loadMedia + seekTo split creates a race
+      // where the receiver starts playing from 0:00 before the follow-up
+      // seek lands — users see a "blip" back to the real position.
       if (engine.currentItem) {
         const item = engine.currentItem;
+        const castItems = [
+          {
+            uri: item.uri,
+            title: item.title ?? undefined,
+            imageUrl: item.artworkUri ?? undefined,
+            contentType: item.mimeType ?? undefined,
+          },
+        ];
         engine.pause().catch(() => {});
         controller
-          .loadMedia(
-            item.uri,
-            item.title ?? undefined,
-            item.artworkUri ?? undefined,
-            item.mimeType ?? undefined
-          )
+          .loadQueue(castItems, 0, positionMs)
           .then(() => {
-            log.debug('cast', 'media transferred to cast', { uri: item.uri });
-            if (positionMs > 1000) {
-              controller.seekTo(positionMs);
-            }
+            log.debug('cast', 'media transferred to cast', {
+              uri: item.uri,
+              startPositionMs: positionMs,
+            });
+            _castItemIdToIndex.clear();
+            _castItemIdToIndex.set(1, 0);
           })
           .catch((e: unknown) => {
             log.warn('cast', 'media transfer failed', { error: e });

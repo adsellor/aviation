@@ -33,6 +33,9 @@ export const VideoViewConfig = {
     selectedVideoTrack: true,
     selectedSubtitleTrack: true,
     selectedAudioTrack: true,
+    adTagUrl: true,
+    source: true,
+    autoPlay: true,
     hybridRef: true,
   },
 };

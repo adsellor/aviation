@@ -23,23 +23,14 @@ import com.margelo.nitro.NitroModules.Promise
 
 private const val TAG = "Aviation.IMA.Controller"
 
-/**
- * HybridIMAdsController — Nitro HybridObject implementing the IMAdsController spec
- * for Google IMA on Android.
- *
- * This bridge connects the TypeScript AdsController interface to the native
- * IMAAdAdapter. It holds a strong reference to the adapter and translates
- * Nitro calls into adapter operations.
- */
 @DoNotStrip
 @Keep
 @OptIn(UnstableApi::class)
 class HybridIMAdsController(private val context: Context) : HybridIMAdsControllerSpec() {
 
     companion object {
-        /** The most recently created IMA ads controller.
-         *  Used by HybridIMAdsVideoView.attachEngine() to find the controller
-         *  without cross-package HybridObject passing. */
+        // Most-recently-created controller, looked up by HybridIMAdsVideoView.attachEngine()
+        // to avoid cross-package HybridObject passing.
         @JvmStatic
         var current: HybridIMAdsController? = null
             internal set
@@ -51,14 +42,12 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
 
     val adapter = IMAAdAdapter(context)
 
-    /** Retained reference to the VideoView plugin so it stays alive. */
     var videoViewPlugin: IMAVideoViewPlugin? = null
-
-    /** Retained reference to the command interceptor for ad break command suppression. */
     private var commandInterceptor: IMACommandInterceptor? = null
-    
+    private var adStateUnsub: (() -> Unit)? = null
+
     // MARK: - Promise tracking for async ad requests
-    
+
     private var adRequestPromise: Promise<Unit>? = null
 
     // MARK: - State
@@ -100,7 +89,6 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
             language = config.language,
         )
 
-        // Add initial cue points
         config.cuePoints?.forEach { cp ->
             adapter.addCuePoint(cp.timeMs, cp.adTagUrl)
         }
@@ -127,16 +115,11 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
     // MARK: - Manual Control
 
     override fun requestAd(adTagUrl: String): Promise<Unit> {
-        // If there's an existing promise, reject it
         adRequestPromise?.reject(RuntimeException("New ad request superseded previous one"))
-        
-        // Create a new promise for this ad request
+
         val promise = Promise<Unit>()
         adRequestPromise = promise
-        
-        // Request the ad
         adapter.requestAd(adTagUrl)
-        
         return promise
     }
 
@@ -166,10 +149,9 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
 
     override fun onAdBreakEnded(callback: (info: AdBreakInfo) -> Unit) {
         adapter.onAdBreakEnded = { snap ->
-            // Resolve promise if needed
             adRequestPromise?.resolve(Unit)
             adRequestPromise = null
-            
+
             callback(AdBreakInfo(
                 breakIndex = snap.breakIndex.toDouble(),
                 breakTimeMs = snap.breakTimeMs,
@@ -225,10 +207,10 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
 
     override fun onAdSkipped(callback: (info: AdInfo) -> Unit) {
         adapter.onAdSkipped = { snap ->
-            // Resolve promise when ad is skipped (consider it complete)
+            // Treat skip as completion for the in-flight requestAd promise.
             adRequestPromise?.resolve(Unit)
             adRequestPromise = null
-            
+
             callback(AdInfo(
                 adId = snap.adId,
                 title = snap.title,
@@ -259,10 +241,8 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
 
     override fun onAdError(callback: (error: String) -> Unit) {
         adapter.onAdError = { message ->
-            // Reject promise if needed
             adRequestPromise?.reject(RuntimeException(message))
             adRequestPromise = null
-            
             callback(message)
         }
     }
@@ -276,11 +256,11 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
     // MARK: - Lifecycle
 
     override fun release() {
-        // Clear command guard and IMA callback from engine
+        adStateUnsub?.invoke()
+        adStateUnsub = null
         HybridPlaybackEngine.current?.commandGuard = null
         HybridPlaybackEngine.current?.imaItemChangedCallback = null
         commandInterceptor = null
-
         adapter.release()
         videoViewPlugin?.let { AviationVideoViewPluginRegistry.unregister(it) }
         videoViewPlugin = null
@@ -288,17 +268,16 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
 
     // MARK: - Internal: Engine attachment
 
-    /**
-     * Attach to a HybridPlaybackEngine and configure the IMA adapter.
-     */
     fun attachToEngine(
         coordinator: PlaybackCoordinatorJNI,
         decoderAdapter: ExoPlayerDecoderAdapter,
         adViewProvider: AdViewProvider
     ) {
+        adStateUnsub?.invoke()
+        adStateUnsub = null
+
         adapter.configure(coordinator, decoderAdapter, adViewProvider)
 
-        // Register IMA command guard for play/seek suppression during ad breaks (IMA-01)
         val interceptor = IMACommandInterceptor(adapter)
         val engine = HybridPlaybackEngine.current
         engine?.commandGuard = object : CommandGuard {
@@ -307,8 +286,23 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
             }
         }
         this.commandInterceptor = interceptor
-
-        // Register IMA callback for event-driven ad requests (IMA-02)
         engine?.imaItemChangedCallback = { adapter.onCurrentItemChanged() }
+
+        // Pre-roll sequence: when engine reaches 'ready' and a tag is set,
+        // run the ad request. CONTENT_RESUME_REQUESTED fires engine.play() after.
+        if (engine != null) {
+            val unsub = engine.onStateChange { state ->
+                if (state != com.margelo.nitro.aviation.PlaybackState.READY) return@onStateChange
+                val tag = AviationVideoViewPluginRegistry.adTagUrl
+                if (tag.isEmpty()) {
+                    engine.play()
+                    return@onStateChange
+                }
+                Log.d(TAG, "Pre-roll sequence triggered for tag: $tag")
+                adapter.setAdTagUrl(tag)
+                adapter.requestAd(tag)
+            }
+            adStateUnsub = unsub
+        }
     }
 }

@@ -2,10 +2,10 @@ import { createElement } from 'react';
 import type { ViewProps } from 'react-native';
 import { getHostComponent } from 'react-native-nitro-modules';
 import type {
-  AirPlayButtonProps as NitroAirPlayButtonProps,
+  NitroAirPlayButtonProps,
   AirPlayButtonMethods,
-} from '../specs/AirPlayButton.nitro';
-import { AirPlayButtonConfig } from '../nitrogen-configs';
+} from '@react-native-aviation/core';
+import { AirPlayButtonConfig } from '@react-native-aviation/core';
 
 const NativeAirPlayButton = getHostComponent<
   NitroAirPlayButtonProps,
@@ -19,18 +19,7 @@ export interface AirPlayButtonProps extends ViewProps {
   activeTintColor?: string;
 }
 
-/**
- * AirPlayButton renders the native AirPlay route picker on iOS.
- * On Android, this renders an empty view (AirPlay is iOS-only).
- *
- * Tapping shows the system route picker sheet for selecting
- * AirPlay devices (Apple TV, HomePod, AirPlay speakers).
- *
- * @example
- * ```tsx
- * <AirPlayButton tintColor="#007AFF" style={{ width: 44, height: 44 }} />
- * ```
- */
+/** iOS only — native AirPlay route picker. Renders an empty view on Android. */
 export function AirPlayButton({
   tintColor = '',
   activeTintColor = '',

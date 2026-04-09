@@ -5,6 +5,15 @@ import UIKit
 
 /**
  * A UIView subclass that hosts an AVPlayerLayer for video rendering.
+ *
+ * When react-native-screens (or any navigation library) removes a screen
+ * from the UIWindow hierarchy, AVPlayerLayer loses its internal connection
+ * to the AVPlayer output. When the view is re-added to a window the layer
+ * renders black even though the engine is still playing.
+ *
+ * Overriding `didMoveToWindow` and re-assigning `playerLayer.player` forces
+ * AVKit to reconnect the layer to the decoder output, restoring the video
+ * frame. This matches the fix used by react-native-video.
  */
 private class VideoPlayerView: UIView {
     override class var layerClass: AnyClass {
@@ -13,6 +22,16 @@ private class VideoPlayerView: UIView {
 
     var playerLayer: AVPlayerLayer {
         layer as! AVPlayerLayer
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil else { return }
+        // Re-assign the player to force AVPlayerLayer to reconnect
+        // its output pipeline after the layer was removed from the hierarchy.
+        let current = playerLayer.player
+        playerLayer.player = nil
+        playerLayer.player = current
     }
 }
 
@@ -33,7 +52,7 @@ private class VideoPlayerView: UIView {
  * methods that touch UIKit dispatch to main. Property getters return cached
  * values from backing fields (safe to read from any thread).
  */
-class HybridVideoView: HybridVideoViewSpec {
+class HybridVideoView: HybridVideoViewSpec, RecyclableView {
     // MARK: - HybridView
 
     let view: UIView
@@ -49,10 +68,15 @@ class HybridVideoView: HybridVideoViewSpec {
 
     private var _isFullscreen: Bool = false
     private var _isNativeFullscreen: Bool = false
-    private var fullscreenWindow: UIWindow?
+    /// The host view we reparented `containerView` into (the keyWindow's root
+    /// view controller's view). Held weak — the host owns it.
+    private weak var fullscreenHostView: UIView?
     private var inlineSuperview: UIView?
     private var inlineConstraints: [NSLayoutConstraint] = []
     private weak var nativeFullscreenVC: AVPlayerViewController?
+    /// True if `enterFullscreen` issued a `requestGeometryUpdate` to force
+    /// landscape, so `exitFullscreen` knows to restore.
+    private var _didForceRotation: Bool = false
 
     // MARK: - Observation for lazy PiP and video track (KVO)
 
@@ -128,6 +152,75 @@ class HybridVideoView: HybridVideoViewSpec {
         }
     }
 
+    private var _adTagUrl: String = ""
+    var adTagUrl: String {
+        get { _adTagUrl }
+        set {
+            _adTagUrl = newValue
+            // Publish to the registry so the IMA plugin can read it
+            // during onVideoViewAttached without needing a direct reference.
+            AviationEngineRegistry.adTagUrl = newValue
+        }
+    }
+
+    // MARK: - Source & AutoPlay
+
+    private var _autoPlay: Bool = true
+    var autoPlay: Bool {
+        get { _autoPlay }
+        set { _autoPlay = newValue }
+    }
+
+    private var _source: VideoSource?
+    private weak var _attachedEngineForSource: HybridPlaybackEngine?
+    var source: VideoSource {
+        get { _source ?? VideoSource(uri: "", mediaType: .videoondemand, headers: nil, drmType: nil, drmLicenseUri: nil, drmHeaders: nil, startPositionMs: nil, title: nil, artist: nil, artworkUri: nil) }
+        set {
+            guard !newValue.uri.isEmpty else {
+                _source = nil
+                return
+            }
+            // Dedupe by URI: consumers passing a fresh VideoSource object
+            // every render must not retrigger a load. If the URI is
+            // unchanged, swap in the new struct but skip loadSourceIfReady().
+            let sameUri = _source?.uri == newValue.uri
+            _source = newValue
+            if sameUri { return }
+            loadSourceIfReady()
+        }
+    }
+
+    /// Called when either source or engine becomes available.
+    /// Creates a MediaItem from the VideoSource and calls load or loadAndPlay.
+    private func loadSourceIfReady() {
+        guard let src = _source, !src.uri.isEmpty,
+              let engine = _attachedEngineForSource else { return }
+
+        let config = MediaItemConfig(
+            uri: src.uri,
+            mediaType: src.mediaType == .videolive ? .videolive : .videoondemand,
+            mimeType: nil,
+            title: src.title,
+            artist: src.artist,
+            album: nil,
+            artworkUri: src.artworkUri,
+            duration: nil,
+            headers: src.headers,
+            drmType: src.drmType,
+            drmLicenseUri: src.drmLicenseUri,
+            drmHeaders: src.drmHeaders,
+            startPositionMs: src.startPositionMs,
+            endPositionMs: nil
+        )
+        let item = HybridMediaItem(config: config)
+
+        if _autoPlay {
+            try? engine.loadAndPlay(item: item)
+        } else {
+            try? engine.load(item: item)
+        }
+    }
+
     // MARK: - Init
 
     override init() {
@@ -166,6 +259,7 @@ class HybridVideoView: HybridVideoViewSpec {
         }
 
         let avPlayer = hybridEngine.underlyingPlayer
+        _attachedEngineForSource = hybridEngine
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -201,10 +295,14 @@ class HybridVideoView: HybridVideoViewSpec {
             }
 
             observePlayerForTrackSelection(avPlayer)
+
+            // If source was set before engine was attached, load it now.
+            loadSourceIfReady()
         }
     }
 
     func detachEngine() throws {
+        _attachedEngineForSource = nil
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             #if DEBUG
@@ -223,6 +321,61 @@ class HybridVideoView: HybridVideoViewSpec {
 
             // Notify plugins
             AviationEngineRegistry.notifyVideoViewDetached()
+        }
+    }
+
+    // MARK: - RecyclableView
+
+    /// Called by Fabric before this view is handed to a different logical
+    /// instance. Restore the view to a pristine state: no player, no
+    /// observers, no PiP controller, no fullscreen, default prop values.
+    ///
+    /// Safety model: we always do the full reset regardless of any
+    /// JS-level `recycle` opt-in — Nitro's `RecyclableView` is a
+    /// class-level capability, not a per-instance toggle, so Fabric can
+    /// recycle *any* instance. Leaving stale state around would leak the
+    /// previous engine/item into the next cell.
+    func prepareForRecycle() {
+        // Detach engine: invalidates KVO observations, tears down PiP,
+        // clears the player on the layer, notifies the engine registry.
+        try? detachEngine()
+
+        // Reset all public props to their declared defaults so Fabric
+        // cannot observe stale values on the recycled instance.
+        _resizeMode = .contain
+        _pipEnabled = false
+        surfaceType = .surfaceview
+        _selectedVideoTrack = VideoTrackSelection(type: .auto, value: nil)
+        _selectedSubtitleTrack = SubtitleTrackSelection(type: .auto, value: nil)
+        _selectedAudioTrack = AudioTrackSelection(type: .auto, value: nil)
+        _adTagUrl = ""
+        _autoPlay = true
+        _source = nil
+
+        // Reset JS callbacks so a previous cell's handlers don't fire on
+        // the next logical instance before the new props are installed.
+        onPipStart = {}
+        onPipStop = {}
+        onFullscreenEnter = {}
+        onFullscreenExit = {}
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+
+            // If we ended up recycled while fullscreen, dismiss cleanly
+            // before the view is reused.
+            if _isNativeFullscreen {
+                nativeFullscreenVC?.dismiss(animated: false, completion: nil)
+                nativeFullscreenVC = nil
+                _isNativeFullscreen = false
+            }
+            if _isFullscreen {
+                try? exitFullscreen()
+            }
+
+            // Reset the layer's visual config to defaults.
+            videoView.playerLayer.videoGravity = .resizeAspect
+            containerView.backgroundColor = .black
         }
     }
 
@@ -291,44 +444,70 @@ class HybridVideoView: HybridVideoViewSpec {
                 pip.stopPictureInPicture()
             }
 
-            guard let windowScene = containerView.window?.windowScene else {
-                NSLog("[Aviation] VideoView.enterFullscreen — no windowScene")
+            // We reparent into the keyWindow's root view (rather than a
+            // separate, higher-level UIWindow) so RN modals presented while
+            // fullscreen is active — for example via VideoView's
+            // `fullscreenControls` prop — render in the same window and stay
+            // visible above the video. A separate UIWindow at a higher level
+            // would trap RN modals behind it.
+            guard let window = containerView.window,
+                  let hostView = window.rootViewController?.view else {
+                NSLog("[Aviation] VideoView.enterFullscreen — no host view")
                 return
             }
 
             // Remember where we came from
             inlineSuperview = containerView.superview
 
-            // Capture inline frame in screen coordinates
-            let inlineFrame = containerView.convert(containerView.bounds, to: nil)
+            // Capture inline frame in the host view's coord space
+            let inlineFrame = containerView.convert(containerView.bounds, to: hostView)
 
-            // Create fullscreen window
-            let fsWindow = UIWindow(windowScene: windowScene)
-            fsWindow.windowLevel = .normal + 1
-            fsWindow.backgroundColor = .black
+            // Detect landscape video for orientation forcing
+            let autoRotate = config?.autoRotate ?? true
+            var isLandscapeVideo = false
+            if autoRotate, let player = videoView.playerLayer.player,
+               let item = player.currentItem,
+               let track = item.tracks.first(where: { $0.assetTrack?.mediaType == .video }),
+               let naturalSize = track.assetTrack?.naturalSize,
+               let transform = track.assetTrack?.preferredTransform {
+                let size = naturalSize.applying(transform)
+                isLandscapeVideo = abs(size.width) > abs(size.height)
+            }
 
-            let fsVC = FullscreenViewController()
-            fsVC.view.backgroundColor = .black
-            fsWindow.rootViewController = fsVC
-            fsWindow.makeKeyAndVisible()
-
-            // Reparent containerView into fullscreen window, starting at inline position
+            // Reparent containerView into the host view at inline position
             containerView.translatesAutoresizingMaskIntoConstraints = true
             containerView.frame = inlineFrame
-            fsVC.view.addSubview(containerView)
+            containerView.backgroundColor = .black
+            hostView.addSubview(containerView)
 
-            fullscreenWindow = fsWindow
+            fullscreenHostView = hostView
             _isFullscreen = true
 
+            // Force rotation on iOS 16+ via the scene geometry API.
+            // Requires the app's rootVC to allow the requested orientation
+            // (set in Info.plist `UISupportedInterfaceOrientations` and/or
+            // `application:supportedInterfaceOrientationsFor:`).
+            if autoRotate, isLandscapeVideo, #available(iOS 16.0, *),
+               let scene = window.windowScene {
+                let prefs = UIWindowScene.GeometryPreferences.iOS(
+                    interfaceOrientations: .landscape
+                )
+                scene.requestGeometryUpdate(prefs) { error in
+                    NSLog("[Aviation] requestGeometryUpdate(landscape) failed: %@",
+                          error.localizedDescription)
+                }
+                _didForceRotation = true
+            }
+
             UIView.animate(withDuration: 0.3, delay: 0, options: .curveEaseInOut) {
-                self.containerView.frame = fsVC.view.bounds
+                self.containerView.frame = hostView.bounds
             } completion: { _ in
                 self.containerView.translatesAutoresizingMaskIntoConstraints = false
                 NSLayoutConstraint.activate([
-                    self.containerView.topAnchor.constraint(equalTo: fsVC.view.topAnchor),
-                    self.containerView.bottomAnchor.constraint(equalTo: fsVC.view.bottomAnchor),
-                    self.containerView.leadingAnchor.constraint(equalTo: fsVC.view.leadingAnchor),
-                    self.containerView.trailingAnchor.constraint(equalTo: fsVC.view.trailingAnchor),
+                    self.containerView.topAnchor.constraint(equalTo: hostView.topAnchor),
+                    self.containerView.bottomAnchor.constraint(equalTo: hostView.bottomAnchor),
+                    self.containerView.leadingAnchor.constraint(equalTo: hostView.leadingAnchor),
+                    self.containerView.trailingAnchor.constraint(equalTo: hostView.trailingAnchor),
                 ])
                 self.onFullscreenEnter()
             }
@@ -347,9 +526,13 @@ class HybridVideoView: HybridVideoViewSpec {
 
             _isFullscreen = false
 
-            // Compute where the inline view currently is in screen coords
+            let hostView = fullscreenHostView
+
+            // Compute where the inline view currently is, in the host's coords
             let targetFrame: CGRect
-            if let inlineSuperview {
+            if let inlineSuperview, let hostView {
+                targetFrame = inlineSuperview.convert(inlineSuperview.bounds, to: hostView)
+            } else if let inlineSuperview {
                 targetFrame = inlineSuperview.convert(inlineSuperview.bounds, to: nil)
             } else {
                 targetFrame = view.convert(view.bounds, to: nil)
@@ -357,7 +540,21 @@ class HybridVideoView: HybridVideoViewSpec {
 
             // Switch to manual frames for animation
             containerView.translatesAutoresizingMaskIntoConstraints = true
-            containerView.frame = fullscreenWindow?.rootViewController?.view.bounds ?? containerView.bounds
+            containerView.frame = hostView?.bounds ?? containerView.bounds
+
+            // Restore unrestricted orientation if we forced one. The device
+            // will rotate back to whatever the user's hardware orientation is.
+            if _didForceRotation, #available(iOS 16.0, *),
+               let scene = containerView.window?.windowScene {
+                let prefs = UIWindowScene.GeometryPreferences.iOS(
+                    interfaceOrientations: .all
+                )
+                scene.requestGeometryUpdate(prefs) { error in
+                    NSLog("[Aviation] requestGeometryUpdate(restore) failed: %@",
+                          error.localizedDescription)
+                }
+                _didForceRotation = false
+            }
 
             UIView.animate(withDuration: 0.3, delay: 0, options: .curveEaseInOut) {
                 self.containerView.frame = targetFrame
@@ -372,8 +569,7 @@ class HybridVideoView: HybridVideoViewSpec {
                     self.containerView.trailingAnchor.constraint(equalTo: self.view.trailingAnchor),
                 ])
 
-                self.fullscreenWindow?.isHidden = true
-                self.fullscreenWindow = nil
+                self.fullscreenHostView = nil
                 self.inlineSuperview = nil
                 self.onFullscreenExit()
             }
@@ -725,20 +921,14 @@ class HybridVideoView: HybridVideoViewSpec {
     // MARK: - Lifecycle
 
     deinit {
+        // Notify plugins that this view is going away.
+        AviationEngineRegistry.notifyVideoViewDetached()
+
         let pip = pipController
         DispatchQueue.main.async {
             pip?.delegate = nil
         }
     }
-}
-
-// MARK: - Fullscreen ViewController
-
-/// Minimal view controller for the fullscreen window.
-/// Hides status bar and supports all orientations.
-private class FullscreenViewController: UIViewController {
-    override var prefersStatusBarHidden: Bool { true }
-    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .allButUpsideDown }
 }
 
 // MARK: - PiP Delegate

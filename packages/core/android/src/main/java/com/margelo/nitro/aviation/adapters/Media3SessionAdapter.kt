@@ -39,7 +39,7 @@ private const val TAG = "Aviation.Session"
  * Threading: all MediaSession and ForwardingPlayer work happens on the main thread.
  */
 @OptIn(UnstableApi::class)
-class Media3SessionAdapter(private val context: Context) {
+class Media3SessionAdapter(private val context: Context) : com.margelo.nitro.aviation.ports.NowPlayingPort {
 
     // MARK: - Public callback
 
@@ -47,7 +47,7 @@ class Media3SessionAdapter(private val context: Context) {
      * Called when a remote command is received.
      * Parameters: (command, positionMs?, intervalMs?)
      */
-    var onRemoteCommand: ((RemoteCommand, Double?, Double?) -> Unit)? = null
+    override var onRemoteCommand: ((RemoteCommand, Double?, Double?) -> Unit)? = null
 
     // MARK: - Session state
 
@@ -99,7 +99,7 @@ class Media3SessionAdapter(private val context: Context) {
      * @param defaultPreviousAction Default action for previous track (engine.skipToPrevious)
      * @param defaultSeekAction Default action for seek (engine.seekTo)
      */
-    fun attach(
+    override fun attach(
         exoPlayer: Player,
         defaultPlayAction: () -> Unit,
         defaultPauseAction: () -> Unit,
@@ -230,24 +230,24 @@ class Media3SessionAdapter(private val context: Context) {
 
     // MARK: - Configuration
 
-    fun setEnabledCommands(commands: Set<RemoteCommand>) {
+    override fun setEnabledCommands(commands: Set<RemoteCommand>) {
         enabledCommands = commands
         mainHandler.post { updateSessionCommands() }
     }
 
-    fun setSkipInterval(intervalMs: Double) {
+    override fun setSkipInterval(intervalMs: Double) {
         skipIntervalMs = intervalMs
     }
 
-    fun overrideCommand(command: RemoteCommand) {
+    override fun overrideCommand(command: RemoteCommand) {
         overriddenCommands.add(command)
     }
 
-    fun clearCommandOverride(command: RemoteCommand) {
+    override fun clearCommandOverride(command: RemoteCommand) {
         overriddenCommands.remove(command)
     }
 
-    fun isCommandOverridden(command: RemoteCommand): Boolean {
+    override fun isCommandOverridden(command: RemoteCommand): Boolean {
         return overriddenCommands.contains(command)
     }
 
@@ -259,7 +259,7 @@ class Media3SessionAdapter(private val context: Context) {
      * Uses player.replaceMediaItem() — Media3 detects same URI and
      * only updates metadata without interrupting playback.
      */
-    fun updateNowPlayingInfo(info: NowPlayingInfo) {
+    override fun updateNowPlayingInfo(info: NowPlayingInfo) {
         manualInfo = info
         mainHandler.post {
             val player = wrappedExoPlayer ?: return@post
@@ -294,7 +294,7 @@ class Media3SessionAdapter(private val context: Context) {
 
     // MARK: - Teardown
 
-    fun detach() {
+    override fun detach() {
         mainHandler.post { detachInternal() }
     }
 

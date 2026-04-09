@@ -15,22 +15,22 @@ const NativeCastButton = getHostComponent<
 export interface CastButtonProps extends ViewProps {
   /** Tint color for the Cast icon. Default: '#FFFFFF'. */
   tintColor?: string;
+  /**
+   * Keep the button visible even when no Cast devices are on the network;
+   * tapping shows a "no devices found" dialog. Default: true.
+   */
+  alwaysVisible?: boolean;
 }
 
-/**
- * CastButton — renders the native Google Cast device picker button.
- *
- * On iOS this wraps GCKUICastButton, on Android it wraps MediaRouteButton.
- * Tapping shows the Cast device picker dialog.
- *
- * Requires `enableCast()` to have been called first.
- */
+/** Native Google Cast device picker (GCKUICastButton iOS, MediaRouteButton Android). */
 export function CastButton({
   tintColor = '#FFFFFF',
+  alwaysVisible = true,
   ...viewProps
 }: CastButtonProps): React.JSX.Element {
   return createElement(NativeCastButton, {
     ...viewProps,
     tintColor,
+    alwaysVisible,
   });
 }

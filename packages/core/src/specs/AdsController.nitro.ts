@@ -26,7 +26,17 @@ export interface AdsController
   /** Apply ads configuration. Must be called before first loadAndPlay. */
   configure(config: AdsConfig): void;
 
-  /** Set or update the VAST/VMAP ad tag URL. */
+  /**
+   * Set or update the VAST/VMAP ad tag URL.
+   *
+   * This is a configuration-only call — it stores the URL for use in the
+   * next `requestAd()` call. It does NOT trigger an ad fetch or network
+   * request. No ad error events will fire as a result of calling this method.
+   *
+   * Must be called before `requestAd()` — calling `requestAd(adTagUrl)`
+   * without a prior `setAdTagUrl(adTagUrl)` results in a silent no-op
+   * (IMA has not been given a tag to request against).
+   */
   setAdTagUrl(url: string): void;
 
   // ─── Programmatic Cue Points ────────────────────────────────────
@@ -45,6 +55,21 @@ export interface AdsController
   /**
    * Manually request an ad from the given tag URL.
    * Returns a promise that resolves when the ad break completes or fails.
+   *
+   * **Required call sequence for pre-roll ads:**
+   * ```ts
+   * controller.setAdTagUrl(adTagUrl);   // 1. configure tag
+   * await actions.load(mediaConfig);    // 2. load content (idle → ready)
+   * await controller.requestAd(adTagUrl); // 3. fetch + play ad
+   * actions.play();                     // 4. play content
+   * ```
+   * Any other ordering produces broken behavior (ads loop, no ads, content
+   * flashes before ad). Use `playWithPreroll()` from `@react-native-aviation/ima-ads`
+   * to encapsulate this sequence automatically.
+   *
+   * @param adTagUrl - VAST tag URL to request. Must match the URL previously
+   *   passed to `setAdTagUrl()` — calling `requestAd` without a prior
+   *   `setAdTagUrl` results in a silent no-op.
    */
   requestAd(adTagUrl: string): Promise<void>;
 

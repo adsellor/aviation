@@ -1,13 +1,5 @@
 {
-  "git": {
-    "requireBranch": false,
-    "requireCleanWorkingDir": false,
-    "commitMessage": "chore: release @react-native-aviation/ima-ads v${version}",
-    "tagName": "@react-native-aviation/ima-ads@${version}",
-    "tagAnnotation": "Release @react-native-aviation/ima-ads v${version}",
-    "commitsPath": "packages/ima-ads",
-    "push": false
-  },
+  "git": false,
   "github": {
     "release": false
   },

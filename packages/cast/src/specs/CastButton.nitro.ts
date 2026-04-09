@@ -10,6 +10,17 @@ import type {
 export interface CastButtonProps extends HybridViewProps {
   /** Tint color for the Cast icon. Default: white. */
   tintColor: string;
+  /**
+   * When true (default), the button is always visible regardless of whether
+   * any Cast devices are discovered on the network. Tapping while no devices
+   * are available shows a "no devices found" dialog.
+   *
+   * When false, the native GCKUICastButton / MediaRouteButton default behavior
+   * applies: the button hides itself when no devices are discovered.
+   *
+   * Default: true — most apps want a visible Cast icon at all times.
+   */
+  alwaysVisible: boolean;
 }
 
 export interface CastButtonMethods extends HybridViewMethods {}

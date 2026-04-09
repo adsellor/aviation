@@ -30,6 +30,7 @@ import androidx.annotation.RequiresApi
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.media3.common.C
+import com.margelo.nitro.views.RecyclableView
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
@@ -70,7 +71,7 @@ private fun isDebuggable(context: Context): Boolean =
 @DoNotStrip
 @Keep
 @OptIn(UnstableApi::class)
-class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
+class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), RecyclableView {
 
     override val view: View get() = container
 
@@ -217,6 +218,78 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
             }
         }
 
+    private var _adTagUrl: String = ""
+    override var adTagUrl: String
+        get() = _adTagUrl
+        set(value) {
+            _adTagUrl = value
+            // Publish to the shared registry so the IMA plugin can read it
+            // during its attach callback without needing a direct reference.
+            AviationVideoViewPluginRegistry.adTagUrl = value
+        }
+
+    // -- Source & AutoPlay --
+
+    private var _autoPlay: Boolean = true
+    override var autoPlay: Boolean
+        get() = _autoPlay
+        set(value) { _autoPlay = value }
+
+    private var _source: VideoSource? = null
+    override var source: VideoSource
+        get() = _source ?: VideoSource("", VideoMediaType.VIDEOONDEMAND, null, null, null, null, null, null, null, null)
+        set(value) {
+            if (value.uri.isEmpty()) {
+                _source = null
+                return
+            }
+            // Dedupe by URI: consumers passing a fresh VideoSource object every
+            // render must not retrigger a load. If the URI is unchanged, swap
+            // in the new struct but skip loadSourceIfReady().
+            val sameUri = _source?.uri == value.uri
+            _source = value
+            if (sameUri) return
+            loadSourceIfReady()
+        }
+
+    /**
+     * Called when either source or engine becomes available.
+     * Creates a MediaItem from the VideoSource and calls load or loadAndPlay.
+     */
+    private fun loadSourceIfReady() {
+        val src = _source ?: return
+        if (src.uri.isEmpty()) return
+        val engine = attachedEngine ?: return
+
+        val mediaType = when (src.mediaType) {
+            VideoMediaType.VIDEOLIVE -> MediaType.VIDEOLIVE
+            VideoMediaType.VIDEOONDEMAND -> MediaType.VIDEOONDEMAND
+        }
+        val config = MediaItemConfig(
+            uri = src.uri,
+            mediaType = mediaType,
+            mimeType = null,
+            title = src.title,
+            artist = src.artist,
+            album = null,
+            artworkUri = src.artworkUri,
+            duration = null,
+            headers = src.headers,
+            drmType = src.drmType,
+            drmLicenseUri = src.drmLicenseUri,
+            drmHeaders = src.drmHeaders,
+            startPositionMs = src.startPositionMs,
+            endPositionMs = null
+        )
+        val item = com.margelo.nitro.aviation.player.HybridMediaItem(config)
+
+        if (_autoPlay) {
+            engine.loadAndPlay(item)
+        } else {
+            engine.load(item)
+        }
+    }
+
     init {
         container.setBackgroundColor(android.graphics.Color.BLACK)
         playerView = inflatePlayerView(_surfaceType)
@@ -233,6 +306,8 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
             override fun onViewDetachedFromWindow(v: View) {
                 removePipHelperFragment()
                 unregisterPipReceiver()
+                // Notify plugins (IMA, analytics, etc.) that this VideoView is gone.
+                AviationVideoViewPluginRegistry.notifyDetached()
                 // Disable auto-enter when the view is removed.
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     findActivity(container.context)?.let { activity ->
@@ -275,6 +350,9 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
             // Attach ExoPlayer to the PlayerView if already built,
             // otherwise poll until it's created (deferred creation).
             tryAttachExoPlayer(hybridEngine, 0)
+
+            // If source was set before engine was attached, load it now.
+            loadSourceIfReady()
         }
     }
 
@@ -308,6 +386,55 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
             playerView.player = null
             // Notify plugins
             AviationVideoViewPluginRegistry.notifyDetached()
+        }
+    }
+
+    // MARK: - RecyclableView
+
+    /**
+     * Called by Fabric before this view is handed to a different logical
+     * instance. Restore the view to a pristine state: no player, no
+     * listeners, no PiP, no fullscreen, default prop values.
+     *
+     * Safety model: we always do the full reset regardless of any
+     * JS-level `recycle` opt-in — Nitro's `RecyclableView` is a
+     * class-level capability, so Fabric can recycle any instance. Leaving
+     * stale state here would leak the previous engine/item into the next
+     * cell.
+     */
+    override fun prepareForRecycle() {
+        // Detach engine: removes player listeners, nulls the player on the
+        // PlayerView, and notifies the engine registry.
+        detachEngine()
+
+        // Reset all public props to their declared defaults so Fabric
+        // cannot observe stale values on the recycled instance.
+        _resizeMode = ResizeMode.CONTAIN
+        _pipEnabled = false
+        _selectedVideoTrack = VideoTrackSelection(VideoTrackSelectionType.AUTO, null)
+        _selectedSubtitleTrack = SubtitleTrackSelection(SubtitleTrackSelectionType.AUTO, null)
+        _selectedAudioTrack = AudioTrackSelection(AudioTrackSelectionType.AUTO, null)
+        _surfaceType = SurfaceType.SURFACEVIEW
+        _adTagUrl = ""
+        _autoPlay = true
+        _source = null
+
+        // Reset JS callbacks so a previous cell's handlers don't fire on
+        // the next logical instance before the new props are installed.
+        onPipStart = {}
+        onPipStop = {}
+        onFullscreenEnter = {}
+        onFullscreenExit = {}
+
+        mainHandler.post {
+            // If we ended up recycled while fullscreen, exit first so the
+            // activity's window state is restored before reuse.
+            if (_isFullscreen) {
+                try { exitFullscreen() } catch (_: Throwable) { /* best-effort */ }
+            }
+            // Drop any in-flight PiP state.
+            isInPip = false
+            pipFragmentTag = null
         }
     }
 
@@ -507,6 +634,15 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec() {
             _isFullscreen = false
             onFullscreenExit()
         }
+    }
+
+    /**
+     * enterNativeFullscreen is iOS-only (AVPlayerViewController).
+     * On Android, fall through to enterFullscreen() which uses Activity
+     * window expansion with system controls via Media3's PlayerView.
+     */
+    override fun enterNativeFullscreen() {
+        enterFullscreen(null)
     }
 
     // -- PiP layout reparenting --

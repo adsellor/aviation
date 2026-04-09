@@ -7,6 +7,7 @@ import type {
   ResizeMode,
   SurfaceType,
   FullscreenConfig,
+  VideoSource,
   VideoTrackSelection,
   SubtitleTrackSelection,
   AudioTrackSelection,
@@ -52,6 +53,28 @@ export interface VideoViewProps extends HybridViewProps {
 
   /** Audio track selection. Controls which audio track is used. */
   selectedAudioTrack: AudioTrackSelection;
+
+  /**
+   * VAST/VMAP ad tag URL. When set and an AdsController is registered via
+   * `enableIMAds()`, the native view intercepts the engine's `ready` state
+   * and runs the pre-roll sequence before content plays. Set to an empty
+   * string to disable ads on this view.
+   */
+  adTagUrl: string;
+
+  /**
+   * Media source to load automatically when set.
+   * The native view creates a MediaItem and calls load() (or loadAndPlay()
+   * when autoPlay is true) on the attached engine.
+   */
+  source: VideoSource;
+
+  /**
+   * When true, the source is loaded and playback starts automatically.
+   * When false, the source is loaded but playback must be started manually.
+   * Default: true.
+   */
+  autoPlay: boolean;
 }
 
 /**
@@ -78,6 +101,17 @@ export interface VideoViewMethods extends HybridViewMethods {
 
   /** Whether the view is currently in fullscreen mode. */
   isFullscreen(): boolean;
+
+  /**
+   * Enter native fullscreen using AVPlayerViewController (iOS only).
+   * Presents a system-provided fullscreen player with built-in controls:
+   * scrubber, AirPlay button, subtitle selection, and a dismiss button.
+   * On Android this is a no-op — use enterFullscreen() instead.
+   *
+   * On dismiss, playback auto-resumes if it was playing (AVPlayerViewController
+   * pauses briefly on dismiss — this is an AVKit constraint, not a bug).
+   */
+  enterNativeFullscreen(): void;
 
   /**
    * Apply video track selection imperatively.

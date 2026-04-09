@@ -93,15 +93,15 @@ class DecoderEventCallbacks {
  * updated on every Player.Listener callback and the periodic time timer.
  */
 @OptIn(UnstableApi::class)
-class ExoPlayerDecoderAdapter(private val context: Context) {
+class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.aviation.ports.DecoderPort {
 
     // MARK: - Callbacks
 
-    val callbacks = DecoderEventCallbacks()
+    override val callbacks = DecoderEventCallbacks()
 
     // MARK: - ExoPlayer
 
-    var exoPlayer: ExoPlayer? = null
+    override var exoPlayer: ExoPlayer? = null
         private set
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -367,7 +367,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
      * Creates a Media3 MediaItem from the URI, applies headers/DRM/clipping/metadata,
      * and prepares ExoPlayer. Does NOT start playback.
      */
-    fun handleLoad(
+    override fun handleLoad(
         uri: String,
         mimeType: String? = null,
         headers: Map<String, String>? = null,
@@ -430,7 +430,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
      * Skips item/source construction — the MediaSource is already prepared
      * by PreloadAdapter through the full DRM+Cache pipeline.
      */
-    fun handleLoadMediaSource(
+    override fun handleLoadMediaSource(
         mediaSource: MediaSource,
         title: String? = null,
         artist: String? = null,
@@ -464,7 +464,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
     }
 
     /** DECODER_PLAY — Start or resume playback. */
-    fun handlePlay() {
+    override fun handlePlay() {
         mainHandler.post {
             if (released) return@post
             val player = exoPlayer ?: return@post
@@ -474,7 +474,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
     }
 
     /** DECODER_PAUSE — Pause playback. */
-    fun handlePause() {
+    override fun handlePause() {
         mainHandler.post {
             if (released) return@post
             exoPlayer?.pause()
@@ -483,7 +483,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
     }
 
     /** DECODER_SEEK — Seek to a position in milliseconds. */
-    fun handleSeek(positionMs: Double) {
+    override fun handleSeek(positionMs: Double) {
         mainHandler.post {
             if (released) return@post
             exoPlayer?.seekTo(positionMs.toLong())
@@ -491,7 +491,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
     }
 
     /** DECODER_STOP — Stop playback and clear the current item. */
-    fun handleStop() {
+    override fun handleStop() {
         mainHandler.post {
             if (released) return@post
             stopTimeUpdates()
@@ -506,7 +506,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
     }
 
     /** DECODER_DESTROY — Tear down all resources. */
-    fun handleDestroy() {
+    override fun handleDestroy() {
         released = true
         mainHandler.post {
             stopTimeUpdates()
@@ -523,7 +523,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
     }
 
     /** DECODER_SET_RATE — Update the playback rate. */
-    fun handleSetRate(rate: Double) {
+    override fun handleSetRate(rate: Double) {
         currentRate = rate
         mainHandler.post {
             if (released) return@post
@@ -535,7 +535,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
     }
 
     /** DECODER_SET_VOLUME — Update volume. */
-    fun handleSetVolume(volume: Double) {
+    override fun handleSetVolume(volume: Double) {
         mainHandler.post {
             if (released) return@post
             exoPlayer?.volume = volume.toFloat()
@@ -543,7 +543,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
     }
 
     /** DECODER_SET_MUTED — Update muted state. */
-    fun handleSetMuted(muted: Boolean, currentVolume: Double) {
+    override fun handleSetMuted(muted: Boolean, currentVolume: Double) {
         mainHandler.post {
             if (released) return@post
             exoPlayer?.volume = if (muted) 0f else currentVolume.toFloat()
@@ -551,7 +551,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
     }
 
     /** Set loop mode. */
-    fun setLoop(enabled: Boolean) {
+    override fun setLoop(enabled: Boolean) {
         loopEnabled = enabled
         mainHandler.post {
             if (released) return@post
@@ -560,7 +560,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) {
     }
 
     /** Set audio attributes from AudioSession. */
-    fun setAudioAttributes(attrs: androidx.media3.common.AudioAttributes) {
+    override fun setAudioAttributes(attrs: androidx.media3.common.AudioAttributes) {
         pendingAudioAttributes = attrs
         mainHandler.post {
             if (released) return@post

@@ -3,23 +3,11 @@ import NitroModules
 import UIKit
 import WebKit
 
-/**
- * HybridIMAdsController — Nitro HybridObject implementing the IMAdsController spec
- * for Google IMA on iOS.
- *
- * This bridge connects the TypeScript AdsController interface to the native
- * IMAAdAdapter. It holds a strong reference to the adapter and translates
- * Nitro calls into adapter operations.
- *
- * The controller is created by HybridIMAdsControllerFactory and registered
- * on the Aviation singleton via setAdsController().
- */
 class HybridIMAdsController: HybridIMAdsControllerSpec {
     // MARK: - Singleton registry (set by factory, read by video view)
 
-    /// The most recently created IMA ads controller.
-    /// Used by HybridIMAdsVideoView.attachEngine() to find the controller
-    /// without cross-package HybridObject passing.
+    // Most-recently-created controller, looked up by HybridIMAdsVideoView.attachEngine()
+    // to avoid cross-package HybridObject passing.
     weak static var current: HybridIMAdsController?
 
     // MARK: - HybridObject
@@ -30,15 +18,13 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
 
     let adapter = IMAAdAdapter()
 
-    /// Retained reference to the VideoView plugin so it stays alive.
     var videoViewPlugin: IMAVideoViewPlugin?
-
-    /// Retained reference to command interceptor so it stays alive.
     private var commandInterceptor: IMACommandInterceptor?
 
     // MARK: - Attached engine reference
 
     private weak var attachedEngine: AnyObject?
+    private var adStateUnsub: (() -> Void)?
     
     // MARK: - Promise tracking for async ad requests
     
@@ -82,22 +68,18 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
             maxRedirects: config.maxRedirects.map { Int($0) }
         )
 
-        // Add initial cue points
         if let cuePoints = config.cuePoints {
             for cp in cuePoints {
                 adapter.addCuePoint(timeMs: cp.timeMs, adTagUrl: cp.adTagUrl)
             }
         }
 
-        // Warm up WebKit processes early. The IMA SDK uses WKWebView internally
-        // to render VAST ad creatives. The first WKWebView creation in an app
-        // cold-starts WebKit's GPU, WebContent, and Networking sub-processes
-        // (3-7s on simulator). Creating a throwaway instance here moves that
-        // cost to setup time rather than first ad request time.
+        // IMA renders VAST creatives in WKWebView; first WKWebView in an app
+        // cold-starts GPU/WebContent/Networking sub-processes (3-7s on sim).
+        // Pay that cost at setup, not at first ad request.
         Self.warmUpWebKit()
     }
 
-    /// One-shot WebKit process warm-up.
     private static var webKitWarmedUp = false
     private static func warmUpWebKit() {
         guard !webKitWarmedUp else { return }
@@ -105,10 +87,8 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
 
         DispatchQueue.main.async {
             let warmup = WKWebView(frame: .zero)
-            // Loading about:blank forces WebKit to start its sub-processes
             warmup.loadHTMLString("", baseURL: nil)
-            // The view is not retained — ARC releases it after the processes launch.
-            // WebKit processes persist for the app's lifetime once started.
+            // ARC releases after sub-processes launch; processes persist app-lifetime.
             #if DEBUG
                 NSLog("[Aviation.IMA] WebKit warm-up initiated")
             #endif
@@ -136,20 +116,15 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
     // MARK: - Manual Control
 
     func requestAd(adTagUrl: String) throws -> Promise<Void> {
-        // If there's an existing promise, reject it
         adRequestPromise?.reject(withError: NSError(
             domain: "IMAdsController",
             code: -1,
             userInfo: [NSLocalizedDescriptionKey: "New ad request superseded previous one"]
         ))
-        
-        // Create a new promise for this ad request
+
         let promise = Promise<Void>()
         adRequestPromise = promise
-        
-        // Request the ad
         adapter.requestAds(withTagUrl: adTagUrl)
-        
         return promise
     }
 
@@ -179,11 +154,9 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
 
     func onAdBreakEnded(callback: @escaping (AdBreakInfo) -> Void) throws {
         adapter.onAdBreakEnded = { [weak self] snap in
-            // Resolve promise if needed
             self?.adRequestPromise?.resolve(withResult: ())
             self?.adRequestPromise = nil
-            
-            // Call the external callback
+
             callback(AdBreakInfo(
                 breakIndex: Double(snap.breakIndex),
                 breakTimeMs: snap.breakTimeMs,
@@ -239,10 +212,10 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
 
     func onAdSkipped(callback: @escaping (AdInfo) -> Void) throws {
         adapter.onAdSkipped = { [weak self] snap in
-            // Resolve promise when ad is skipped (consider it complete)
+            // Treat skip as completion for the in-flight requestAd promise.
             self?.adRequestPromise?.resolve(withResult: ())
             self?.adRequestPromise = nil
-            
+
             callback(AdInfo(
                 adId: snap.adId,
                 title: snap.title,
@@ -273,15 +246,12 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
 
     func onAdError(callback: @escaping (String) -> Void) throws {
         adapter.onAdError = { [weak self] message in
-            // Reject promise if needed
             self?.adRequestPromise?.reject(withError: NSError(
                 domain: "IMAdsController",
                 code: -1,
                 userInfo: [NSLocalizedDescriptionKey: message]
             ))
             self?.adRequestPromise = nil
-            
-            // Call the external callback
             callback(message)
         }
     }
@@ -295,9 +265,10 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
     // MARK: - Lifecycle
 
     func release() throws {
+        adStateUnsub?()
+        adStateUnsub = nil
         adapter.release()
         attachedEngine = nil
-        // Clear command guard on release
         AviationEngineRegistry.commandGuardBlock = nil
         commandInterceptor = nil
         if let plugin = videoViewPlugin {
@@ -308,8 +279,6 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
 
     // MARK: - Internal: Engine attachment (called by AdsVideoView)
 
-    /// Attach to a HybridPlaybackEngine and its ad container view.
-    /// This configures the underlying IMAAdAdapter.
     func attachToEngine(
         _ engine: AnyObject,
         contentPlayer: AVPlayer,
@@ -318,6 +287,9 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
         adContainer: UIView,
         viewController: UIViewController?
     ) {
+        adStateUnsub?()
+        adStateUnsub = nil
+
         attachedEngine = engine
         adapter.configure(
             contentPlayer: contentPlayer,
@@ -327,16 +299,37 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
             viewController: viewController
         )
 
-        // Register IMA command guard for play/seek suppression during ad breaks (IMA-01)
+        // Suppress play/seek during ad breaks (IMA-01).
         let interceptor = IMACommandInterceptor(adAdapter: adapter)
         commandInterceptor = interceptor
         AviationEngineRegistry.commandGuardBlock = { [weak interceptor] commandType in
             return interceptor?.shouldSuppressCommand(commandType) ?? false
         }
+
+        // Pre-roll sequence: when engine reaches 'ready' (state==2) and a tag is set,
+        // run the ad request. IMA's CONTENT_RESUME_REQUESTED fires engine.play() after.
+        if let subscribe = AviationEngineRegistry.stateChangeSubscribeBlock {
+            adStateUnsub = subscribe { [weak self] state in
+                guard state == 2, let self else { return }
+                let tag = AviationEngineRegistry.adTagUrl
+                guard !tag.isEmpty else { return }
+
+                #if DEBUG
+                    NSLog("[Aviation.IMA] Pre-roll sequence triggered for tag: %@", tag)
+                #endif
+
+                self.adapter.setAdTagUrl(tag)
+                self.adapter.requestAds(withTagUrl: tag)
+            }
+        }
     }
 
-    /// Request ads using the configured ad tag URL.
     func requestInitialAds() {
         adapter.requestAds()
+    }
+
+    func triggerAdRequest(tag: String) {
+        adapter.setAdTagUrl(tag)
+        adapter.requestAds(withTagUrl: tag)
     }
 }

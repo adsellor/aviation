@@ -1,13 +1,5 @@
 {
-  "git": {
-    "requireBranch": false,
-    "requireCleanWorkingDir": false,
-    "commitMessage": "chore: release @react-native-aviation/core v${version}",
-    "tagName": "@react-native-aviation/core@${version}",
-    "tagAnnotation": "Release @react-native-aviation/core v${version}",
-    "commitsPath": "packages/core",
-    "push": false
-  },
+  "git": false,
   "github": {
     "release": false
   },

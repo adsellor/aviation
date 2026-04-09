@@ -27,7 +27,7 @@ import UIKit
  * Threading: all MPNowPlayingInfoCenter / MPRemoteCommandCenter work
  * happens on the main thread.
  */
-class MPNowPlayingAdapter {
+class MPNowPlayingAdapter: NowPlayingPort {
     // MARK: - System interfaces
 
     private let nowPlayingInfoCenter = MPNowPlayingInfoCenter.default()

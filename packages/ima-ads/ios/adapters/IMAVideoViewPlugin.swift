@@ -1,20 +1,6 @@
 import AVFoundation
 import UIKit
 
-/**
- * IMAVideoViewPlugin — Hooks into the core VideoView lifecycle to
- * configure IMA ad rendering.
- *
- * When the core VideoView attaches a player, this plugin:
- * 1. Creates an ad overlay container (UIView) and adds it to the VideoView's container
- * 2. Configures the IMA adapter with the AVPlayer, ad container, and view controller
- * 3. Requests initial ads if an ad tag URL is configured
- *
- * When the VideoView detaches, the overlay is removed and IMA is cleaned up.
- *
- * Registered via AviationEngineRegistry.registerVideoViewPlugin() when
- * enableIMAds() is called.
- */
 class IMAVideoViewPlugin: NSObject, AviationVideoViewPlugin {
     private weak var controller: HybridIMAdsController?
     private var adContainerView: UIView?
@@ -34,7 +20,6 @@ class IMAVideoViewPlugin: NSObject, AviationVideoViewPlugin {
             return
         }
 
-        // Create ad overlay and add to container
         let adView = UIView()
         adView.backgroundColor = .clear
         adView.isUserInteractionEnabled = true
@@ -54,9 +39,6 @@ class IMAVideoViewPlugin: NSObject, AviationVideoViewPlugin {
             NSLog("[Aviation.IMA] Plugin: attaching to VideoView")
         #endif
 
-        // Configure IMA adapter — sets up event subscription for ad requests (IMA-02)
-        // Ad requests are now event-driven via EVT_CURRENT_ITEM_CHANGED domain events
-        // instead of manual requestInitialAds() calls.
         controller.attachToEngine(
             player as AnyObject,
             contentPlayer: player,
@@ -65,6 +47,16 @@ class IMAVideoViewPlugin: NSObject, AviationVideoViewPlugin {
             adContainer: adView,
             viewController: viewController
         )
+
+        // The 'ready' state transition may have fired before we attached;
+        // trigger immediately rather than wait for the next load.
+        let tag = AviationEngineRegistry.adTagUrl
+        if !tag.isEmpty, player.currentItem != nil {
+            #if DEBUG
+                NSLog("[Aviation.IMA] Plugin: engine already ready, requesting pre-roll immediately")
+            #endif
+            controller.triggerAdRequest(tag: tag)
+        }
     }
 
     func onVideoViewDetached() {
@@ -72,7 +64,6 @@ class IMAVideoViewPlugin: NSObject, AviationVideoViewPlugin {
             NSLog("[Aviation.IMA] Plugin: detaching from VideoView")
         #endif
 
-        // Remove our overlay from the container
         adContainerView?.removeFromSuperview()
         adContainerView = nil
     }

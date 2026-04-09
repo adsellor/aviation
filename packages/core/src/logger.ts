@@ -9,7 +9,6 @@
  *   log.debug('tag', `loaded ${uri}`)
  */
 
-// ─── Types ──────────────────────────────────────────────────────────
 
 export type LogLevel = 'none' | 'info' | 'debug' | 'verbose';
 
@@ -21,7 +20,6 @@ export interface AviationLogger {
   error(tag: string, message: string, data?: Record<string, unknown>): void;
 }
 
-// ─── Default console logger ─────────────────────────────────────────
 
 const consoleLogger: AviationLogger = {
   info: (tag, msg, data) => console.info(`[Aviation:${tag}] ${msg}`, data ?? ''),
@@ -34,7 +32,6 @@ const consoleLogger: AviationLogger = {
     console.error(`[Aviation:${tag}] ${msg}`, data ?? ''),
 };
 
-// ─── Zero-cost no-op pattern ────────────────────────────────────────
 
 const noop = () => {};
 
@@ -58,7 +55,6 @@ export const log = {
   error: noop as AviationLogger['error'],
 };
 
-// ─── Configuration ──────────────────────────────────────────────────
 
 /**
  * Configure the logger with a level and optional custom logger implementation.
@@ -121,4 +117,21 @@ export function resetLogger(): void {
   log.verbose = noop as AviationLogger['verbose'];
   log.warn = noop as AviationLogger['warn'];
   log.error = noop as AviationLogger['error'];
+}
+
+
+/**
+ * Emit a misuse warning that is always visible in development builds,
+ * regardless of the configured logLevel.
+ *
+ * Use this for "you're using the API wrong" situations — not for
+ * diagnostic output. The warning fires unconditionally in __DEV__ and
+ * is completely stripped in production (dead-code eliminated by Metro/Hermes).
+ *
+ * Unlike `log.warn`, this is NOT silenced by logLevel='none'.
+ */
+export function devWarn(tag: string, message: string, data?: Record<string, unknown>): void {
+  if (__DEV__) {
+    console.warn(`[Aviation:${tag}] ${message}`, data ?? '');
+  }
 }

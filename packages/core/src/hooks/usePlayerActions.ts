@@ -1,6 +1,7 @@
 import { useRef, useMemo } from 'react';
 import { Aviation } from '../Aviation';
 import { MediaItem } from '../imperative/MediaItem';
+import { devWarn } from '../logger';
 import type { MediaItemConfig } from '../specs/types.nitro';
 import type { PlaybackEngine } from '../specs/PlaybackEngine.nitro';
 import type { MediaItem as MediaItemInstance } from '../specs/MediaItem.nitro';
@@ -70,6 +71,17 @@ export interface PlayerActions {
 
   /**
    * Load a MediaItem without starting playback.
+   *
+   * Accepts three forms — behavior differs between them:
+   * - `string` — treated as a bare URI. A `MediaItem` is created with no
+   *   metadata. Equivalent to `MediaItem.fromUri(uri)`.
+   * - `MediaItemConfig` — a plain config object with `uri`, `mediaType`,
+   *   and optional metadata. A `MediaItem` is created via the factory.
+   *   **`mediaType` is required** — omitting it causes undefined decoder
+   *   pipeline selection.
+   * - `MediaItemInstance` — a pre-created `MediaItem` HybridObject (e.g.
+   *   from `MediaItem.create()`). Used directly with no factory call.
+   *   Detected by the presence of a `dispose()` method.
    */
   load: (
     uriOrConfig: string | MediaItemConfig | MediaItemInstance
@@ -84,13 +96,17 @@ export interface PlayerActions {
   loadAndPlay: (item: MediaItemInstance) => Promise<void>;
 }
 
-// Shared no-op promise for calls when engine isn't ready.
-const NOT_INITIALIZED = Promise.reject(
-  new Error('[Aviation] Not initialized. Call Aviation.setup() first.')
-);
-// Prevent unhandled rejection -- this promise is only used as a return value
-// when the engine hasn't been set up. Callers may or may not await it.
-NOT_INITIALIZED.catch(() => {});
+// Returns a rejected promise with a dev warning when the engine isn't ready.
+// A fresh promise is created on each call so there is no module-level
+// unhandled rejection to suppress, and callers get a real stack trace.
+function notInitialized(action: string): Promise<void> {
+  devWarn('actions', `"${action}" called before Aviation.setup() completed.`, {
+    hint: 'Await Aviation.setup() in your app entry point before invoking playback actions.',
+  });
+  return Promise.reject(
+    new Error(`[Aviation] "${action}" called before setup(). Not initialized.`)
+  );
+}
 
 /**
  * React hook that returns ONLY imperative action methods for media playback.
@@ -126,7 +142,7 @@ export function usePlayerActions(): PlayerActions {
   // This is updated on every render (cheap, no subscription) so actions work
   // even if Aviation.setup() is called after the component mounts.
   const engineRef = useRef<PlaybackEngine | undefined>(undefined);
-  engineRef.current = Aviation.isSetup ? Aviation.getEngine() : undefined;
+  engineRef.current = Aviation.tryGetEngine();
 
   // Return a stable actions object that never changes identity.
   // Each method reads engineRef.current at call time.
@@ -136,8 +152,15 @@ export function usePlayerActions(): PlayerActions {
         uriOrConfig?: string | MediaItemConfig
       ): Promise<void> => {
         const engine = engineRef.current;
-        if (!engine) return NOT_INITIALIZED;
-        if (uriOrConfig === undefined) return engine.play();
+        if (!engine) return notInitialized('play');
+        if (uriOrConfig === undefined) {
+          if (engine.state === 'idle') {
+            devWarn('actions', 'play() called with no arguments but engine is idle.', {
+              hint: 'Call load() first to load a media item, then play() to start playback.',
+            });
+          }
+          return engine.play();
+        }
 
         const item =
           typeof uriOrConfig === 'string'
@@ -148,37 +171,37 @@ export function usePlayerActions(): PlayerActions {
 
       pause: async (): Promise<void> => {
         const engine = engineRef.current;
-        if (!engine) return NOT_INITIALIZED;
+        if (!engine) return notInitialized('pause');
         return engine.pause();
       },
 
       stop: async (): Promise<void> => {
         const engine = engineRef.current;
-        if (!engine) return NOT_INITIALIZED;
+        if (!engine) return notInitialized('stop');
         return engine.stop();
       },
 
       seekTo: async (positionMs: number): Promise<void> => {
         const engine = engineRef.current;
-        if (!engine) return NOT_INITIALIZED;
+        if (!engine) return notInitialized('seekTo');
         return engine.seekTo(positionMs);
       },
 
       skipToNext: async (): Promise<void> => {
         const engine = engineRef.current;
-        if (!engine) return NOT_INITIALIZED;
+        if (!engine) return notInitialized('skipToNext');
         return engine.skipToNext();
       },
 
       skipToPrevious: async (): Promise<void> => {
         const engine = engineRef.current;
-        if (!engine) return NOT_INITIALIZED;
+        if (!engine) return notInitialized('skipToPrevious');
         return engine.skipToPrevious();
       },
 
       skipToIndex: async (index: number): Promise<void> => {
         const engine = engineRef.current;
-        if (!engine) return NOT_INITIALIZED;
+        if (!engine) return notInitialized('skipToIndex');
         return engine.skipToIndex(index);
       },
 
@@ -186,7 +209,7 @@ export function usePlayerActions(): PlayerActions {
         uriOrConfig: string | MediaItemConfig | MediaItemInstance
       ): Promise<void> => {
         const engine = engineRef.current;
-        if (!engine) return NOT_INITIALIZED;
+        if (!engine) return notInitialized('load');
 
         if (isMediaItemInstance(uriOrConfig)) {
           return engine.load(uriOrConfig);
@@ -201,7 +224,7 @@ export function usePlayerActions(): PlayerActions {
 
       loadAndPlay: async (item: MediaItemInstance): Promise<void> => {
         const engine = engineRef.current;
-        if (!engine) return NOT_INITIALIZED;
+        if (!engine) return notInitialized('loadAndPlay');
         return engine.loadAndPlay(item);
       },
     }),

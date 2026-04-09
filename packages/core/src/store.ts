@@ -24,7 +24,6 @@ import type {
   CastDevice,
 } from './specs/types.nitro';
 
-// ─── Types ──────────────────────────────────────────────────────────
 
 /** Subscriber callback. */
 type Listener = () => void;
@@ -35,7 +34,6 @@ export interface CastStateSnapshot {
   isConnected: boolean;
 }
 
-// ─── Default values ─────────────────────────────────────────────────
 
 const IDLE_POSITION: MediaPosition = {
   currentMs: 0,
@@ -54,9 +52,9 @@ const IDLE_CAST: CastStateSnapshot = {
   isConnected: false,
 };
 
-// ─── Mutable snapshot state ─────────────────────────────────────────
 // Written by Aviation.ts wiring, read by hooks.
 
+let _isReady = false;
 let _playbackState: PlaybackState = 'idle';
 let _mediaPosition: MediaPosition = { ...IDLE_POSITION };
 let _currentItem: MediaItemHybrid | undefined;
@@ -73,7 +71,6 @@ let _castStateSnapshot: CastStateSnapshot = { ...IDLE_CAST };
 let _lastCacheEvent: { uri: string; hit: boolean; bytes: number } | undefined;
 let _lastPlaybackMetric: PlaybackMetricEvent | undefined;
 
-// ─── Listener sets ──────────────────────────────────────────────────
 
 const _stateListeners = new Set<Listener>();
 const _positionListeners = new Set<Listener>();
@@ -84,19 +81,53 @@ const _adStateListeners = new Set<Listener>();
 const _cacheEventListeners = new Set<Listener>();
 const _playbackMetricListeners = new Set<Listener>();
 const _castStateListeners = new Set<Listener>();
+const _readyListeners = new Set<Listener>();
 
-// ─── Notification helper ────────────────────────────────────────────
 
-function notifySet(set: Set<Listener>) {
+/**
+ * Deferred notifier for mutation paths (setPlaybackState, setMediaPosition, etc.)
+ *
+ * Schedules listener callbacks via queueMicrotask so they always fire after
+ * the current JS task — including after React finishes the render that
+ * registered new useSyncExternalStore subscriptions.
+ *
+ * Without this deferral, a native state transition that fires during React's
+ * render phase (e.g. because actions.load() is called in a render body)
+ * notifies an empty listener set and the update is permanently lost, leaving
+ * hooks stuck at their initial `idle` state even though the engine is active.
+ *
+ * A snapshot of the listener set is captured before the microtask runs so
+ * that listeners added or removed synchronously after the mutation are handled
+ * correctly.
+ */
+function notifySet(set: Set<Listener>): void {
+  const listeners = Array.from(set);
+  queueMicrotask(() => {
+    listeners.forEach((cb) => cb());
+  });
+}
+
+/**
+ * Synchronous notifier used only by reset().
+ *
+ * reset() must notify subscribers synchronously before clearing the listener
+ * sets (which happens immediately after in the same call). Using the deferred
+ * notifySet here would mean listeners are called after they've been removed,
+ * which works (the snapshot is captured before clear), but is harder to reason
+ * about. Keeping reset() synchronous preserves the existing teardown contract.
+ */
+function notifySetSync(set: Set<Listener>): void {
   set.forEach((cb) => cb());
 }
 
-// ─── Public store API ───────────────────────────────────────────────
 // Hooks read snapshots and subscribe here.
 // Aviation.ts mutates state here.
 
 export const store = {
-  // ─── Snapshot readers (hooks read these) ─────────────────────────
+
+  get isReady(): boolean {
+    return _isReady;
+  },
 
   get playbackState(): PlaybackState {
     return _playbackState;
@@ -140,7 +171,13 @@ export const store = {
     return _castStateSnapshot;
   },
 
-  // ─── Subscribe (hooks use these) ────────────────────────────────
+
+  subscribeReady(cb: Listener): () => void {
+    _readyListeners.add(cb);
+    return () => {
+      _readyListeners.delete(cb);
+    };
+  },
 
   subscribeState(cb: Listener): () => void {
     _stateListeners.add(cb);
@@ -197,9 +234,15 @@ export const store = {
     };
   },
 
-  // ─── Mutators (Aviation.ts calls these) ─────────────────────────
+
+  setReady(): void {
+    log.verbose('store', 'aviation ready');
+    _isReady = true;
+    notifySet(_readyListeners);
+  },
 
   setPlaybackState(state: PlaybackState): void {
+    if (_playbackState === state) return; // deduplicate — no-op on same-value transitions
     log.verbose('store', 'playback state', { state });
     _playbackState = state;
     if (state !== 'error') {
@@ -209,6 +252,18 @@ export const store = {
   },
 
   setMediaPosition(position: MediaPosition): void {
+    // Skip notification if position hasn't meaningfully changed.
+    // The native timer fires even when paused/buffering; deduplicating here
+    // prevents spurious re-renders in those states.
+    const prev = _mediaPosition;
+    if (
+      prev.currentMs === position.currentMs &&
+      prev.durationMs === position.durationMs &&
+      prev.isLive === position.isLive &&
+      prev.isAtLiveEdge === position.isAtLiveEdge
+    ) {
+      return;
+    }
     _mediaPosition = position;
     notifySet(_positionListeners);
   },
@@ -289,11 +344,11 @@ export const store = {
     notifySet(_castStateListeners);
   },
 
-  // ─── Reset (called by Aviation.teardown()) ──────────────────────
 
   reset(): void {
     log.verbose('store', 'store reset');
     // Reset all snapshot values
+    _isReady = false;
     _playbackState = 'idle';
     _mediaPosition = { ...IDLE_POSITION };
     _currentItem = undefined;
@@ -310,18 +365,22 @@ export const store = {
     _lastCacheEvent = undefined;
     _lastPlaybackMetric = undefined;
 
-    // Notify all subscribers of the reset so hooks re-render to idle
-    notifySet(_stateListeners);
-    notifySet(_positionListeners);
-    notifySet(_currentItemListeners);
-    notifySet(_errorListeners);
-    notifySet(_queueListeners);
-    notifySet(_adStateListeners);
-    notifySet(_cacheEventListeners);
-    notifySet(_playbackMetricListeners);
-    notifySet(_castStateListeners);
+    // Notify all subscribers of the reset so hooks re-render to idle.
+    // Use the synchronous variant: reset() clears listener sets immediately
+    // after this block, so notifications must fire before that happens.
+    notifySetSync(_readyListeners);
+    notifySetSync(_stateListeners);
+    notifySetSync(_positionListeners);
+    notifySetSync(_currentItemListeners);
+    notifySetSync(_errorListeners);
+    notifySetSync(_queueListeners);
+    notifySetSync(_adStateListeners);
+    notifySetSync(_cacheEventListeners);
+    notifySetSync(_playbackMetricListeners);
+    notifySetSync(_castStateListeners);
 
     // Clear all listener sets
+    _readyListeners.clear();
     _stateListeners.clear();
     _positionListeners.clear();
     _currentItemListeners.clear();

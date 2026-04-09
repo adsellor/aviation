@@ -1,0 +1,40 @@
+{
+  "name": "@react-native-aviation/video",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "version": "0.3.0",
+  "description": "Video rendering plugin for Aviation — VideoView, AirPlayButton, PiP, fullscreen",
+  "main": "./src/index.ts",
+  "source": "./src/index.ts",
+  "types": "./src/index.ts",
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "react-native",
+    "video",
+    "aviation",
+    "media-player",
+    "video-view",
+    "picture-in-picture",
+    "airplay"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/adsellor/react-native-aviation.git",
+    "directory": "packages/video"
+  },
+  "author": "adsellor <zaven@duck.com> (https://github.com/adsellor)",
+  "license": "MIT",
+  "peerDependencies": {
+    "@react-native-aviation/core": ">=0.3.0",
+    "react": ">= 18.2.0",
+    "react-native": ">= 0.76.0",
+    "react-native-nitro-modules": ">=0.33.9"
+  }
+}

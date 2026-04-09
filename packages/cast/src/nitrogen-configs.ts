@@ -9,6 +9,7 @@ export const CastButtonConfig = {
   directEventTypes: {},
   validAttributes: {
     tintColor: true,
+    alwaysVisible: true,
     hybridRef: true,
   },
 };

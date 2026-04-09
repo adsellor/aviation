@@ -11,6 +11,7 @@ import androidx.mediarouter.app.MediaRouteButton
 import com.facebook.proguard.annotations.DoNotStrip
 import com.google.android.gms.cast.framework.CastButtonFactory
 import com.margelo.nitro.aviation.ContextHolder
+import com.margelo.nitro.views.RecyclableView
 
 /**
  * HybridCastButton — Nitro HybridView wrapping MediaRouteButton for Google Cast device picker.
@@ -20,7 +21,7 @@ import com.margelo.nitro.aviation.ContextHolder
  */
 @DoNotStrip
 @Keep
-class HybridCastButton(context: Context? = null) : HybridCastButtonSpec() {
+class HybridCastButton(context: Context? = null) : HybridCastButtonSpec(), RecyclableView {
 
     private val viewContext: Context = context
         ?: ContextHolder.appContext
@@ -47,4 +48,30 @@ class HybridCastButton(context: Context? = null) : HybridCastButtonSpec() {
                 }
             }
         }
+
+    override var alwaysVisible: Boolean = true
+        set(value) {
+            field = value
+            mediaRouteButton.post {
+                if (value) {
+                    // Override MediaRouteButton's default hide-when-no-routes behavior.
+                    // Visibility is forced to VISIBLE so developers and users always see
+                    // the Cast icon. Tapping while no devices are available shows the
+                    // system "no devices found" dialog.
+                    mediaRouteButton.visibility = android.view.View.VISIBLE
+                }
+                // When alwaysVisible = false, MediaRouteButton manages its own visibility.
+            }
+        }
+
+    override fun prepareForRecycle() {
+        tintColor = ""
+        alwaysVisible = true
+        mediaRouteButton.post {
+            // Drop any tint filter the previous instance applied and restore
+            // default visibility so the recycled button is a clean slate.
+            mediaRouteButton.drawable?.colorFilter = null
+            mediaRouteButton.visibility = View.VISIBLE
+        }
+    }
 }

@@ -74,6 +74,18 @@ export interface PlaybackEngine
   /** Tear down all native resources. Always sync. */
   release(): void;
 
+  // ─── Decoder Registration ──────────────────────────────────────
+
+  /**
+   * Activate the default platform decoder (AVPlayer on iOS, ExoPlayer on Android).
+   *
+   * Must be called before any playback operations. Core never creates a decoder
+   * itself — plugins call this during setup to inject the platform adapter.
+   *
+   * No-op if a decoder is already registered.
+   */
+  activateDefaultDecoder(): void;
+
   // ─── Playback State (sync reads) ────────────────────────────────
 
   /** Current domain-level playback state. */
@@ -225,8 +237,8 @@ export interface PlaybackEngine
    */
   clearCallbacks(): void;
 
-  /** Fires when the playback state changes. */
-  onStateChange(callback: (state: PlaybackState) => void): void;
+  /** Fires when the playback state changes. Returns an unsubscribe function. */
+  onStateChange(callback: (state: PlaybackState) => void): () => void;
 
   /** Fires on time/position updates (~250ms interval during playback). */
   onMediaPositionChange(callback: (position: MediaPosition) => void): void;

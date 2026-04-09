@@ -32,6 +32,34 @@ export type MediaType =
   | 'videoLive';
 
 /**
+ * VideoMediaType — Media types valid for VideoView.
+ *
+ * Only video types are accepted. Audio-only types ('audioOnDemand',
+ * 'audioLive') are not valid for a video rendering surface.
+ */
+export type VideoMediaType = 'videoOnDemand' | 'videoLive';
+
+/**
+ * VideoSource — Source configuration for VideoView.
+ *
+ * Passed as the `source` prop on `<VideoView>`. The view creates a
+ * MediaItem from this config and loads (or loads + plays, depending
+ * on `autoPlay`) on the attached engine.
+ */
+export interface VideoSource {
+  uri: string;
+  mediaType: VideoMediaType;
+  headers?: Record<string, string>;
+  drmType?: DrmType;
+  drmLicenseUri?: string;
+  drmHeaders?: Record<string, string>;
+  startPositionMs?: number;
+  title?: string;
+  artist?: string;
+  artworkUri?: string;
+}
+
+/**
  * ItemSource — How the current media item was loaded.
  *
  * Tracks the origin of the current item so consumers (UI, analytics)
@@ -161,7 +189,12 @@ export interface AudioSessionConfig {
 
 export interface MediaItemConfig {
   uri: string;
-  mediaType?: MediaType;
+  /**
+   * The type of media content. Required — omitting it causes undefined
+   * behavior: the engine may select the wrong decoder pipeline
+   * (audio-only vs video, live vs VOD buffering strategy).
+   */
+  mediaType: MediaType;
   mimeType?: string;
   title?: string;
   artist?: string;

@@ -1,3 +1,6 @@
+/// <reference types="bun-types" />
+import { describe, it, expect, afterEach } from 'bun:test';
+
 import { log, configureLogger, resetLogger } from '../logger';
 
 // Helper to create a mock logger with tracking

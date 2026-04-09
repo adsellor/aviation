@@ -3,7 +3,8 @@
   "private": true,
   "packageManager": "bun@1.3.9",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "example"
   ],
   "scripts": {
     "build": "turbo run build",
@@ -12,12 +13,18 @@
     "lint": "eslint \"**/*.{js,ts,tsx}\"",
     "test": "bun test",
     "clean": "turbo run clean",
-    "release": "release-it",
     "release:core": "cd packages/core && release-it",
+    "release:audio": "cd packages/audio && release-it",
+    "release:video": "cd packages/video && release-it",
     "release:cast": "cd packages/cast && release-it",
     "release:ima-ads": "cd packages/ima-ads && release-it",
-    "release:all": "npm run release:core && npm run release:cast && npm run release:ima-ads",
-    "release:dry": "release-it --dry-run",
+    "release:all": "npm run release:core && npm run release:audio && npm run release:video && npm run release:cast && npm run release:ima-ads",
+    "release:dry:core": "cd packages/core && release-it --dry-run",
+    "release:dry:audio": "cd packages/audio && release-it --dry-run",
+    "release:dry:video": "cd packages/video && release-it --dry-run",
+    "release:dry:cast": "cd packages/cast && release-it --dry-run",
+    "release:dry:ima-ads": "cd packages/ima-ads && release-it --dry-run",
+    "release:dry:all": "npm run release:dry:core && npm run release:dry:audio && npm run release:dry:video && npm run release:dry:cast && npm run release:dry:ima-ads",
     "knip": "knip",
     "format:swift": "swiftformat packages/core/ios/ packages/ima-ads/ios/ packages/cast/ios/",
     "format:c": "clang-format -i packages/core/cpp/core/*.c packages/core/cpp/core/*.h",
@@ -25,6 +32,7 @@
     "lint:c": "clang-format --dry-run -Werror packages/core/cpp/core/*.c packages/core/cpp/core/*.h"
   },
   "devDependencies": {
+    "@babel/runtime": "^7.28.6",
     "@commitlint/config-conventional": "^19.8.1",
     "@eslint/compat": "^1.3.2",
     "@eslint/eslintrc": "^3.3.1",
@@ -36,6 +44,7 @@
     "@testing-library/react-native": "^13.3.3",
     "@types/react": "^19.2.0",
     "@typescript-eslint/eslint-plugin": "^8.56.1",
+    "bun-types": "^1.3.14",
     "commitlint": "^19.8.1",
     "del-cli": "^6.0.0",
     "eslint": "^9.35.0",
@@ -48,12 +57,12 @@
     "eslint-plugin-react-native": "^5.0.0",
     "knip": "^5.86.0",
     "lefthook": "^2.0.3",
-    "nitrogen": "^0.33.9",
+    "nitrogen": "0.33.9",
     "prettier": "^2.8.8",
     "react": "19.2.3",
     "react-native": "0.84.0",
     "react-native-builder-bob": "^0.40.13",
-    "react-native-nitro-modules": "^0.33.9",
+    "react-native-nitro-modules": "0.33.9",
     "react-test-renderer": "19.2.3",
     "release-it": "^19.0.4",
     "turbo": "^2.5.6",
@@ -70,24 +79,5 @@
     "extends": [
       "@commitlint/config-conventional"
     ]
-  },
-  "release-it": {
-    "git": {
-      "commitMessage": "chore: release ${version}",
-      "tagName": "v${version}"
-    },
-    "npm": {
-      "publish": true
-    },
-    "github": {
-      "release": true
-    },
-    "plugins": {
-      "@release-it/conventional-changelog": {
-        "preset": {
-          "name": "angular"
-        }
-      }
-    }
   }
 }

@@ -39,7 +39,8 @@ class HybridPlaybackEngineFactory: HybridPlaybackEngineFactorySpec {
         // Populate the ObjC registry for cross-package access (e.g., IMA ads plugin).
         // The registry uses pure ObjC types so plugin packages can import it
         // without needing to import the Aviation C++ module.
-        AviationEngineRegistry.avPlayer = engine.underlyingPlayer
+        // Note: AviationEngineRegistry.avPlayer is set when a decoder is
+        // registered via activateDefaultDecoder() / registerDecoder(), not here.
         AviationEngineRegistry.contentPauseBlock = { [weak engine] in
             engine?.contentPauseRequested()
         }
@@ -90,6 +91,18 @@ class HybridPlaybackEngineFactory: HybridPlaybackEngineFactorySpec {
                 adIndexInBreak: adIndexInBreak, adTotalAdsInBreak: adTotalAdsInBreak,
                 isSkippable: isSkippable, skipOffsetMs: skipOffsetMs, errorMessage: errorMessage
             )
+        }
+
+        // State change subscription for cross-module access.
+        // IMA uses this to hook into 'ready' state without needing to import
+        // HybridPlaybackEngine (which is internal to the Aviation Swift module).
+        // The state integer maps to PlaybackState: 0=idle, 2=ready, 3=playing, etc.
+        AviationEngineRegistry.stateChangeSubscribeBlock = { [weak engine] callback in
+            guard let engine else { return nil }
+            let unsub = try? engine.onStateChange { state in
+                callback(state.rawValue)
+            }
+            return unsub
         }
 
         #if DEBUG
