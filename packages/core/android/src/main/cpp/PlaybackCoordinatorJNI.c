@@ -409,11 +409,11 @@ Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeSkipPrevious
 
 JNIEXPORT jint JNICALL
 Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeSkipToIndex(
-    JNIEnv* env, jclass clazz, jlong ptr, jint index) {
+    JNIEnv* env, jclass clazz, jlong ptr, jint index, jboolean autoPlay) {
     (void)env; (void)clazz;
     AviationCoordinator* coord = toCoordinator(ptr);
     if (!coord) return -1;
-    return (jint)aviation_coordinator_skip_to_index(coord, (int)index);
+    return (jint)aviation_coordinator_skip_to_index_ex(coord, (int)index, autoPlay == JNI_TRUE);
 }
 
 JNIEXPORT jint JNICALL

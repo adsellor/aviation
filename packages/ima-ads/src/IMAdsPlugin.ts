@@ -1,15 +1,15 @@
 import type { AdsConfig, MediaPlugin } from '@react-native-aviation/core';
 import { enableIMAds, disableIMAds } from './IMAds';
 
-/** Plugin-shaped wrapper around `enableIMAds` for use in `Aviation.setup({ plugins })`. */
+/** Player-scoped Google IMA plugin. */
 export function IMAdsPlugin(config: AdsConfig): MediaPlugin {
   return {
     name: 'ima-ads',
-    onSetup() {
-      enableIMAds(config);
+    setup({ player }) {
+      enableIMAds(player, config);
     },
-    onTeardown() {
-      disableIMAds();
+    teardown({ player }) {
+      disableIMAds(player);
     },
   };
 }

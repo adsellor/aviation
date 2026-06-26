@@ -1,0 +1,907 @@
+/// <reference types="bun-types" />
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test';
+import React from 'react';
+
+(globalThis as any).__DEV__ = false;
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+const TestRenderer = require('react-test-renderer') as any;
+const { act } = TestRenderer;
+
+type TestEngine = {
+  engineId: string;
+  state: string;
+  queueIndex: number;
+  queueCount: number;
+  repeatMode: string;
+  shuffleEnabled: boolean;
+  queueItems: any[];
+  currentItem: any;
+  mediaPosition: { currentMs: number };
+  playCalls: number;
+  pauseCalls: number;
+  callbacks: {
+    state?: (state: string) => void;
+    queueEnd?: () => void;
+    queueChange?: () => void;
+    playbackEnded?: () => void;
+    remote?: (event: {
+      command: string;
+      positionMs?: number;
+      intervalMs?: number;
+    }) => void;
+  };
+  setAudioSession: ReturnType<typeof mock>;
+  setEnabledCommands: ReturnType<typeof mock>;
+  setCompactCommands: ReturnType<typeof mock>;
+  setSkipIntervalMs: ReturnType<typeof mock>;
+  clearCallbacks: ReturnType<typeof mock>;
+  onStateChange: ReturnType<typeof mock>;
+  onMediaPositionChange: ReturnType<typeof mock>;
+  onCurrentItemChange: ReturnType<typeof mock>;
+  onPlaybackMetric: ReturnType<typeof mock>;
+  onError: ReturnType<typeof mock>;
+  onPlaybackEnded: ReturnType<typeof mock>;
+  onQueueEnd: ReturnType<typeof mock>;
+  onQueueChange: ReturnType<typeof mock>;
+  onRemoteCommand: ReturnType<typeof mock>;
+  overrideRemoteCommand: ReturnType<typeof mock>;
+  clearRemoteCommandOverride: ReturnType<typeof mock>;
+  setQueue: ReturnType<typeof mock>;
+  skipToIndex: ReturnType<typeof mock>;
+  pause: ReturnType<typeof mock>;
+  play: ReturnType<typeof mock>;
+  stop: ReturnType<typeof mock>;
+  seekTo: ReturnType<typeof mock>;
+  skipToNext: ReturnType<typeof mock>;
+  skipToPrevious: ReturnType<typeof mock>;
+  load: ReturnType<typeof mock>;
+  loadAndPlay: ReturnType<typeof mock>;
+  release: ReturnType<typeof mock>;
+};
+
+type TestSession = {
+  activate: ReturnType<typeof mock>;
+  deactivate: ReturnType<typeof mock>;
+  onRouteChange: ReturnType<typeof mock>;
+};
+
+let createdEngines: TestEngine[] = [];
+let createdSessions: TestSession[] = [];
+let aviations: Array<{ dispose: () => Promise<void> }> = [];
+let skipToIndexImpl: (
+  engine: TestEngine,
+  index: number,
+  autoPlay: boolean
+) => Promise<void>;
+let activateImpl: (session: TestSession) => Promise<void>;
+let deactivateImpl: (session: TestSession) => Promise<void>;
+
+function createEngine(): TestEngine {
+  const engineIndex = createdEngines.length + 1;
+  const engine = {
+    engineId: `engine-${engineIndex}`,
+    state: 'idle',
+    queueIndex: -1,
+    queueCount: 0,
+    repeatMode: 'off',
+    shuffleEnabled: false,
+    queueItems: [],
+    currentItem: undefined,
+    mediaPosition: { currentMs: 0 },
+    playCalls: 0,
+    pauseCalls: 0,
+    callbacks: {},
+    setAudioSession: mock(() => {}),
+    setEnabledCommands: mock(() => {}),
+    setCompactCommands: mock(() => {}),
+    setSkipIntervalMs: mock(() => {}),
+    clearCallbacks: mock(() => {}),
+    onStateChange: mock((callback: (state: string) => void) => {
+      engine.callbacks.state = callback;
+      return () => {
+        if (engine.callbacks.state === callback) {
+          engine.callbacks.state = undefined;
+        }
+      };
+    }),
+    onMediaPositionChange: mock(() => {}),
+    onCurrentItemChange: mock(() => {}),
+    onPlaybackMetric: mock(() => {}),
+    onError: mock(() => {}),
+    onPlaybackEnded: mock((callback: () => void) => {
+      engine.callbacks.playbackEnded = callback;
+    }),
+    onQueueEnd: mock((callback: () => void) => {
+      engine.callbacks.queueEnd = callback;
+    }),
+    onQueueChange: mock((callback: () => void) => {
+      engine.callbacks.queueChange = callback;
+    }),
+    onRemoteCommand: mock(
+      (
+        callback: (event: {
+          command: string;
+          positionMs?: number;
+          intervalMs?: number;
+        }) => void
+      ) => {
+        engine.callbacks.remote = callback;
+      }
+    ),
+    overrideRemoteCommand: mock(() => {}),
+    clearRemoteCommandOverride: mock(() => {}),
+    setQueue: mock((items: any[]) => {
+      engine.queueItems = items;
+      engine.queueCount = items.length;
+    }),
+    skipToIndex: mock((index: number, autoPlay: boolean) =>
+      skipToIndexImpl(engine, index, autoPlay)
+    ),
+    pause: mock(async () => {
+      engine.pauseCalls++;
+    }),
+    play: mock(async () => {
+      engine.playCalls++;
+    }),
+    stop: mock(async () => {}),
+    seekTo: mock(async () => {}),
+    skipToNext: mock(async () => {}),
+    skipToPrevious: mock(async () => {}),
+    load: mock(async (item: any) => {
+      engine.currentItem = item;
+    }),
+    loadAndPlay: mock(async (item: any) => {
+      engine.currentItem = item;
+      engine.playCalls++;
+    }),
+    release: mock(() => {}),
+  } as TestEngine;
+
+  createdEngines.push(engine);
+  return engine;
+}
+
+function createSession(): TestSession {
+  const session = {
+    activate: mock(() => activateImpl(session)),
+    deactivate: mock(() => deactivateImpl(session)),
+    onRouteChange: mock(() => {}),
+  } as TestSession;
+
+  createdSessions.push(session);
+  return session;
+}
+
+function createAdsController() {
+  const callbacks: {
+    adBreakStarted?: (info: {
+      breakIndex: number;
+      breakTimeMs: number;
+      totalAdsInBreak: number;
+    }) => void;
+  } = {};
+
+  return {
+    callbacks,
+    release: mock(() => {}),
+    configure: mock(() => {}),
+    requestAd: mock(async () => {}),
+    setAdTagUrl: mock(() => {}),
+    addCuePoint: mock(() => {}),
+    removeCuePoint: mock(() => {}),
+    clearCuePoints: mock(() => {}),
+    skipAd: mock(() => {}),
+    pauseAd: mock(() => {}),
+    resumeAd: mock(() => {}),
+    onAdBreakStarted: mock((callback: typeof callbacks.adBreakStarted) => {
+      callbacks.adBreakStarted = callback;
+    }),
+    onAdBreakEnded: mock(() => {}),
+    onAdStarted: mock(() => {}),
+    onAdCompleted: mock(() => {}),
+    onAdProgress: mock(() => {}),
+    onAdSkipped: mock(() => {}),
+    onAdTapped: mock(() => {}),
+    onAdError: mock(() => {}),
+    onAllAdsCompleted: mock(() => {}),
+  };
+}
+
+function createCastController() {
+  const callbacks: {
+    sessionStarted?: () => void;
+  } = {};
+
+  return {
+    callbacks,
+    isConnected: false,
+    deviceName: 'Living Room',
+    currentPositionMs: 0,
+    loadMedia: mock(async () => {}),
+    loadQueue: mock(async () => {}),
+    seekTo: mock(() => {}),
+    onSessionStarted: mock((callback: () => void) => {
+      callbacks.sessionStarted = callback;
+    }),
+    onSessionEnded: mock(() => {}),
+    onDisconnected: mock(() => {}),
+    onQueueItemChanged: mock(() => {}),
+    release: mock(() => {}),
+  };
+}
+
+mock.module('react-native-nitro-modules', () => ({
+  NitroModules: {
+    createHybridObject: (name: string) => {
+      if (name === 'PlaybackEngineFactory') {
+        return {
+          create: () => createEngine(),
+        };
+      }
+      if (name === 'AudioSessionFactory') {
+        return {
+          create: () => createSession(),
+          createDefault: () => createSession(),
+        };
+      }
+      if (name === 'MediaItemFactory') {
+        return {
+          create: (config: { uri: string }) => ({
+            ...config,
+            dispose: mock(() => {}),
+          }),
+          fromUri: (uri: string) => ({
+            uri,
+            dispose: mock(() => {}),
+          }),
+        };
+      }
+      throw new Error(`Unexpected hybrid object: ${name}`);
+    },
+  },
+}));
+
+const { createAviation } = await import('../Aviation');
+const { AviationProvider } = await import('../AviationContext');
+const { useAviationReady } = await import('../hooks/useAviationReady');
+const { useAdState } = await import('../hooks/useAdState');
+const { useCastState } = await import('../hooks/useCastState');
+const { usePlayback } = await import('../hooks/usePlayback');
+const { usePlayer } = await import('../hooks/usePlayer');
+const { usePlayerActions } = await import('../hooks/usePlayerActions');
+const { useQueueState } = await import('../hooks/useQueueState');
+
+function createTestAviation() {
+  const aviation = createAviation();
+  aviations.push(aviation);
+  return aviation;
+}
+
+function engineAt(index: number): TestEngine {
+  const engine = createdEngines[index];
+  if (!engine) throw new Error(`Expected test engine at index ${index}`);
+  return engine;
+}
+
+function sessionAt(index: number): TestSession {
+  const session = createdSessions[index];
+  if (!session) throw new Error(`Expected test session at index ${index}`);
+  return session;
+}
+
+beforeEach(() => {
+  createdEngines = [];
+  createdSessions = [];
+  aviations = [];
+  skipToIndexImpl = async (engine, index) => {
+    engine.queueIndex = index;
+  };
+  activateImpl = async () => {};
+  deactivateImpl = async () => {};
+});
+
+afterEach(async () => {
+  await Promise.all(aviations.map((aviation) => aviation.dispose()));
+});
+
+describe('Aviation', () => {
+  it('creates independent players with separate engines and stores', async () => {
+    const aviation = createTestAviation();
+
+    const first = await aviation.createPlayer({ id: 'first' });
+    const second = await aviation.createPlayer({ id: 'second' });
+
+    expect(first.engine).toBe(engineAt(0) as any);
+    expect(second.engine).toBe(engineAt(1) as any);
+    expect(first.engine).not.toBe(second.engine);
+    expect(first.store).not.toBe(second.store);
+
+    const firstListener = mock(() => {});
+    const secondListener = mock(() => {});
+    first.store.subscribeState(firstListener);
+    second.store.subscribeState(secondListener);
+
+    engineAt(0).callbacks.state?.('playing');
+    await Promise.resolve();
+
+    expect(first.store.playbackState).toBe('playing');
+    expect(second.store.playbackState).toBe('idle');
+    expect(firstListener).toHaveBeenCalledTimes(1);
+    expect(secondListener).toHaveBeenCalledTimes(0);
+  });
+
+  it('rejects duplicate live player ids', async () => {
+    const aviation = createTestAviation();
+
+    await aviation.createPlayer({ id: 'main' });
+
+    await expect(aviation.createPlayer({ id: 'main' })).rejects.toThrow(
+      "Player 'main' already exists"
+    );
+  });
+
+  it('unregisters players disposed directly', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+
+    await player.dispose();
+
+    expect(aviation.getPlayer('main')).toBeUndefined();
+
+    const replacement = await aviation.createPlayer({ id: 'main' });
+    expect(replacement.engine).toBe(engineAt(1) as any);
+  });
+
+  it('removes a failed player and releases native resources', async () => {
+    const aviation = createTestAviation();
+    skipToIndexImpl = async () => {
+      throw new Error('load failed');
+    };
+
+    await expect(
+      aviation.createPlayer({
+        id: 'broken',
+        queue: {
+          items: [{ uri: 'broken.mp3', mediaType: 'audioOnDemand' }],
+          startIndex: 0,
+        },
+      })
+    ).rejects.toThrow('load failed');
+
+    expect(aviation.getPlayer('broken')).toBeUndefined();
+    expect(engineAt(0).release).toHaveBeenCalledTimes(1);
+    expect(sessionAt(0).deactivate).toHaveBeenCalledTimes(0);
+  });
+
+  it('tears down a plugin that throws during setup', async () => {
+    const aviation = createTestAviation();
+    const setupError = new Error('plugin failed');
+    const plugin = {
+      name: 'failing-plugin',
+      setup: mock(() => {
+        throw setupError;
+      }),
+      teardown: mock(() => {}),
+    };
+
+    await expect(
+      aviation.createPlayer({ id: 'main', plugins: [plugin] })
+    ).rejects.toThrow('plugin failed');
+
+    expect(plugin.setup).toHaveBeenCalledTimes(1);
+    const setupCalls = plugin.setup.mock.calls as unknown as Array<[any]>;
+    expect(setupCalls[0]?.[0].player.id).toBe('main');
+    expect(plugin.teardown).toHaveBeenCalledTimes(1);
+    expect(engineAt(0).release).toHaveBeenCalledTimes(1);
+  });
+
+  it('disposes all registered players', async () => {
+    const aviation = createTestAviation();
+
+    await aviation.createPlayer({ id: 'one' });
+    await aviation.createPlayer({ id: 'two' });
+    await aviation.dispose();
+
+    expect(engineAt(0).release).toHaveBeenCalledTimes(1);
+    expect(engineAt(1).release).toHaveBeenCalledTimes(1);
+    expect(aviation.getPlayer('one')).toBeUndefined();
+    expect(aviation.getPlayer('two')).toBeUndefined();
+  });
+
+  it('tears down plugins before releasing the engine', async () => {
+    const aviation = createTestAviation();
+    const events: string[] = [];
+    const plugin = {
+      name: 'order-plugin',
+      setup: mock(() => {}),
+      teardown: mock(() => {
+        events.push(
+          engineAt(0).release.mock.calls.length === 0 ? 'before' : 'after'
+        );
+      }),
+    };
+
+    await aviation.createPlayer({ id: 'main', plugins: [plugin] });
+    await aviation.disposePlayer('main');
+
+    expect(events).toEqual(['before']);
+    expect(engineAt(0).release).toHaveBeenCalledTimes(1);
+  });
+
+  it('arbitrates audio focus inside the Aviation instance', async () => {
+    const aviation = createTestAviation();
+    const first = await aviation.createPlayer({ id: 'first' });
+    const second = await aviation.createPlayer({ id: 'second' });
+
+    await first.activateSession();
+
+    expect(sessionAt(0).activate).toHaveBeenCalledTimes(1);
+    expect(sessionAt(0).deactivate).toHaveBeenCalledTimes(0);
+
+    await second.activateSession();
+
+    expect(sessionAt(0).deactivate).toHaveBeenCalledTimes(1);
+    expect(sessionAt(1).activate).toHaveBeenCalledTimes(1);
+
+    await first.activateSession();
+
+    expect(sessionAt(1).deactivate).toHaveBeenCalledTimes(1);
+    expect(sessionAt(0).activate).toHaveBeenCalledTimes(2);
+  });
+
+  it('supports opt-in audio mixing without exposing handles to players', async () => {
+    const aviation = createAviation({ audioFocusPolicy: 'mixWithOthers' });
+    aviations.push(aviation);
+    const first = await aviation.createPlayer({ id: 'first' });
+    const second = await aviation.createPlayer({ id: 'second' });
+
+    await first.activateSession();
+    await second.activateSession();
+
+    expect(sessionAt(0).activate).toHaveBeenCalledTimes(1);
+    expect(sessionAt(1).activate).toHaveBeenCalledTimes(1);
+    expect(sessionAt(0).deactivate).toHaveBeenCalledTimes(0);
+  });
+
+  it('keeps mixed audio active until the last active player releases', async () => {
+    const aviation = createAviation({ audioFocusPolicy: 'mixWithOthers' });
+    aviations.push(aviation);
+    const first = await aviation.createPlayer({ id: 'first' });
+    const second = await aviation.createPlayer({ id: 'second' });
+
+    await first.activateSession();
+    await second.activateSession();
+    await first.deactivateSession();
+
+    expect(sessionAt(0).deactivate).toHaveBeenCalledTimes(0);
+    expect(sessionAt(1).deactivate).toHaveBeenCalledTimes(0);
+
+    await second.deactivateSession();
+
+    expect(sessionAt(0).deactivate).toHaveBeenCalledTimes(1);
+    expect(sessionAt(1).deactivate).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('queue application', () => {
+  const items = [
+    { uri: 'https://example.com/a.mp3', mediaType: 'audioOnDemand' as const },
+    { uri: 'https://example.com/b.mp3', mediaType: 'audioOnDemand' as const },
+  ];
+
+  it('plays from index 0 when autoPlay is set without startIndex', async () => {
+    const aviation = createTestAviation();
+    await aviation.createPlayer({
+      queue: { items, autoPlay: true },
+    });
+
+    const engine = engineAt(0);
+    expect(engine.skipToIndex).toHaveBeenCalledWith(0, true);
+    expect(engine.pauseCalls).toBe(0);
+  });
+
+  it('plays from the given startIndex when autoPlay is set', async () => {
+    const aviation = createTestAviation();
+    await aviation.createPlayer({
+      queue: { items, startIndex: 1, autoPlay: true },
+    });
+
+    const engine = engineAt(0);
+    expect(engine.skipToIndex).toHaveBeenCalledWith(1, true);
+    expect(engine.pauseCalls).toBe(0);
+  });
+
+  it('does not position the queue when neither autoPlay nor startIndex is given', async () => {
+    const aviation = createTestAviation();
+    await aviation.createPlayer({
+      queue: { items },
+    });
+
+    const engine = engineAt(0);
+    expect(engine.setQueue).toHaveBeenCalledTimes(1);
+    expect(engine.skipToIndex).not.toHaveBeenCalled();
+    expect(engine.pauseCalls).toBe(0);
+  });
+
+  it('positions without playing via skipToIndex(autoPlay=false) — no pause dance', async () => {
+    let resolveSkip: (() => void) | undefined;
+    skipToIndexImpl = (engine, index) =>
+      new Promise<void>((resolve) => {
+        resolveSkip = () => {
+          engine.queueIndex = index;
+          resolve();
+        };
+      });
+
+    const aviation = createTestAviation();
+    const creation = aviation.createPlayer({
+      queue: { items, startIndex: 1 },
+    });
+
+    // The native primitive handles "position without playing" directly: it is
+    // asked with autoPlay=false and no pause() is issued.
+    const engine = engineAt(0);
+    expect(engine.skipToIndex).toHaveBeenCalledWith(1, false);
+    expect(engine.pauseCalls).toBe(0);
+    expect(resolveSkip).toBeDefined();
+
+    resolveSkip!();
+    await creation;
+    expect(engine.playCalls).toBe(0);
+  });
+});
+
+describe('playback ended events', () => {
+  it('delivers playbackEnded to player subscribers and ignores stale callbacks after disposal', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    const engine = engineAt(0);
+
+    let endedCount = 0;
+    player.onPlaybackEnded(() => {
+      endedCount++;
+    });
+
+    engine.callbacks.playbackEnded?.();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(endedCount).toBe(1);
+
+    const staleCallback = engine.callbacks.playbackEnded!;
+    await player.dispose();
+    staleCallback();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(endedCount).toBe(1);
+  });
+
+  it('stops delivering after unsubscribe', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    const engine = engineAt(0);
+
+    let endedCount = 0;
+    const unsubscribe = player.onPlaybackEnded(() => {
+      endedCount++;
+    });
+    unsubscribe();
+
+    engine.callbacks.playbackEnded?.();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(endedCount).toBe(0);
+  });
+});
+
+describe('player plugins', () => {
+  it('reports installed plugins via hasPlugin', async () => {
+    const aviation = createTestAviation();
+    const plugin = {
+      name: 'video',
+      setup: mock(() => {}),
+      teardown: mock(() => {}),
+    };
+    const player = await aviation.createPlayer({ plugins: [plugin] });
+
+    expect(player.hasPlugin('video')).toBe(true);
+    expect(player.hasPlugin('cast')).toBe(false);
+
+    await player.dispose();
+    expect(player.hasPlugin('video')).toBe(false);
+  });
+
+  it('exposes earlier plugins to later plugin setup via hasPlugin', async () => {
+    const aviation = createTestAviation();
+    const observed: boolean[] = [];
+    const audio = {
+      name: 'audio',
+      setup: mock(() => {}),
+      teardown: mock(() => {}),
+    };
+    const probe = {
+      name: 'probe',
+      setup: mock(
+        ({ player }: { player: { hasPlugin(n: string): boolean } }) => {
+          observed.push(player.hasPlugin('audio'), player.hasPlugin('probe'));
+        }
+      ),
+      teardown: mock(() => {}),
+    };
+
+    await aviation.createPlayer({ plugins: [audio, probe] });
+    expect(observed).toEqual([true, true]);
+  });
+});
+
+describe('player-scoped controller registries', () => {
+  it('clears ad state and ignores stale ad callbacks after clearing the controller', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    let latestIsPlayingAd: boolean | undefined;
+    let renderer: any;
+
+    function Probe() {
+      latestIsPlayingAd = useAdState(player).isPlayingAd;
+      return null;
+    }
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Probe));
+    });
+
+    const controller = createAdsController();
+    player.setAdsController(controller as any);
+    const staleAdBreakStartedCallback = controller.callbacks.adBreakStarted!;
+
+    await act(async () => {
+      staleAdBreakStartedCallback({
+        breakIndex: 0,
+        breakTimeMs: 0,
+        totalAdsInBreak: 1,
+      });
+      await Promise.resolve();
+    });
+
+    expect(latestIsPlayingAd).toBe(true);
+
+    await act(async () => {
+      player.clearAdsController();
+      await Promise.resolve();
+    });
+
+    expect(latestIsPlayingAd).toBe(false);
+
+    await act(async () => {
+      staleAdBreakStartedCallback({
+        breakIndex: 0,
+        breakTimeMs: 0,
+        totalAdsInBreak: 1,
+      });
+      await Promise.resolve();
+    });
+
+    expect(latestIsPlayingAd).toBe(false);
+
+    await act(async () => {
+      renderer?.unmount();
+    });
+  });
+
+  it('clears cast state and ignores stale cast callbacks after clearing the controller', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    let latestIsConnected: boolean | undefined;
+    let renderer: any;
+
+    function Probe() {
+      latestIsConnected = useCastState(player).isConnected;
+      return null;
+    }
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Probe));
+    });
+
+    const controller = createCastController();
+    player.setCastController(controller as any);
+    const staleSessionStartedCallback = controller.callbacks.sessionStarted!;
+
+    await act(async () => {
+      staleSessionStartedCallback();
+      await Promise.resolve();
+    });
+
+    expect(latestIsConnected).toBe(true);
+
+    await act(async () => {
+      player.clearCastController();
+      await Promise.resolve();
+    });
+
+    expect(latestIsConnected).toBe(false);
+
+    await act(async () => {
+      staleSessionStartedCallback();
+      await Promise.resolve();
+    });
+
+    expect(latestIsConnected).toBe(false);
+
+    await act(async () => {
+      renderer?.unmount();
+    });
+  });
+});
+
+describe('player-scoped remote commands', () => {
+  it('routes remote commands to the owning player and ignores stale callbacks after disposal', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    const events: string[] = [];
+
+    const unsubscribe = player.onRemoteCommand('pause', (event) => {
+      events.push(event.command);
+    });
+    const staleRemoteCommandCallback = engineAt(0).callbacks.remote!;
+
+    staleRemoteCommandCallback({ command: 'pause' });
+    expect(events).toEqual(['pause']);
+
+    await aviation.disposePlayer('main');
+
+    staleRemoteCommandCallback({ command: 'pause' });
+    expect(events).toEqual(['pause']);
+
+    unsubscribe();
+  });
+
+  it('applies command overrides to the player engine', async () => {
+    const aviation = createTestAviation();
+    const handler = mock(() => {});
+    const player = await aviation.createPlayer({ id: 'main' });
+
+    player.overrideRemoteCommand('nextTrack', handler);
+
+    expect(engineAt(0).overrideRemoteCommand).toHaveBeenCalledWith('nextTrack');
+  });
+});
+
+describe('React hooks', () => {
+  it('uses the provider player for actions and combined player state', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    let actions: ReturnType<typeof usePlayerActions> | undefined;
+    let combined: ReturnType<typeof usePlayer> | undefined;
+    let renderer: any;
+
+    function Probe() {
+      actions = usePlayerActions();
+      combined = usePlayer();
+      return null;
+    }
+
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(
+          AviationProvider,
+          { player },
+          React.createElement(Probe)
+        )
+      );
+    });
+
+    await actions!.play();
+
+    expect(engineAt(0).playCalls).toBe(1);
+    expect(combined!.engine).toBe(engineAt(0) as any);
+
+    await act(async () => {
+      renderer?.unmount();
+    });
+  });
+
+  it('tracks readiness when a player is disposed', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    let isReady: boolean | undefined;
+    let renderer: any;
+
+    function Probe() {
+      isReady = useAviationReady(player);
+      return null;
+    }
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Probe));
+    });
+
+    expect(isReady).toBe(true);
+
+    await act(async () => {
+      await aviation.disposePlayer('main');
+    });
+
+    expect(isReady).toBe(false);
+
+    await act(async () => {
+      renderer?.unmount();
+    });
+  });
+
+  it('ignores native callbacks from an engine after player disposal', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    const staleStateCallback = engineAt(0).callbacks.state!;
+    let latestState: string | undefined;
+    let renderer: any;
+
+    function Probe() {
+      latestState = usePlayback(player).state;
+      return null;
+    }
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Probe));
+    });
+
+    await act(async () => {
+      staleStateCallback('playing');
+      await Promise.resolve();
+    });
+
+    expect(latestState).toBe('playing');
+
+    await act(async () => {
+      await aviation.disposePlayer('main');
+    });
+
+    expect(latestState).toBe('idle');
+
+    await act(async () => {
+      staleStateCallback('playing');
+      await Promise.resolve();
+    });
+
+    expect(latestState).toBe('idle');
+
+    await act(async () => {
+      renderer?.unmount();
+    });
+  });
+
+  it('refreshes queue items for the selected player only', async () => {
+    const aviation = createTestAviation();
+    const first = await aviation.createPlayer({ id: 'first' });
+    const second = await aviation.createPlayer({ id: 'second' });
+    engineAt(0).queueItems = [{ uri: 'one.mp3' }];
+    engineAt(0).queueCount = 1;
+    engineAt(1).queueItems = [{ uri: 'two.mp3' }];
+    engineAt(1).queueCount = 1;
+    let firstItems: any[] | undefined;
+    let secondItems: any[] | undefined;
+    let renderer: any;
+
+    function Probe() {
+      firstItems = useQueueState(first).items;
+      secondItems = useQueueState(second).items;
+      return null;
+    }
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Probe));
+    });
+
+    expect(firstItems?.[0]?.uri).toBe('one.mp3');
+    expect(secondItems?.[0]?.uri).toBe('two.mp3');
+
+    engineAt(0).queueItems = [{ uri: 'updated.mp3' }];
+    await act(async () => {
+      engineAt(0).callbacks.queueChange?.();
+      await Promise.resolve();
+    });
+
+    expect(firstItems?.[0]?.uri).toBe('updated.mp3');
+    expect(secondItems?.[0]?.uri).toBe('two.mp3');
+
+    await act(async () => {
+      renderer?.unmount();
+    });
+  });
+});

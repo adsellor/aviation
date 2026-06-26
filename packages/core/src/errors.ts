@@ -18,9 +18,6 @@ export type AviationErrorCode =
   | 'DRM_LICENSE_FAILED'
   | 'DRM_CERTIFICATE_FAILED'
   | 'DRM_KEY_EXPIRED'
-  | 'QUEUE_EMPTY'
-  | 'INDEX_OUT_OF_RANGE'
-  | 'NOT_INITIALIZED'
   | 'UNKNOWN';
 
 /**

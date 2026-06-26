@@ -10,6 +10,10 @@ private let kCacheDirName = "aviation_media_cache"
 private let kMetadataFileName = ".cache_metadata.json"
 private let kDefaultMaxSizeBytes: Int64 = 256 * 1024 * 1024 // 256MB
 private let kCacheScheme = "aviation-cache"
+/// Coalescing window for metadata persistence. Registrations arrive in bursts
+/// (one per cached segment/file); rewriting the full JSON on each is wasteful,
+/// so writes within this window collapse into a single save.
+private let kMetadataSaveDebounceSeconds: TimeInterval = 1.0
 
 // MARK: - CacheAdapter
 
@@ -18,7 +22,7 @@ private let kCacheScheme = "aviation-cache"
  *
  * Uses `AVAssetResourceLoaderDelegate` to intercept resource loading requests.
  * Media URLs are rewritten from their original scheme (https://) to a custom
- * scheme (`aviation-cache://`), which triggers the delegate. The delegate
+ * scheme (`aviation-cache-<scheme>://`), which triggers the delegate. The delegate
  * checks the disk cache first. On cache hit, data is served directly from disk.
  * On cache miss, the delegate fetches from the original URL via URLSession,
  * writes to disk, and forwards data to AVPlayer.
@@ -44,6 +48,10 @@ class CacheAdapter: NSObject {
     private let cacheDir: URL
     private var maxSizeBytes: Int64
     private let resourceLoaderQueue = DispatchQueue(label: "aviation.cache.resourceLoader")
+    /// Dedicated low-priority queue for metadata persistence. Kept separate from
+    /// `resourceLoaderQueue` so a debounced JSON write never sits ahead of an
+    /// AVPlayer resource request (which would add latency when loading an item).
+    private let metadataQueue = DispatchQueue(label: "aviation.cache.metadata", qos: .utility)
 
     /// Event bus pointer for emitting cache hit/miss events through the C event bus.
     private var eventBusPtr: OpaquePointer?
@@ -53,6 +61,9 @@ class CacheAdapter: NSObject {
 
     /// Track active URLSession tasks so they can be cancelled if the loading request is cancelled.
     private var activeTasks: [URLSessionDataTask] = []
+    /// Cache keys with an in-flight background full-fetch, to avoid launching
+    /// duplicate whole-file downloads for the same resource.
+    private var backgroundFetchKeys: Set<String> = []
     private let taskLock = NSLock()
 
     // MARK: - LRU Metadata
@@ -68,6 +79,8 @@ class CacheAdapter: NSObject {
     /// In-memory LRU metadata, persisted to disk periodically.
     private var metadata: [String: CacheEntry] = [:]
     private let metadataLock = NSLock()
+    /// Whether a coalesced metadata save is already pending. Guarded by `metadataLock`.
+    private var metadataSaveScheduled = false
 
     // MARK: - Init
 
@@ -94,7 +107,7 @@ class CacheAdapter: NSObject {
     /**
      * Create a cache-aware AVURLAsset for the given URL.
      *
-     * Rewrites the URL scheme to `aviation-cache://` so AVPlayer routes all
+     * Rewrites the URL scheme to `aviation-cache-<scheme>://` so AVPlayer routes all
      * resource loading requests through our delegate. The original scheme is
      * encoded in the URL for retrieval during loading.
      *
@@ -105,6 +118,9 @@ class CacheAdapter: NSObject {
      */
     func createCacheAwareAsset(url: URL, headers: [String: String]?) -> AVURLAsset {
         let cacheURL = rewriteURLToCacheScheme(url)
+        #if DEBUG
+            NSLog("%@ createCacheAwareAsset original=%@ rewritten=%@", kTag, url.absoluteString, cacheURL.absoluteString)
+        #endif
 
         // Store headers for this URL so we can use them during network requests
         let cacheKey = Self.cacheKey(for: url)
@@ -150,6 +166,10 @@ class CacheAdapter: NSObject {
         }
         activeTasks.removeAll()
         taskLock.unlock()
+
+        // Flush any coalesced metadata write so a pending save isn't lost.
+        saveMetadata()
+
         #if DEBUG
             if cancelled > 0 {
                 NSLog("%@ teardown — cancelled %d in-flight network tasks", kTag, cancelled)
@@ -192,43 +212,74 @@ class CacheAdapter: NSObject {
         return FileManager.default.fileExists(atPath: filePath.path)
     }
 
+    /// On-disk destination for a URL's cached content. Used by the preload
+    /// adapter to stream L1 downloads directly into the cache.
+    func cachedFileURL(for url: URL) -> URL {
+        cacheFilePath(for: Self.cacheKey(for: url))
+    }
+
+    /**
+     * Register a file that was written into the cache directory by an
+     * external producer (the preload adapter's L1 download). Without a
+     * metadata entry the file is invisible to size accounting and LRU
+     * eviction, and cache hits lose their content type.
+     */
+    func registerCachedFile(for url: URL, sizeBytes: Int64, mimeType: String?) {
+        let key = Self.cacheKey(for: url)
+
+        // clearCache() can race the preload's move+register — skip if the file is gone.
+        guard FileManager.default.fileExists(atPath: cacheFilePath(for: key).path) else { return }
+
+        let entry = CacheEntry(
+            key: key,
+            sizeBytes: sizeBytes,
+            lastAccessDate: Date(),
+            contentType: Self.utiFromMIME(mimeType) ?? Self.utiFromURL(url)
+        )
+
+        metadataLock.lock()
+        metadata[key] = entry
+        metadataLock.unlock()
+
+        evictIfNeeded()
+        scheduleSaveMetadata()
+    }
+
     // MARK: - URL Scheme Rewriting
 
     /// Headers stored per cache key for network requests.
     private var headersStore: [String: [String: String]] = [:]
 
-    /// Rewrite URL: `https://example.com/file.mp3` → `aviation-cache://https/example.com/file.mp3`
-    /// The original scheme is encoded as the first path component.
+    /// Rewrite URL: `https://example.com/file.mp3` → `aviation-cache-https://example.com/file.mp3`
+    ///
+    /// The original scheme is encoded into the CUSTOM SCHEME (as a suffix), and
+    /// the host/path are left untouched. Do NOT encode the scheme into the host
+    /// (e.g. `aviation-cache://https__example.com/...`): underscores make the
+    /// hostname invalid per RFC 3986, and iOS 17+/CFNetwork reject such URLs as
+    /// "unsupported URL" (NSURLError -1002) before the resource-loader delegate
+    /// is ever consulted — which breaks playback of any cached (audio) item.
     private func rewriteURLToCacheScheme(_ url: URL) -> URL {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return url
         }
         let originalScheme = components.scheme ?? "https"
-        // Store original scheme in the host field using a separator
-        // Format: aviation-cache://ORIGINAL_SCHEME__HOST/path
-        let originalHost = components.host ?? ""
-        components.scheme = kCacheScheme
-        components.host = "\(originalScheme)__\(originalHost)"
+        // Format: <kCacheScheme>-<ORIGINAL_SCHEME>://host/path
+        components.scheme = "\(kCacheScheme)-\(originalScheme)"
         return components.url ?? url
     }
 
     /// Restore the original URL from a cache-scheme URL.
-    /// `aviation-cache://https__example.com/file.mp3` → `https://example.com/file.mp3`
+    /// `aviation-cache-https://example.com/file.mp3` → `https://example.com/file.mp3`
     private func restoreOriginalURL(from cacheURL: URL) -> URL? {
+        let prefix = "\(kCacheScheme)-"
         guard var components = URLComponents(url: cacheURL, resolvingAgainstBaseURL: false),
-              components.scheme == kCacheScheme,
-              let host = components.host
+              let scheme = components.scheme,
+              scheme.hasPrefix(prefix)
         else {
             return nil
         }
 
-        // Split on "__" — scheme__host
-        guard let separatorRange = host.range(of: "__") else { return nil }
-        let originalScheme = String(host[host.startIndex ..< separatorRange.lowerBound])
-        let originalHost = String(host[separatorRange.upperBound...])
-
-        components.scheme = originalScheme
-        components.host = originalHost
+        components.scheme = String(scheme.dropFirst(prefix.count))
         return components.url
     }
 
@@ -273,38 +324,21 @@ class CacheAdapter: NSObject {
         let contentType = metadata[key]?.contentType
         metadataLock.unlock()
 
-        guard let data = try? Data(contentsOf: filePath) else { return nil }
+        // Mapped, not copied: many small range windows are served per playback.
+        guard let data = try? Data(contentsOf: filePath, options: .mappedIfSafe) else { return nil }
         return CachedContent(data: data, contentType: contentType)
     }
 
     /// Write data to cache for the given URL.
     /// - Parameter mimeType: The MIME type from the HTTP response, converted to UTI for storage.
     private func writeToCache(data: Data, for url: URL, mimeType: String?) {
-        let key = Self.cacheKey(for: url)
-        let filePath = cacheFilePath(for: key)
+        let filePath = cacheFilePath(for: Self.cacheKey(for: url))
 
         do {
             try data.write(to: filePath)
-
-            // Convert MIME type to UTI for AVAssetResourceLoadingContentInformationRequest
-            let uti = Self.utiFromMIME(mimeType) ?? Self.utiFromURL(url)
-
-            let entry = CacheEntry(
-                key: key,
-                sizeBytes: Int64(data.count),
-                lastAccessDate: Date(),
-                contentType: uti
-            )
-
-            metadataLock.lock()
-            metadata[key] = entry
-            metadataLock.unlock()
-
-            // Evict if over limit
-            evictIfNeeded()
-
-            // Persist metadata periodically (every write for safety)
-            saveMetadata()
+            // The metadata tail (entry, LRU accounting, persistence) is identical
+            // to registering an externally-produced file, so delegate to it.
+            registerCachedFile(for: url, sizeBytes: Int64(data.count), mimeType: mimeType)
         } catch {
             NSLog("%@ failed to write cache: %@", kTag, error.localizedDescription)
         }
@@ -355,12 +389,32 @@ class CacheAdapter: NSObject {
 
     private func saveMetadata() {
         metadataLock.lock()
+        metadataSaveScheduled = false
         let entries = Array(metadata.values)
         metadataLock.unlock()
 
         let metadataFile = cacheDir.appendingPathComponent(kMetadataFileName)
         if let data = try? JSONEncoder().encode(entries) {
             try? data.write(to: metadataFile)
+        }
+    }
+
+    /// Coalesce bursty metadata writes into a single deferred save. Multiple
+    /// calls within `kMetadataSaveDebounceSeconds` collapse into one write on
+    /// the resource-loader queue. Use for high-frequency registrations;
+    /// infrequent, must-persist operations (clear, teardown) call
+    /// `saveMetadata()` directly.
+    private func scheduleSaveMetadata() {
+        metadataLock.lock()
+        if metadataSaveScheduled {
+            metadataLock.unlock()
+            return
+        }
+        metadataSaveScheduled = true
+        metadataLock.unlock()
+
+        metadataQueue.asyncAfter(deadline: .now() + kMetadataSaveDebounceSeconds) { [weak self] in
+            self?.saveMetadata()
         }
     }
 
@@ -375,22 +429,51 @@ class CacheAdapter: NSObject {
         var request = URLRequest(url: url)
         headers?.forEach { request.setValue($1, forHTTPHeaderField: $0) }
 
-        // Only add Range header for pure data requests (no content info probe).
-        // When AVPlayer probes for content info, we need the full response headers
-        // (especially Content-Length for the total file size). Sending a Range
-        // request would return 206 with a partial Content-Length, causing AVPlayer
-        // to think the file is tiny and fail with -12860.
-        let isDataOnlyRequest = loadingRequest.contentInformationRequest == nil
-        if isDataOnlyRequest,
-           loadingRequest.dataRequest?.requestsAllDataToEndOfResource == false,
-           let dataRequest = loadingRequest.dataRequest
-        {
-            let start = dataRequest.requestedOffset
-            let length = Int64(dataRequest.requestedLength)
+        // Range strategy:
+        //
+        // Content-info probes MUST be answered fast. AVPlayer gives a custom-
+        // scheme probe only a few seconds before failing the item with
+        // "unsupported URL" (-1002), so downloading the whole file to answer
+        // the probe breaks any item whose fetch outlives that window. A tiny
+        // ranged request returns a 206 whose Content-Range carries the total
+        // size ("bytes 0-1/12345678"), which is all the probe needs.
+        //
+        // Data requests use the exact requested window; open-ended for
+        // requests-to-end so playback can start at nonzero offsets.
+        let isContentInfoProbe = loadingRequest.contentInformationRequest != nil
+        if isContentInfoProbe {
+            let start = loadingRequest.dataRequest?.requestedOffset ?? 0
+            let length = Int64(max(loadingRequest.dataRequest?.requestedLength ?? 2, 2))
             request.setValue("bytes=\(start)-\(start + length - 1)", forHTTPHeaderField: "Range")
+        } else if let dataRequest = loadingRequest.dataRequest {
+            let start = dataRequest.requestedOffset
+            if dataRequest.requestsAllDataToEndOfResource {
+                if start > 0 {
+                    request.setValue("bytes=\(start)-", forHTTPHeaderField: "Range")
+                }
+            } else {
+                let length = Int64(dataRequest.requestedLength)
+                request.setValue("bytes=\(start)-\(start + length - 1)", forHTTPHeaderField: "Range")
+            }
         }
 
+        // Playback that starts at a nonzero offset (seek/resume) issues ranged
+        // data requests that return 206 bodies — those are never written to the
+        // cache, so the item would re-fetch from network on every play. Kick off
+        // a one-shot background download of the whole file to populate the cache.
+        // The offset-0/to-end request that drives normal sequential playback
+        // returns a 200 and caches directly, so it's excluded; content-info
+        // probes are excluded too (the real data request follows).
+        if !isContentInfoProbe,
+           let dataRequest = loadingRequest.dataRequest,
+           !(dataRequest.requestedOffset == 0 && dataRequest.requestsAllDataToEndOfResource)
+        {
+            startBackgroundFullFetchIfNeeded(url: url, headers: headers)
+        }
+
+        var taskRef: URLSessionDataTask?
         let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            if let taskRef { self?.removeActiveTask(taskRef) }
             guard !loadingRequest.isCancelled else { return }
 
             if let error {
@@ -429,25 +512,98 @@ class CacheAdapter: NSObject {
                     if let total = Int64(totalStr) {
                         contentInfoRequest.contentLength = total
                     }
-                } else if let contentLength = httpResponse.value(forHTTPHeaderField: "Content-Length"),
+                } else if httpResponse.statusCode == 200,
+                          let contentLength = httpResponse.value(forHTTPHeaderField: "Content-Length"),
                           let length = Int64(contentLength)
                 {
+                    // Content-Length is the full size only on a 200; on a 206
+                    // probe it's the partial body (2 bytes) — leave unset then.
                     contentInfoRequest.contentLength = length
                 }
                 contentInfoRequest.isByteRangeAccessSupported = true
             }
 
-            // Fill data
-            loadingRequest.dataRequest?.respond(with: data)
+            // A 200 means the server sent the entire resource regardless of any
+            // Range header we set. Cache it, and slice the body to the requested
+            // window so the bytes we respond with sit at the offset AVPlayer
+            // asked for. A 206 body already matches the requested range.
+            var body = data
+            if httpResponse.statusCode == 200 {
+                self?.writeToCache(data: data, for: url, mimeType: httpResponse.mimeType)
 
-            // Cache the response (only for complete, non-range responses)
-            if let self, httpResponse.statusCode == 200 {
-                self.writeToCache(data: data, for: url, mimeType: httpResponse.mimeType)
+                if let dataRequest = loadingRequest.dataRequest {
+                    let start = Int(dataRequest.requestedOffset)
+                    if start >= data.count {
+                        body = Data()
+                    } else {
+                        let end = dataRequest.requestsAllDataToEndOfResource
+                            ? data.count
+                            : min(start + dataRequest.requestedLength, data.count)
+                        body = data.subdata(in: start ..< end)
+                    }
+                }
+            }
+
+            if !body.isEmpty {
+                loadingRequest.dataRequest?.respond(with: body)
             }
 
             loadingRequest.finishLoading()
         }
 
+        taskRef = task
+        taskLock.lock()
+        activeTasks.append(task)
+        taskLock.unlock()
+
+        task.resume()
+    }
+
+    /// Remove a finished task from the active set. Called from each task's
+    /// completion handler so the array doesn't grow unbounded across a session.
+    private func removeActiveTask(_ task: URLSessionDataTask) {
+        taskLock.lock()
+        activeTasks.removeAll { $0 === task }
+        taskLock.unlock()
+    }
+
+    /// One-shot background download of the entire resource so a playback that
+    /// started at a nonzero offset still populates the cache. Deduplicated per
+    /// cache key and skipped if the file is already on disk.
+    private func startBackgroundFullFetchIfNeeded(url: URL, headers: [String: String]?) {
+        let key = Self.cacheKey(for: url)
+        guard !FileManager.default.fileExists(atPath: cacheFilePath(for: key).path) else { return }
+
+        taskLock.lock()
+        if backgroundFetchKeys.contains(key) {
+            taskLock.unlock()
+            return
+        }
+        backgroundFetchKeys.insert(key)
+        taskLock.unlock()
+
+        // No Range header → the server returns the full 200 body.
+        var request = URLRequest(url: url)
+        headers?.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+
+        var taskRef: URLSessionDataTask?
+        let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            guard let self else { return }
+            if let taskRef { self.removeActiveTask(taskRef) }
+            self.taskLock.lock()
+            self.backgroundFetchKeys.remove(key)
+            self.taskLock.unlock()
+
+            guard error == nil,
+                  let data,
+                  let httpResponse = response as? HTTPURLResponse,
+                  httpResponse.statusCode == 200
+            else { return }
+
+            self.writeToCache(data: data, for: url, mimeType: httpResponse.mimeType)
+        }
+
+        taskRef = task
         taskLock.lock()
         activeTasks.append(task)
         taskLock.unlock()
@@ -463,11 +619,17 @@ extension CacheAdapter: AVAssetResourceLoaderDelegate {
         _: AVAssetResourceLoader,
         shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
     ) -> Bool {
-        guard let requestURL = loadingRequest.request.url,
-              let originalURL = restoreOriginalURL(from: requestURL)
-        else {
+        guard let requestURL = loadingRequest.request.url else {
+            NSLog("%@ resourceLoader called with nil request URL", kTag)
             return false
         }
+        guard let originalURL = restoreOriginalURL(from: requestURL) else {
+            NSLog("%@ resourceLoader could not restore original URL", kTag)
+            return false
+        }
+        #if DEBUG
+            NSLog("%@ resourceLoader request=%@ restored=%@", kTag, requestURL.absoluteString, originalURL.absoluteString)
+        #endif
 
         // Check disk cache first
         if let cached = cachedContent(for: originalURL) {

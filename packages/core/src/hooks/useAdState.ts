@@ -1,6 +1,7 @@
 import { useSyncExternalStore, useRef } from 'react';
-import { store } from '../store';
+import { useAviationPlayer } from '../AviationContext';
 import type { AdBreakInfo, AdInfo } from '../specs/types.nitro';
+import type { AviationPlayer } from '../Aviation';
 
 /**
  * Snapshot of the current ad playback state.
@@ -20,11 +21,6 @@ const IDLE_AD_STATE: AdStateInfo = {
   currentAd: undefined,
 };
 
-// Stable subscribe function
-function subscribeAdState(cb: () => void): () => void {
-  return store.subscribeAdState(cb);
-}
-
 /**
  * React hook that subscribes to the ads controller's state.
  *
@@ -42,7 +38,9 @@ function subscribeAdState(cb: () => void): () => void {
  * }
  * ```
  */
-export function useAdState(): AdStateInfo {
+export function useAdState(playerArg?: AviationPlayer): AdStateInfo {
+  const player = useAviationPlayer(playerArg);
+  const store = player.store;
   const ref = useRef<AdStateInfo>(IDLE_AD_STATE);
 
   const getSnapshot = () => {
@@ -67,5 +65,5 @@ export function useAdState(): AdStateInfo {
     return ref.current;
   };
 
-  return useSyncExternalStore(subscribeAdState, getSnapshot);
+  return useSyncExternalStore(store.subscribeAdState, getSnapshot);
 }

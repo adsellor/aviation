@@ -335,7 +335,16 @@ class PreloadAdapter: NSObject, CommandInterceptor {
         let isLive = item.mediaType == .audiolive || item.mediaType == .videolive
         guard !isLive else { return }
 
+        // Skip content the cache interceptor never serves from disk on iOS:
+        // video (resource-loader proxying is disabled for it) and adaptive
+        // streams (segments bypass the delegate). Pre-downloading them wastes
+        // disk and network. Warm-pool (L2) preload still covers them.
+        let isVideo = item.mediaType == .videoondemand || item.mediaType == .videolive
+        guard !isVideo else { return }
+
         guard let url = URL(string: uri) else { return }
+        let ext = url.pathExtension.lowercased()
+        guard ext != "m3u8", ext != "mpd" else { return }
 
         let startTime = CFAbsoluteTimeGetCurrent()
         emitPreloadEvent(type: AVIATION_EVT_PRELOAD_STARTED, uri: uri, layer: 1)
@@ -386,20 +395,25 @@ class PreloadAdapter: NSObject, CommandInterceptor {
                     return
                 }
 
-                // Move the streamed temp file into the cache directory under the cache key.
-                let cacheKey = CacheAdapter.cacheKey(for: url)
-                let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-                let cacheDir = cachesDir.appendingPathComponent("aviation_media_cache")
-                let filePath = cacheDir.appendingPathComponent(cacheKey)
+                // Move the streamed temp file into the cache directory under the
+                // cache key, then register it with the cache adapter so the file
+                // participates in size accounting, LRU eviction, and content-type
+                // resolution like any resource-loader-written entry.
+                let filePath = self.cacheAdapter.cachedFileURL(for: url)
 
                 do {
-                    try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                    try? FileManager.default.createDirectory(
+                        at: filePath.deletingLastPathComponent(),
+                        withIntermediateDirectories: true
+                    )
                     if FileManager.default.fileExists(atPath: filePath.path) {
                         try FileManager.default.removeItem(at: filePath)
                     }
                     try FileManager.default.moveItem(at: tempURL, to: filePath)
                     let attrs = try? FileManager.default.attributesOfItem(atPath: filePath.path)
                     let bytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                    let mimeType = (response as? HTTPURLResponse)?.mimeType
+                    self.cacheAdapter.registerCachedFile(for: url, sizeBytes: bytes, mimeType: mimeType)
                     let durationMs = Int64((CFAbsoluteTimeGetCurrent() - startTime) * 1000)
                     self.emitPreloadEvent(type: AVIATION_EVT_PRELOAD_COMPLETED, uri: uri, layer: 1, durationMs: durationMs)
                     #if DEBUG

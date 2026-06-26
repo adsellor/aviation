@@ -1,4 +1,3 @@
-import type { PlaybackEngine } from '../specs/PlaybackEngine.nitro';
 import type { CacheConfig } from '../specs/types.nitro';
 import type { MediaPlugin } from './MediaPlugin';
 
@@ -10,12 +9,12 @@ import type { MediaPlugin } from './MediaPlugin';
 export function CachePlugin(config: CacheConfig): MediaPlugin {
   return {
     name: 'cache',
-    onSetup(engine: PlaybackEngine): void {
+    setup({ engine }): void {
       engine.setCacheEnabled(config.enabled !== false);
       if (config.maxSizeBytes !== undefined) {
         engine.setCacheMaxSize(config.maxSizeBytes);
       }
     },
-    onTeardown(): void {},
+    teardown(): void {},
   };
 }

@@ -24,7 +24,6 @@ class HybridIMAdsControllerFactory : HybridIMAdsControllerFactorySpec() {
         val context = ContextHolder.appContext
             ?: throw IllegalStateException("ContextHolder.appContext is null")
         val controller = HybridIMAdsController(context)
-        HybridIMAdsController.current = controller
 
         // Register the VideoView plugin so ads auto-attach when a VideoView mounts
         val plugin = IMAVideoViewPlugin(controller)

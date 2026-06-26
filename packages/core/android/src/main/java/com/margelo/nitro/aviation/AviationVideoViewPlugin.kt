@@ -1,7 +1,11 @@
 package com.margelo.nitro.aviation
 
+import android.util.Log
 import android.view.ViewGroup
 import androidx.media3.ui.PlayerView
+import com.margelo.nitro.aviation.bridge.HybridPlaybackEngine
+
+private const val TAG = "AV.VideoPluginRegistry"
 
 /**
  * AviationVideoViewPlugin — Interface for plugins that hook into
@@ -15,21 +19,33 @@ import androidx.media3.ui.PlayerView
  *
  * Note: The ExoPlayer instance may not exist yet when onVideoViewAttached
  * fires (deferred creation). Plugins should set up hooks on the engine's
- * decoder adapter via HybridPlaybackEngine.current, not on the player
- * directly. The player is built later on the first handleLoad() call.
+ * decoder adapter on the engine passed to the callback. The player is built
+ * later on the first handleLoad() call.
  */
 interface AviationVideoViewPlugin {
     /**
      * Called when a VideoView attaches an engine.
      *
      * The ExoPlayer may not exist yet (deferred creation). Use
-     * HybridPlaybackEngine.current to access the coordinator and
-     * decoder adapter for setting up integration hooks.
-     *
      * @param playerView The Media3 PlayerView rendering the player.
      * @param container The root ViewGroup of the VideoView. Plugins may add child views.
+     * @param engine The playback engine attached to this VideoView.
+     * @param adTagUrl Optional VAST/VMAP tag configured on this VideoView.
      */
-    fun onVideoViewAttached(playerView: PlayerView, container: ViewGroup)
+    fun onVideoViewAttached(
+        playerView: PlayerView,
+        container: ViewGroup,
+        engine: HybridPlaybackEngine,
+        adTagUrl: String
+    )
+
+    /**
+     * Called when a VideoView's ad tag changes after an engine is already attached.
+     */
+    fun onVideoViewAdTagUrlChanged(
+        engine: HybridPlaybackEngine,
+        adTagUrl: String
+    ) = Unit
 
     /**
      * Called when a VideoView detaches its engine.
@@ -45,10 +61,6 @@ interface AviationVideoViewPlugin {
 object AviationVideoViewPluginRegistry {
     private val plugins = mutableListOf<AviationVideoViewPlugin>()
 
-    /** The current ad tag URL set via VideoView's adTagUrl prop. */
-    @Volatile
-    var adTagUrl: String = ""
-
     fun register(plugin: AviationVideoViewPlugin) {
         synchronized(plugins) {
             if (!plugins.contains(plugin)) {
@@ -63,18 +75,43 @@ object AviationVideoViewPluginRegistry {
         }
     }
 
-    internal fun notifyAttached(playerView: PlayerView, container: ViewGroup) {
-        synchronized(plugins) {
-            for (plugin in plugins) {
-                plugin.onVideoViewAttached(playerView, container)
+    internal fun notifyAttached(
+        playerView: PlayerView,
+        container: ViewGroup,
+        engine: HybridPlaybackEngine,
+        adTagUrl: String
+    ) {
+        val snapshot = synchronized(plugins) { plugins.toList() }
+        for (plugin in snapshot) {
+            try {
+                plugin.onVideoViewAttached(playerView, container, engine, adTagUrl)
+            } catch (error: Throwable) {
+                Log.w(TAG, "VideoView plugin attach callback failed", error)
             }
         }
     }
 
     internal fun notifyDetached() {
-        synchronized(plugins) {
-            for (plugin in plugins) {
+        val snapshot = synchronized(plugins) { plugins.toList() }
+        for (plugin in snapshot) {
+            try {
                 plugin.onVideoViewDetached()
+            } catch (error: Throwable) {
+                Log.w(TAG, "VideoView plugin detach callback failed", error)
+            }
+        }
+    }
+
+    internal fun notifyAdTagUrlChanged(
+        engine: HybridPlaybackEngine,
+        adTagUrl: String
+    ) {
+        val snapshot = synchronized(plugins) { plugins.toList() }
+        for (plugin in snapshot) {
+            try {
+                plugin.onVideoViewAdTagUrlChanged(engine, adTagUrl)
+            } catch (error: Throwable) {
+                Log.w(TAG, "VideoView plugin ad tag update callback failed", error)
             }
         }
     }

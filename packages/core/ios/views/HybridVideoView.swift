@@ -63,6 +63,7 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
 
     private var pipController: AVPictureInPictureController?
     private let pipDelegate = PipDelegate()
+    private let nativeFullscreenDelegate = NativeFullscreenDelegate()
 
     // MARK: - Fullscreen
 
@@ -73,6 +74,9 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
     private weak var fullscreenHostView: UIView?
     private var inlineSuperview: UIView?
     private var inlineConstraints: [NSLayoutConstraint] = []
+    private var fullscreenConstraints: [NSLayoutConstraint] = []
+    private var fullscreenTransitionGeneration = 0
+    private var isFullscreenTransitioning = false
     private weak var nativeFullscreenVC: AVPlayerViewController?
     /// True if `enterFullscreen` issued a `requestGeometryUpdate` to force
     /// landscape, so `exitFullscreen` knows to restore.
@@ -108,6 +112,19 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
             }
         }
     }
+
+    private var _playInBackground: Bool = false
+    var playInBackground: Bool {
+        get { _playInBackground }
+        set { _playInBackground = newValue }
+    }
+
+    /// Player temporarily detached from the layer while backgrounded so its
+    /// audio keeps playing. iOS pauses a video whose AVPlayerLayer is attached
+    /// while offscreen; detaching makes it audio-only. Restored on foreground.
+    private var backgroundedPlayer: AVPlayer?
+    private var didEnterBackgroundObserver: NSObjectProtocol?
+    private var willEnterForegroundObserver: NSObjectProtocol?
 
     var onPipStart: () -> Void = {}
     var onPipStop: () -> Void = {}
@@ -157,9 +174,9 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
         get { _adTagUrl }
         set {
             _adTagUrl = newValue
-            // Publish to the registry so the IMA plugin can read it
-            // during onVideoViewAttached without needing a direct reference.
-            AviationEngineRegistry.adTagUrl = newValue
+            DispatchQueue.main.async { [weak self] in
+                self?.currentVideoViewAttachment?.adTagUrl = newValue
+            }
         }
     }
 
@@ -173,6 +190,8 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
 
     private var _source: VideoSource?
     private weak var _attachedEngineForSource: HybridPlaybackEngine?
+    private var currentVideoViewAttachment: AviationVideoViewAttachment?
+    private var attachmentGeneration = 0
     var source: VideoSource {
         get { _source ?? VideoSource(uri: "", mediaType: .videoondemand, headers: nil, drmType: nil, drmLicenseUri: nil, drmHeaders: nil, startPositionMs: nil, title: nil, artist: nil, artworkUri: nil) }
         set {
@@ -224,9 +243,14 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
     // MARK: - Init
 
     override init() {
+        let root = UIView()
+        root.backgroundColor = .black
+        root.clipsToBounds = true
+
         let container = UIView()
         container.backgroundColor = .black
         container.clipsToBounds = true
+        container.translatesAutoresizingMaskIntoConstraints = false
 
         let v = VideoPlayerView()
         v.playerLayer.videoGravity = .resizeAspect
@@ -242,15 +266,116 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
 
         containerView = container
         videoView = v
-        view = container
+        view = root
         super.init()
+
+        root.addSubview(container)
+        inlineConstraints = [
+            container.topAnchor.constraint(equalTo: root.topAnchor),
+            container.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            container.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            container.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+        ]
+        NSLayoutConstraint.activate(inlineConstraints)
 
         pipDelegate.sourceView = container
         pipDelegate.onStart = { [weak self] in self?.onPipStart() }
         pipDelegate.onStop = { [weak self] in self?.onPipStop() }
+
+        didEnterBackgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in self?.handleDidEnterBackground() }
+
+        willEnterForegroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in self?.handleWillEnterForeground() }
+    }
+
+    /// When `playInBackground` is enabled, detach the player from the layer on
+    /// background so iOS keeps playing it as audio-only. Skipped while PiP is
+    /// active (the system keeps the video attached for PiP).
+    private func handleDidEnterBackground() {
+        guard _playInBackground else { return }
+        if let pip = pipController, pip.isPictureInPictureActive { return }
+        guard let player = videoView.playerLayer.player else { return }
+        backgroundedPlayer = player
+        videoView.playerLayer.player = nil
+    }
+
+    /// Reattach the player detached in `handleDidEnterBackground` so the video
+    /// resumes rendering when the app returns to the foreground.
+    private func handleWillEnterForeground() {
+        guard let player = backgroundedPlayer else { return }
+        videoView.playerLayer.player = player
+        backgroundedPlayer = nil
     }
 
     // MARK: - Methods
+
+    private func makeVideoViewAttachment(
+        engine: HybridPlaybackEngine,
+        player: AVPlayer
+    ) -> AviationVideoViewAttachment {
+        let attachment = AviationVideoViewAttachment(
+            player: player,
+            engineId: engine.engineId,
+            adTagUrl: _adTagUrl
+        )
+
+        attachment.contentPauseBlock = { [weak engine] in
+            engine?.contentPauseRequested()
+        }
+        attachment.contentResumeBlock = { [weak engine] in
+            engine?.contentResumeRequested()
+        }
+        attachment.setAdModeBlock = { [weak engine] title, durationSeconds in
+            engine?.setNowPlayingAdMode(
+                title: title,
+                durationSeconds: durationSeconds
+            )
+        }
+        attachment.clearAdModeBlock = { [weak engine] in
+            engine?.clearNowPlayingAdMode()
+        }
+        attachment.installCommandGuardBlock = { [weak engine] owner, block in
+            engine?.installCommandGuard(owner: owner, block: block)
+        }
+        attachment.clearCommandGuardBlock = { [weak engine] owner in
+            engine?.clearCommandGuard(owner: owner)
+        }
+        attachment.domainEventSubscribeBlock = { [weak engine] callback in
+            engine?.subscribeToDomainEvents(callback: callback) ?? 0
+        }
+        attachment.domainEventUnsubscribeBlock = { [weak engine] subscriptionId in
+            engine?.unsubscribeFromDomainEvents(subscriptionId)
+        }
+        attachment.emitAdDomainEventBlock = { [weak engine] type, breakIndex, breakTimeMs, totalAdsInBreak, adId, title, durationMs, currentMs, adIndexInBreak, adTotalAdsInBreak, isSkippable, skipOffsetMs, errorMessage in
+            engine?.emitAdDomainEvent(
+                type: type,
+                breakIndex: breakIndex,
+                breakTimeMs: breakTimeMs,
+                totalAdsInBreak: totalAdsInBreak,
+                adId: adId,
+                title: title,
+                durationMs: durationMs,
+                currentMs: currentMs,
+                adIndexInBreak: adIndexInBreak,
+                adTotalAdsInBreak: adTotalAdsInBreak,
+                isSkippable: isSkippable,
+                skipOffsetMs: skipOffsetMs,
+                errorMessage: errorMessage
+            )
+        }
+        attachment.stateChangeSubscribeBlock = { [weak engine] callback in
+            engine?.subscribeToStateChanges(callback: callback)
+        }
+
+        return attachment
+    }
 
     func attachEngine(engine: any HybridPlaybackEngineSpec) throws {
         guard let hybridEngine = engine as? HybridPlaybackEngine else {
@@ -260,13 +385,19 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
 
         let avPlayer = hybridEngine.underlyingPlayer
         _attachedEngineForSource = hybridEngine
+        attachmentGeneration += 1
+        let generation = attachmentGeneration
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            guard attachmentGeneration == generation,
+                  _attachedEngineForSource === hybridEngine
+            else { return }
 
             guard let avPlayer else {
                 NSLog("[Aviation] VideoView.attachEngine — no underlying AVPlayer")
                 videoView.playerLayer.player = nil
+                currentVideoViewAttachment = nil
                 teardownPipObservations()
                 teardownPipController()
                 return
@@ -284,8 +415,13 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
                 if let vc = r as? UIViewController { viewController = vc; break }
                 responder = r.next
             }
+            let attachment = makeVideoViewAttachment(
+                engine: hybridEngine,
+                player: avPlayer
+            )
+            currentVideoViewAttachment = attachment
             AviationEngineRegistry.notifyVideoViewAttached(
-                with: avPlayer,
+                with: attachment,
                 container: containerView,
                 viewController: viewController
             )
@@ -303,6 +439,7 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
 
     func detachEngine() throws {
         _attachedEngineForSource = nil
+        attachmentGeneration += 1
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             #if DEBUG
@@ -318,6 +455,7 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
                 pipController = nil
             }
             videoView.playerLayer.player = nil
+            currentVideoViewAttachment = nil
 
             // Notify plugins
             AviationEngineRegistry.notifyVideoViewDetached()
@@ -365,9 +503,13 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
             // If we ended up recycled while fullscreen, dismiss cleanly
             // before the view is reused.
             if _isNativeFullscreen {
+                fullscreenTransitionGeneration += 1
+                nativeFullscreenVC?.delegate = nil
+                nativeFullscreenVC?.presentationController?.delegate = nil
                 nativeFullscreenVC?.dismiss(animated: false, completion: nil)
                 nativeFullscreenVC = nil
                 _isNativeFullscreen = false
+                isFullscreenTransitioning = false
             }
             if _isFullscreen {
                 try? exitFullscreen()
@@ -408,26 +550,26 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
     // MARK: - Fullscreen Methods
 
     func isFullscreen() throws -> Bool {
-        return _isFullscreen
+        _isFullscreen
     }
 
     // MARK: - Imperative Track Selection (bypasses Fabric props)
 
-    func applyVideoTrack(selection: VideoTrackSelection) throws -> Void {
+    func applyVideoTrack(selection: VideoTrackSelection) throws {
         _selectedVideoTrack = selection
         DispatchQueue.main.async { [weak self] in
             self?.applyVideoTrackSelection()
         }
     }
 
-    func applySubtitleTrack(selection: SubtitleTrackSelection) throws -> Void {
+    func applySubtitleTrack(selection: SubtitleTrackSelection) throws {
         _selectedSubtitleTrack = selection
         DispatchQueue.main.async { [weak self] in
             self?.applySubtitleTrackSelection()
         }
     }
 
-    func applyAudioTrack(selection: AudioTrackSelection) throws -> Void {
+    func applyAudioTrack(selection: AudioTrackSelection) throws {
         _selectedAudioTrack = selection
         DispatchQueue.main.async { [weak self] in
             self?.applyAudioTrackSelection()
@@ -437,7 +579,9 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
     func enterFullscreen(config: FullscreenConfig?) throws {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            guard !_isFullscreen else { return }
+            guard !_isFullscreen, !isFullscreenTransitioning else { return }
+            fullscreenTransitionGeneration += 1
+            let generation = fullscreenTransitionGeneration
 
             // Exit PiP if active (mutually exclusive)
             if let pip = pipController, pip.isPictureInPictureActive {
@@ -451,13 +595,15 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
             // visible above the video. A separate UIWindow at a higher level
             // would trap RN modals behind it.
             guard let window = containerView.window,
-                  let hostView = window.rootViewController?.view else {
+                  let hostView = window.rootViewController?.view
+            else {
                 NSLog("[Aviation] VideoView.enterFullscreen — no host view")
                 return
             }
 
             // Remember where we came from
             inlineSuperview = containerView.superview
+            NSLayoutConstraint.deactivate(inlineConstraints)
 
             // Capture inline frame in the host view's coord space
             let inlineFrame = containerView.convert(containerView.bounds, to: hostView)
@@ -469,7 +615,8 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
                let item = player.currentItem,
                let track = item.tracks.first(where: { $0.assetTrack?.mediaType == .video }),
                let naturalSize = track.assetTrack?.naturalSize,
-               let transform = track.assetTrack?.preferredTransform {
+               let transform = track.assetTrack?.preferredTransform
+            {
                 let size = naturalSize.applying(transform)
                 isLandscapeVideo = abs(size.width) > abs(size.height)
             }
@@ -482,13 +629,15 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
 
             fullscreenHostView = hostView
             _isFullscreen = true
+            isFullscreenTransitioning = true
 
             // Force rotation on iOS 16+ via the scene geometry API.
             // Requires the app's rootVC to allow the requested orientation
             // (set in Info.plist `UISupportedInterfaceOrientations` and/or
             // `application:supportedInterfaceOrientationsFor:`).
             if autoRotate, isLandscapeVideo, #available(iOS 16.0, *),
-               let scene = window.windowScene {
+               let scene = window.windowScene
+            {
                 let prefs = UIWindowScene.GeometryPreferences.iOS(
                     interfaceOrientations: .landscape
                 )
@@ -502,13 +651,20 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
             UIView.animate(withDuration: 0.3, delay: 0, options: .curveEaseInOut) {
                 self.containerView.frame = hostView.bounds
             } completion: { _ in
+                guard self.fullscreenTransitionGeneration == generation,
+                      self._isFullscreen,
+                      self.fullscreenHostView === hostView,
+                      self.containerView.superview === hostView
+                else { return }
                 self.containerView.translatesAutoresizingMaskIntoConstraints = false
-                NSLayoutConstraint.activate([
+                self.fullscreenConstraints = [
                     self.containerView.topAnchor.constraint(equalTo: hostView.topAnchor),
                     self.containerView.bottomAnchor.constraint(equalTo: hostView.bottomAnchor),
                     self.containerView.leadingAnchor.constraint(equalTo: hostView.leadingAnchor),
                     self.containerView.trailingAnchor.constraint(equalTo: hostView.trailingAnchor),
-                ])
+                ]
+                NSLayoutConstraint.activate(self.fullscreenConstraints)
+                self.isFullscreenTransitioning = false
                 self.onFullscreenEnter()
             }
         }
@@ -518,6 +674,9 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             guard _isFullscreen else { return }
+            fullscreenTransitionGeneration += 1
+            let generation = fullscreenTransitionGeneration
+            isFullscreenTransitioning = true
 
             if _isNativeFullscreen {
                 exitNativeFullscreen()
@@ -527,25 +686,26 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
             _isFullscreen = false
 
             let hostView = fullscreenHostView
+            let returnSuperview = inlineSuperview ?? view
 
             // Compute where the inline view currently is, in the host's coords
-            let targetFrame: CGRect
-            if let inlineSuperview, let hostView {
-                targetFrame = inlineSuperview.convert(inlineSuperview.bounds, to: hostView)
-            } else if let inlineSuperview {
-                targetFrame = inlineSuperview.convert(inlineSuperview.bounds, to: nil)
+            let targetFrame: CGRect = if let hostView {
+                returnSuperview.convert(returnSuperview.bounds, to: hostView)
             } else {
-                targetFrame = view.convert(view.bounds, to: nil)
+                returnSuperview.convert(returnSuperview.bounds, to: nil)
             }
 
             // Switch to manual frames for animation
+            NSLayoutConstraint.deactivate(fullscreenConstraints)
+            fullscreenConstraints.removeAll()
             containerView.translatesAutoresizingMaskIntoConstraints = true
             containerView.frame = hostView?.bounds ?? containerView.bounds
 
             // Restore unrestricted orientation if we forced one. The device
             // will rotate back to whatever the user's hardware orientation is.
             if _didForceRotation, #available(iOS 16.0, *),
-               let scene = containerView.window?.windowScene {
+               let scene = containerView.window?.windowScene
+            {
                 let prefs = UIWindowScene.GeometryPreferences.iOS(
                     interfaceOrientations: .all
                 )
@@ -559,18 +719,17 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
             UIView.animate(withDuration: 0.3, delay: 0, options: .curveEaseInOut) {
                 self.containerView.frame = targetFrame
             } completion: { _ in
-                // Reparent back into the original parent (self.view)
+                guard self.fullscreenTransitionGeneration == generation,
+                      !self._isFullscreen
+                else { return }
+                // Reparent back into the stable exported wrapper view.
                 self.containerView.translatesAutoresizingMaskIntoConstraints = false
-                self.view.addSubview(self.containerView)
-                NSLayoutConstraint.activate([
-                    self.containerView.topAnchor.constraint(equalTo: self.view.topAnchor),
-                    self.containerView.bottomAnchor.constraint(equalTo: self.view.bottomAnchor),
-                    self.containerView.leadingAnchor.constraint(equalTo: self.view.leadingAnchor),
-                    self.containerView.trailingAnchor.constraint(equalTo: self.view.trailingAnchor),
-                ])
+                returnSuperview.addSubview(self.containerView)
+                NSLayoutConstraint.activate(self.inlineConstraints)
 
                 self.fullscreenHostView = nil
                 self.inlineSuperview = nil
+                self.isFullscreenTransitioning = false
                 self.onFullscreenExit()
             }
         }
@@ -584,7 +743,9 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
     func enterNativeFullscreen() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            guard !_isFullscreen else { return }
+            guard !_isFullscreen, !isFullscreenTransitioning else { return }
+            fullscreenTransitionGeneration += 1
+            let generation = fullscreenTransitionGeneration
 
             guard let player = videoView.playerLayer.player else {
                 NSLog("[Aviation] VideoView.enterNativeFullscreen — no player attached")
@@ -604,8 +765,18 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
 
             let playerVC = AVPlayerViewController()
             playerVC.player = player
+            playerVC.delegate = nativeFullscreenDelegate
             playerVC.modalPresentationStyle = .fullScreen
             playerVC.updatesNowPlayingInfoCenter = false
+            nativeFullscreenDelegate.onDismiss = { [weak self, weak playerVC] dismissedPlayerVC in
+                DispatchQueue.main.async { [weak self, weak playerVC] in
+                    guard let self,
+                          let playerVC,
+                          playerVC === dismissedPlayerVC
+                    else { return }
+                    handleNativeFullscreenDismissed(playerVC)
+                }
+            }
 
             if #available(iOS 16.0, *) {
                 playerVC.allowsVideoFrameAnalysis = false
@@ -614,17 +785,27 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
             nativeFullscreenVC = playerVC
             _isFullscreen = true
             _isNativeFullscreen = true
+            isFullscreenTransitioning = true
 
+            playerVC.presentationController?.delegate = nativeFullscreenDelegate
             presentingVC.present(playerVC, animated: true) { [weak self] in
-                self?.onFullscreenEnter()
+                guard let self,
+                      fullscreenTransitionGeneration == generation,
+                      nativeFullscreenVC === playerVC,
+                      _isNativeFullscreen
+                else { return }
+                isFullscreenTransitioning = false
+                onFullscreenEnter()
             }
         }
     }
 
     private func exitNativeFullscreen() {
+        let generation = fullscreenTransitionGeneration
         guard let playerVC = nativeFullscreenVC else {
             _isFullscreen = false
             _isNativeFullscreen = false
+            isFullscreenTransitioning = false
             return
         }
 
@@ -633,23 +814,50 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
 
         // Detach player before dismiss to minimize the pause window
         playerVC.player = nil
+        playerVC.delegate = nil
+        playerVC.presentationController?.delegate = nil
 
         playerVC.dismiss(animated: true) { [weak self] in
             guard let self else { return }
-            _isFullscreen = false
-            _isNativeFullscreen = false
-
-            // Re-attach to our layer and auto-resume
-            if let player {
-                videoView.playerLayer.player = player
-                if wasPlaying {
-                    player.play()
-                }
-            }
-
-            nativeFullscreenVC = nil
-            onFullscreenExit()
+            guard fullscreenTransitionGeneration == generation else { return }
+            completeNativeFullscreenExit(playerVC, player: player, wasPlaying: wasPlaying)
         }
+    }
+
+    private func handleNativeFullscreenDismissed(_ playerVC: AVPlayerViewController) {
+        guard nativeFullscreenVC === playerVC,
+              _isNativeFullscreen else { return }
+        fullscreenTransitionGeneration += 1
+        let player = playerVC.player
+        let wasPlaying = player?.rate != 0
+        playerVC.player = nil
+        completeNativeFullscreenExit(playerVC, player: player, wasPlaying: wasPlaying)
+    }
+
+    private func completeNativeFullscreenExit(
+        _ playerVC: AVPlayerViewController,
+        player: AVPlayer?,
+        wasPlaying: Bool
+    ) {
+        guard nativeFullscreenVC === playerVC else { return }
+        playerVC.delegate = nil
+        playerVC.presentationController?.delegate = nil
+        nativeFullscreenDelegate.onDismiss = nil
+
+        _isFullscreen = false
+        _isNativeFullscreen = false
+        isFullscreenTransitioning = false
+
+        // Re-attach to our layer and auto-resume
+        if let player {
+            videoView.playerLayer.player = player
+            if wasPlaying {
+                player.play()
+            }
+        }
+
+        nativeFullscreenVC = nil
+        onFullscreenExit()
     }
 
     private func findViewController(from view: UIView) -> UIViewController? {
@@ -724,7 +932,7 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
 
         guard let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) else {
             #if DEBUG
-            NSLog("[Aviation] VideoView — no legible media selection group (no subtitles available)")
+                NSLog("[Aviation] VideoView — no legible media selection group (no subtitles available)")
             #endif
             return
         }
@@ -751,11 +959,12 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
             }
         case .index:
             guard let indexStr = _selectedSubtitleTrack.value,
-                  let index = Int(indexStr) else {
+                  let index = Int(indexStr)
+            else {
                 NSLog("[Aviation] VideoView — selectedSubtitleTrack 'index' requires a numeric value")
                 return
             }
-            if index >= 0 && index < group.options.count {
+            if index >= 0, index < group.options.count {
                 item.select(group.options[index], in: group)
             } else {
                 NSLog("[Aviation] VideoView — subtitle track index \(index) out of range (0..\(group.options.count - 1))")
@@ -771,7 +980,7 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
 
         guard let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible) else {
             #if DEBUG
-            NSLog("[Aviation] VideoView — no audible media selection group (no audio tracks available)")
+                NSLog("[Aviation] VideoView — no audible media selection group (no audio tracks available)")
             #endif
             return
         }
@@ -795,11 +1004,12 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
             }
         case .index:
             guard let indexStr = _selectedAudioTrack.value,
-                  let index = Int(indexStr) else {
+                  let index = Int(indexStr)
+            else {
                 NSLog("[Aviation] VideoView — selectedAudioTrack 'index' requires a numeric value")
                 return
             }
-            if index >= 0 && index < group.options.count {
+            if index >= 0, index < group.options.count {
                 item.select(group.options[index], in: group)
             } else {
                 NSLog("[Aviation] VideoView — audio track index \(index) out of range (0..\(group.options.count - 1))")
@@ -924,9 +1134,41 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
         // Notify plugins that this view is going away.
         AviationEngineRegistry.notifyVideoViewDetached()
 
+        if let o = didEnterBackgroundObserver {
+            NotificationCenter.default.removeObserver(o)
+        }
+        if let o = willEnterForegroundObserver {
+            NotificationCenter.default.removeObserver(o)
+        }
+
         let pip = pipController
         DispatchQueue.main.async {
             pip?.delegate = nil
+        }
+    }
+}
+
+// MARK: - Native Fullscreen Delegate
+
+private class NativeFullscreenDelegate: NSObject, AVPlayerViewControllerDelegate, UIAdaptivePresentationControllerDelegate {
+    var onDismiss: ((AVPlayerViewController) -> Void)?
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        guard let playerVC = presentationController.presentedViewController as? AVPlayerViewController else {
+            return
+        }
+        onDismiss?(playerVC)
+    }
+
+    func playerViewController(
+        _ playerViewController: AVPlayerViewController,
+        willEndFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator
+    ) {
+        coordinator.animate(alongsideTransition: nil) { [weak self, weak playerViewController] _ in
+            guard let playerViewController,
+                  playerViewController.isBeingDismissed || playerViewController.view.window == nil
+            else { return }
+            self?.onDismiss?(playerViewController)
         }
     }
 }

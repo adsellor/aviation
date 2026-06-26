@@ -1,9 +1,6 @@
 package com.margelo.nitro.aviation.cast
 
 import android.content.Context
-import android.graphics.Color
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffColorFilter
 import android.util.Log
 import android.view.View
 import androidx.annotation.Keep
@@ -17,7 +14,8 @@ import com.margelo.nitro.views.RecyclableView
  * HybridCastButton — Nitro HybridView wrapping MediaRouteButton for Google Cast device picker.
  *
  * Renders an Android MediaRouteButton wired to CastContext via CastButtonFactory.
- * Supports optional tintColor via PorterDuffColorFilter on the button's drawable.
+ * Stores optional tintColor for API parity; AndroidX MediaRouteButton renders
+ * the native indicator with the current theme color.
  */
 @DoNotStrip
 @Keep
@@ -39,10 +37,11 @@ class HybridCastButton(context: Context? = null) : HybridCastButtonSpec(), Recyc
             field = value
             if (value.isNotEmpty()) {
                 try {
-                    val color = Color.parseColor(if (value.startsWith("#")) value else "#$value")
-                    mediaRouteButton.post {
-                        mediaRouteButton.drawable?.colorFilter = PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN)
-                    }
+                    // MediaRouteButton does not expose its internal indicator
+                    // drawable on AndroidX MediaRouter 1.8. Keep the parsed
+                    // value as JS state and let the native route button render
+                    // with its theme color.
+                    android.graphics.Color.parseColor(if (value.startsWith("#")) value else "#$value")
                 } catch (e: IllegalArgumentException) {
                     Log.w("AV.Cast", "Invalid tint color: $value")
                 }
@@ -68,9 +67,6 @@ class HybridCastButton(context: Context? = null) : HybridCastButtonSpec(), Recyc
         tintColor = ""
         alwaysVisible = true
         mediaRouteButton.post {
-            // Drop any tint filter the previous instance applied and restore
-            // default visibility so the recycled button is a clean slate.
-            mediaRouteButton.drawable?.colorFilter = null
             mediaRouteButton.visibility = View.VISIBLE
         }
     }

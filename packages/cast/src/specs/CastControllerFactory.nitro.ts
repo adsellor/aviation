@@ -55,7 +55,7 @@ export type CastRepeatMode = 'off' | 'one' | 'all';
  * CastController — Native Google Cast session manager.
  *
  * Manages Cast device discovery, session lifecycle, and media routing.
- * Created via CastControllerFactory and registered on Aviation singleton.
+ * Created via CastControllerFactory and registered on an AviationPlayer.
  */
 export interface CastController
   extends HybridObject<{ ios: 'swift'; android: 'kotlin' }> {
@@ -131,7 +131,11 @@ export interface CastController
   // ─── Queue Management ──────────────────────────────────────────
 
   /** Load a queue of items on the Cast receiver and start playback at startIndex. */
-  loadQueue(items: CastMediaItem[], startIndex: number, startPositionMs: number): Promise<void>;
+  loadQueue(
+    items: CastMediaItem[],
+    startIndex: number,
+    startPositionMs: number
+  ): Promise<void>;
 
   /** Skip to next item in Cast queue. */
   queueNext(): void;

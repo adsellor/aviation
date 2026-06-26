@@ -49,9 +49,9 @@ class MPNowPlayingAdapter: NowPlayingPort {
     private var currentMetadata: TrackMetadata?
     private var currentTimeInfo: TimeInfo = .init()
     private var currentRate: Double = 1.0
-    
+
     // MARK: - Deduplication for energy optimization
-    
+
     /// Last pushed nowPlayingInfo to avoid redundant IPC
     private var lastNowPlayingInfo: [String: Any] = [:]
 
@@ -473,22 +473,22 @@ class MPNowPlayingAdapter: NowPlayingPort {
     }
 
     // MARK: - Deduplication Helper
-    
+
     /// Update nowPlayingInfo only if it differs from last pushed state.
     /// Reduces redundant IPC overhead for energy optimization.
     private func updateNowPlayingInfoIfChanged(_ info: [String: Any]?) {
         // Compare new info with last pushed info
         let newInfo = info ?? [:]
-        
+
         // Use NSDictionary for deep equality comparison
         if NSDictionary(dictionary: newInfo).isEqual(to: lastNowPlayingInfo) {
             // Skip redundant update
             return
         }
-        
+
         // Update cached state
         lastNowPlayingInfo = newInfo
-        
+
         // Push to system
         if newInfo.isEmpty {
             nowPlayingInfoCenter.nowPlayingInfo = nil
@@ -496,7 +496,7 @@ class MPNowPlayingAdapter: NowPlayingPort {
             nowPlayingInfoCenter.nowPlayingInfo = newInfo
         }
     }
-    
+
     // MARK: - Lifecycle
 
     deinit {

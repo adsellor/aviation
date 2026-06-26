@@ -1,6 +1,14 @@
 import AVFoundation
 import NitroModules
 
+private final class DomainEventCallbackBox {
+    let callback: (Int32, Int32) -> Void
+
+    init(_ callback: @escaping (Int32, Int32) -> Void) {
+        self.callback = callback
+    }
+}
+
 /**
  * HybridPlaybackEngine — Unified playback interface for iOS.
  *
@@ -37,14 +45,12 @@ import NitroModules
  * The C coordinator is thread-safe (internal pthread_mutex).
  */
 class HybridPlaybackEngine: HybridPlaybackEngineSpec {
-    // MARK: - Singleton registry (for cross-package access)
-
-    /// Weak reference to the most recently created engine.
-    /// Used by plugin packages (e.g., @aviation/ima-ads) to access the
-    /// engine without cross-package HybridObject parameter passing.
-    weak static var current: HybridPlaybackEngine?
-
     // MARK: - HybridObject
+
+    let engineId: String = UUID().uuidString
+
+    private weak var commandGuardOwner: NSObject?
+    private var commandGuardBlock: ((UInt32) -> Bool)?
 
     var memorySize: Int {
         MemoryLayout<HybridPlaybackEngine>.size + 512
@@ -126,9 +132,12 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     private var lastErrorCode: String?
 
     // MARK: - Released flag (CRSH-04 — mirrors Android @Volatile released flag)
+
     private var _released: Bool = false
+    var isReleased: Bool { _released }
 
     // MARK: - Safe promise wrappers (CRSH-04)
+
     // Nitro v0.33.9 calls fatalError() on double-settle. These wrappers prevent crashes.
     // Also guards against "Promise was destroyed" when promises are superseded by new commands.
 
@@ -185,6 +194,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     private var errorEntries: [CallbackEntry<(String, String) -> Void>] = []
     private var playbackEndedEntries: [CallbackEntry<() -> Void>] = []
     private var queueEndEntries: [CallbackEntry<() -> Void>] = []
+    private var queueChangeEntries: [CallbackEntry<() -> Void>] = []
     private var playbackMetricEntries: [CallbackEntry<(PlaybackMetricEvent) -> Void>] = []
     private var tracksAvailableEntries: [CallbackEntry<(AvailableTracks) -> Void>] = []
 
@@ -222,11 +232,11 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
     override init() {
         coordinator = aviation_coordinator_create(
-            { ptr in  // retain_fn — ARC retain
+            { ptr in // retain_fn — ARC retain
                 guard let ptr else { return }
                 _ = Unmanaged<AnyObject>.fromOpaque(ptr).retain()
             },
-            { ptr in  // release_fn — ARC release
+            { ptr in // release_fn — ARC release
                 guard let ptr else { return }
                 Unmanaged<AnyObject>.fromOpaque(ptr).release()
             }
@@ -278,11 +288,10 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         registerDecoder(adapter)
     }
 
-    /// Register a decoder adapter. Wires callbacks and populates the cross-package registry.
+    /// Register a decoder adapter and wire callbacks.
     func registerDecoder(_ newDecoder: DecoderPort) {
         decoder = newDecoder
         wireDecoderCallbacks()
-        AviationEngineRegistry.avPlayer = newDecoder.avPlayer
     }
 
     /// Wire the decoder adapter's callbacks to feed into the C coordinator.
@@ -335,7 +344,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             event.bitrateBps = bitrateBps
             // iOS reports combined bitrate only — populate both video and combined
             event.videoBitrateBps = bitrateBps
-            event.audioBitrateBps = 0  // iOS cannot separate audio bitrate
+            event.audioBitrateBps = 0 // iOS cannot separate audio bitrate
             aviation_coordinator_on_decoder_event(coord, &event)
         }
 
@@ -529,7 +538,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         case AVIATION_CMD_DECODER_PLAY:
             guard let decoder else { break }
             // IMA command guard: suppress play during ad breaks (defense-in-depth)
-            if AviationEngineRegistry.commandGuardBlock?(UInt32(AVIATION_CMD_DECODER_PLAY.rawValue)) == true {
+            if shouldSuppressCommand(UInt32(AVIATION_CMD_DECODER_PLAY.rawValue)) {
                 #if DEBUG
                     NSLog("[Aviation] Play suppressed by command guard (ad break active)")
                 #endif
@@ -543,7 +552,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         case AVIATION_CMD_DECODER_SEEK:
             guard let decoder else { break }
             // IMA command guard: suppress seek during ad breaks (defense-in-depth)
-            if AviationEngineRegistry.commandGuardBlock?(UInt32(AVIATION_CMD_DECODER_SEEK.rawValue)) == true {
+            if shouldSuppressCommand(UInt32(AVIATION_CMD_DECODER_SEEK.rawValue)) {
                 #if DEBUG
                     NSLog("[Aviation] Seek suppressed by command guard (ad break active)")
                 #endif
@@ -785,13 +794,17 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             let videoBps = event.videoBitrateBps
             let audioBps = event.audioBitrateBps
             #if DEBUG
-            NSLog("[Aviation] Bitrate changed: video=%lld audio=%lld", videoBps, audioBps)
+                NSLog("[Aviation] Bitrate changed: video=%lld audio=%lld", videoBps, audioBps)
             #endif
             // Phase 4 will wire this to JS onBitrateChange callbacks
-            break
 
         case AVIATION_EVT_QUEUE_END:
             for entry in snapshotQueueEndEntries() {
+                entry.callback()
+            }
+
+        case AVIATION_EVT_QUEUE_ITEM_CHANGED:
+            for entry in snapshotQueueChangeEntries() {
                 entry.callback()
             }
 
@@ -946,12 +959,11 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             guard let self, let coord = coordinator else { return }
             if _released {
                 safeReject(promise, error: NSError(domain: "aviation", code: -10,
-                    userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
+                                                   userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
                 return
             }
 
-            // Reject pending promises
-            rejectPendingPromises(reason: "Superseded by new load")
+            resolvePendingPromises() // superseded by this newer load
 
             // Update Swift-side item tracking
             _currentItem = item
@@ -969,7 +981,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             // 4. Transition to Loading (emits DECODER_LOAD command)
             // 5. NOT track auto-play pending (key difference from loadAndPlay)
             aviation_coordinator_load(coord, &coreItem,
-                                     AVIATION_SOURCE_DIRECT, -1)
+                                      AVIATION_SOURCE_DIRECT, -1)
         }
 
         return promise
@@ -985,12 +997,11 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             guard let self, let coord = coordinator else { return }
             if _released {
                 safeReject(promise, error: NSError(domain: "aviation", code: -10,
-                    userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
+                                                   userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
                 return
             }
 
-            // Reject pending promises
-            rejectPendingPromises(reason: "Superseded by new loadAndPlay")
+            resolvePendingPromises() // superseded by this newer loadAndPlay
 
             // Update Swift-side item tracking
             _currentItem = item
@@ -1021,7 +1032,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             guard let self, let coord = coordinator else { return }
             if _released {
                 safeReject(promise, error: NSError(domain: "aviation", code: -10,
-                    userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
+                                                   userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
                 return
             }
 
@@ -1041,8 +1052,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
                 return
             }
 
-            safeReject(playPromise, error: NSError(domain: "aviation", code: -10,
-                                                   userInfo: [NSLocalizedDescriptionKey: "Superseded by new play()"]))
+            safeResolve(playPromise) // superseded by this newer play()
             playPromise = promise
 
             // Route through C coordinator — it will emit DECODER_PLAY command
@@ -1065,11 +1075,11 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             guard let self, let coord = coordinator else { return }
             if _released {
                 safeReject(promise, error: NSError(domain: "aviation", code: -10,
-                    userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
+                                                   userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
                 return
             }
             aviation_coordinator_pause(coord)
-            self.safeResolve(promise)
+            safeResolve(promise)
         }
         return promise
     }
@@ -1080,7 +1090,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             guard let self, let coord = coordinator else { return }
             if _released {
                 safeReject(promise, error: NSError(domain: "aviation", code: -10,
-                    userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
+                                                   userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
                 return
             }
             rejectPendingPromises(reason: "Player stopped")
@@ -1092,7 +1102,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
                 currentMs: 0, durationMs: 0, seekableStartMs: 0, seekableEndMs: 0,
                 isLive: false, progress: 0, liveEdgeOffsetMs: 0, isAtLiveEdge: false
             )
-            self.safeResolve(promise)
+            safeResolve(promise)
         }
         return promise
     }
@@ -1103,7 +1113,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             guard let self, let coord = coordinator else { return }
             if _released {
                 safeReject(promise, error: NSError(domain: "aviation", code: -10,
-                    userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
+                                                   userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
                 return
             }
             safeResolve(seekPromise)
@@ -1115,14 +1125,16 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                 guard let self, seekPromise === promise else { return }
                 seekPromise = nil
-                self.safeResolve(promise)
+                safeResolve(promise)
             }
         }
         return promise
     }
 
     func release() throws {
-        _released = true  // Set synchronously BEFORE async dispatch
+        _released = true // Set synchronously BEFORE async dispatch
+        commandGuardOwner = nil
+        commandGuardBlock = nil
         rejectPendingPromises(reason: "Engine released")
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -1199,21 +1211,10 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     }
 
     func skipToNext() throws -> Promise<Void> {
-        guard let coord = coordinator else {
-            let promise = Promise<Void>()
+        let promise = Promise<Void>()
+        guard coordinator != nil else {
             promise.reject(withError: NSError(domain: "aviation", code: -20,
                                               userInfo: [NSLocalizedDescriptionKey: "Engine not initialized"]))
-            return promise
-        }
-
-        let newIndex = aviation_coordinator_skip_next(coord)
-        if newIndex < 0 {
-            for entry in snapshotQueueEndEntries() {
-                entry.callback()
-            }
-            let promise = Promise<Void>()
-            promise.reject(withError: NSError(domain: "aviation", code: -20,
-                                              userInfo: [NSLocalizedDescriptionKey: "Queue ended"]))
             return promise
         }
 
@@ -1221,46 +1222,60 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         // using the event's queueIndex — no direct assignment here to avoid a cross-thread data race.
 
         // The C coordinator already loaded the item — return a promise for load completion
-        let promise = Promise<Void>()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            rejectPendingPromises(reason: "Superseded by queue navigation")
+            guard !_released, let coord = coordinator else {
+                promise.reject(withError: NSError(domain: "aviation", code: -20,
+                                                  userInfo: [NSLocalizedDescriptionKey: "Engine not initialized"]))
+                return
+            }
+            resolvePendingPromises() // superseded by this newer navigation
             loadPromise = promise
+
+            let newIndex = aviation_coordinator_skip_next(coord)
+            if newIndex < 0 {
+                loadPromise = nil
+                promise.reject(withError: NSError(domain: "aviation", code: -20,
+                                                  userInfo: [NSLocalizedDescriptionKey: "Queue ended"]))
+            }
         }
         return promise
     }
 
     func skipToPrevious() throws -> Promise<Void> {
-        guard let coord = coordinator else {
-            let promise = Promise<Void>()
+        let promise = Promise<Void>()
+        guard coordinator != nil else {
             promise.reject(withError: NSError(domain: "aviation", code: -21,
                                               userInfo: [NSLocalizedDescriptionKey: "Engine not initialized"]))
-            return promise
-        }
-
-        let newIndex = aviation_coordinator_skip_previous(coord)
-        if newIndex < 0 {
-            let promise = Promise<Void>()
-            promise.reject(withError: NSError(domain: "aviation", code: -21,
-                                              userInfo: [NSLocalizedDescriptionKey: "No previous item"]))
             return promise
         }
 
         // _currentItem is updated on the main thread in handleDomainEvent(CURRENT_ITEM_CHANGED)
         // using the event's queueIndex — no direct assignment here to avoid a cross-thread data race.
 
-        let promise = Promise<Void>()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            rejectPendingPromises(reason: "Superseded by queue navigation")
+            guard !_released, let coord = coordinator else {
+                promise.reject(withError: NSError(domain: "aviation", code: -21,
+                                                  userInfo: [NSLocalizedDescriptionKey: "Engine not initialized"]))
+                return
+            }
+            resolvePendingPromises() // superseded by this newer navigation
             loadPromise = promise
+
+            let newIndex = aviation_coordinator_skip_previous(coord)
+            if newIndex < 0 {
+                loadPromise = nil
+                promise.reject(withError: NSError(domain: "aviation", code: -21,
+                                                  userInfo: [NSLocalizedDescriptionKey: "No previous item"]))
+            }
         }
         return promise
     }
 
-    func skipToIndex(index: Double) throws -> Promise<Void> {
-        guard let coord = coordinator else {
-            let promise = Promise<Void>()
+    func skipToIndex(index: Double, autoPlay: Bool) throws -> Promise<Void> {
+        let promise = Promise<Void>()
+        guard coordinator != nil else {
             promise.reject(withError: NSError(domain: "aviation", code: -22,
                                               userInfo: [NSLocalizedDescriptionKey: "Engine not initialized"]))
             return promise
@@ -1268,18 +1283,9 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
         let idx = Int(index)
         #if DEBUG
-            NSLog("[Aviation] skipToIndex(%d) queueCount=%d", idx, _queueItemRefs.count)
+            NSLog("[Aviation] skipToIndex(%d, autoPlay=%d) queueCount=%d", idx, autoPlay ? 1 : 0, _queueItemRefs.count)
         #endif
         guard idx >= 0, idx < _queueItemRefs.count else {
-            let promise = Promise<Void>()
-            promise.reject(withError: NSError(domain: "aviation", code: -22,
-                                              userInfo: [NSLocalizedDescriptionKey: "Index \(idx) out of range"]))
-            return promise
-        }
-
-        let result = aviation_coordinator_skip_to_index(coord, Int32(idx))
-        if result < 0 {
-            let promise = Promise<Void>()
             promise.reject(withError: NSError(domain: "aviation", code: -22,
                                               userInfo: [NSLocalizedDescriptionKey: "Index \(idx) out of range"]))
             return promise
@@ -1288,11 +1294,22 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         // _currentItem is updated on the main thread in handleDomainEvent(CURRENT_ITEM_CHANGED)
         // using the event's queueIndex — no direct assignment here to avoid a cross-thread data race.
 
-        let promise = Promise<Void>()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            rejectPendingPromises(reason: "Superseded by queue navigation")
+            guard !_released, let coord = coordinator else {
+                promise.reject(withError: NSError(domain: "aviation", code: -22,
+                                                  userInfo: [NSLocalizedDescriptionKey: "Engine not initialized"]))
+                return
+            }
+            resolvePendingPromises() // superseded by this newer navigation
             loadPromise = promise
+
+            let result = aviation_coordinator_skip_to_index_ex(coord, Int32(idx), autoPlay)
+            if result < 0 {
+                loadPromise = nil
+                promise.reject(withError: NSError(domain: "aviation", code: -22,
+                                                  userInfo: [NSLocalizedDescriptionKey: "Index \(idx) out of range"]))
+            }
         }
         return promise
     }
@@ -1455,11 +1472,17 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         // stale entries.
         callbackLock.lock()
         defer { callbackLock.unlock() }
-        listenerGeneration += 1  // Invalidates any in-flight wrapped closures
+        listenerGeneration += 1 // Invalidates any in-flight wrapped closures
         clearAllCallbacks()
     }
 
-    func onStateChange(callback: @escaping (PlaybackState) -> Void) throws -> () -> Void {
+    /// Register a state-change listener guarded by the current listener
+    /// generation, returning an unsubscribe closure. Shared by `onStateChange`
+    /// and `subscribeToStateChanges`, which differ only in the per-state action
+    /// and whether they expose the unsubscribe.
+    private func addStateChangeListener(
+        _ action: @escaping (PlaybackState) -> Void
+    ) -> () -> Void {
         callbackLock.lock()
         defer { callbackLock.unlock() }
         let gen = listenerGeneration
@@ -1467,15 +1490,19 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         nextCallbackId &+= 1
         let wrapped: (PlaybackState) -> Void = { [weak self] state in
             guard let self, listenerGeneration == gen else { return }
-            callback(state)
+            action(state)
         }
         stateChangeEntries.append(CallbackEntry(id: id, callback: wrapped))
         return { [weak self] in
             guard let self else { return }
-            self.callbackLock.lock()
-            self.stateChangeEntries.removeAll { $0.id == id }
-            self.callbackLock.unlock()
+            callbackLock.lock()
+            stateChangeEntries.removeAll { $0.id == id }
+            callbackLock.unlock()
         }
+    }
+
+    func onStateChange(callback: @escaping (PlaybackState) -> Void) throws {
+        _ = addStateChangeListener(callback)
     }
 
     func onMediaPositionChange(callback: @escaping (MediaPosition) -> Void) throws {
@@ -1556,6 +1583,19 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         queueEndEntries.append(CallbackEntry(id: id, callback: wrapped))
     }
 
+    func onQueueChange(callback: @escaping () -> Void) throws {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
+        let gen = listenerGeneration
+        let id = nextCallbackId
+        nextCallbackId &+= 1
+        let wrapped: () -> Void = { [weak self] in
+            guard let self, listenerGeneration == gen else { return }
+            callback()
+        }
+        queueChangeEntries.append(CallbackEntry(id: id, callback: wrapped))
+    }
+
     func onPlaybackMetric(callback: @escaping (PlaybackMetricEvent) -> Void) throws {
         callbackLock.lock()
         defer { callbackLock.unlock() }
@@ -1583,6 +1623,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     }
 
     // MARK: - Track Selection
+
     //
     // Selections are stored so they persist across item changes.
     // The decoder's onTracksDiscovered callback (fired after readyToPlay)
@@ -1644,7 +1685,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             if let match = options.first { item.select(match, in: group) }
         case .index:
             guard let indexStr = _subtitleTrackSelection.value, let index = Int(indexStr),
-                  index >= 0 && index < group.options.count else { return }
+                  index >= 0, index < group.options.count else { return }
             item.select(group.options[index], in: group)
         }
     }
@@ -1662,12 +1703,74 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
             if let match = options.first { item.select(match, in: group) }
         case .index:
             guard let indexStr = _audioTrackSelection.value, let index = Int(indexStr),
-                  index >= 0 && index < group.options.count else { return }
+                  index >= 0, index < group.options.count else { return }
             item.select(group.options[index], in: group)
         }
     }
 
     // MARK: - Public: Player and coordinator access (for VideoView and ads adapters)
+
+    func installCommandGuard(
+        owner: NSObject,
+        block: @escaping (UInt32) -> Bool
+    ) {
+        commandGuardOwner = owner
+        commandGuardBlock = block
+    }
+
+    func clearCommandGuard(owner: NSObject) {
+        guard commandGuardOwner === owner else { return }
+        commandGuardOwner = nil
+        commandGuardBlock = nil
+    }
+
+    private func shouldSuppressCommand(_ commandType: UInt32) -> Bool {
+        commandGuardBlock?(commandType) ?? false
+    }
+
+    func subscribeToDomainEvents(
+        callback: @escaping (Int32, Int32) -> Void
+    ) -> UInt32 {
+        guard let bus = eventBus else { return 0 }
+
+        let box = DomainEventCallbackBox(callback)
+        let boxPtr = Unmanaged.passRetained(box).toOpaque()
+
+        let subscriptionId = aviation_event_bus_subscribe_domain(bus, { event, userData in
+            guard let event, let userData else { return }
+            let type = event.pointee.type
+            let queueIndex = event.pointee.queueIndex
+            let box = Unmanaged<DomainEventCallbackBox>
+                .fromOpaque(userData)
+                .takeUnretainedValue()
+            DispatchQueue.main.async {
+                box.callback(type, queueIndex)
+            }
+        }, boxPtr)
+
+        if subscriptionId == 0 {
+            Unmanaged<DomainEventCallbackBox>.fromOpaque(boxPtr).release()
+            NSLog("[Aviation] subscribeToDomainEvents failed: event bus listener table is full")
+        }
+        return subscriptionId
+    }
+
+    func unsubscribeFromDomainEvents(_ subscriptionId: UInt32) {
+        guard let bus = eventBus else { return }
+        let userData = aviation_event_bus_unsubscribe_domain(
+            bus,
+            subscriptionId
+        )
+        if let userData {
+            Unmanaged<DomainEventCallbackBox>.fromOpaque(userData).release()
+        }
+    }
+
+    func subscribeToStateChanges(
+        callback: @escaping (Int32) -> Void
+    ) -> (() -> Void)? {
+        addStateChangeListener { callback($0.rawValue) }
+    }
 
     /// Expose the event bus pointer for cross-module access (e.g., IMA pipeline integration).
     var eventBus: OpaquePointer? {
@@ -1711,7 +1814,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     }
 
     /// Emit an ad lifecycle event through the C domain event bus.
-    /// Called from the IMA package via AviationEngineRegistry.emitAdDomainEventBlock.
+    /// Called from the IMA attachment bridge.
     func emitAdDomainEvent(
         type: Int32, breakIndex: Int32, breakTimeMs: Double, totalAdsInBreak: Int32,
         adId: String?, title: String?, durationMs: Double, currentMs: Double,
@@ -1832,41 +1935,55 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         defer { callbackLock.unlock() }
         return currentItemChangeEntries
     }
+
     private func snapshotStateEntries() -> [CallbackEntry<(PlaybackState) -> Void>] {
         callbackLock.lock()
         defer { callbackLock.unlock() }
         return stateChangeEntries
     }
+
     private func snapshotMediaPositionEntries() -> [CallbackEntry<(MediaPosition) -> Void>] {
         callbackLock.lock()
         defer { callbackLock.unlock() }
         return mediaPositionChangeEntries
     }
+
     private func snapshotRemoteCommandEntries() -> [CallbackEntry<(RemoteCommandEvent) -> Void>] {
         callbackLock.lock()
         defer { callbackLock.unlock() }
         return remoteCommandEntries
     }
+
     private func snapshotErrorEntries() -> [CallbackEntry<(String, String) -> Void>] {
         callbackLock.lock()
         defer { callbackLock.unlock() }
         return errorEntries
     }
+
     private func snapshotPlaybackEndedEntries() -> [CallbackEntry<() -> Void>] {
         callbackLock.lock()
         defer { callbackLock.unlock() }
         return playbackEndedEntries
     }
+
     private func snapshotQueueEndEntries() -> [CallbackEntry<() -> Void>] {
         callbackLock.lock()
         defer { callbackLock.unlock() }
         return queueEndEntries
     }
+
+    private func snapshotQueueChangeEntries() -> [CallbackEntry<() -> Void>] {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
+        return queueChangeEntries
+    }
+
     private func snapshotPlaybackMetricEntries() -> [CallbackEntry<(PlaybackMetricEvent) -> Void>] {
         callbackLock.lock()
         defer { callbackLock.unlock() }
         return playbackMetricEntries
     }
+
     private func snapshotTracksAvailableEntries() -> [CallbackEntry<(AvailableTracks) -> Void>] {
         callbackLock.lock()
         defer { callbackLock.unlock() }
@@ -1892,6 +2009,21 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         seekPromise = nil
     }
 
+    /// Settle pending promises when a newer transport command replaces them.
+    ///
+    /// Supersession is the caller's own newer intent, not a failure — rejecting
+    /// here turns every quick next/next into a surfaced error. Mirrors
+    /// AVFoundation, where a superseded seek completes with finished=false
+    /// instead of erroring.
+    private func resolvePendingPromises() {
+        safeResolve(loadPromise)
+        loadPromise = nil
+        safeResolve(playPromise)
+        playPromise = nil
+        safeResolve(seekPromise)
+        seekPromise = nil
+    }
+
     private func clearAllCallbacks() {
         stateChangeEntries.removeAll()
         mediaPositionChangeEntries.removeAll()
@@ -1900,6 +2032,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         errorEntries.removeAll()
         playbackEndedEntries.removeAll()
         queueEndEntries.removeAll()
+        queueChangeEntries.removeAll()
         playbackMetricEntries.removeAll()
         tracksAvailableEntries.removeAll()
         _availableSubtitleTracks = []

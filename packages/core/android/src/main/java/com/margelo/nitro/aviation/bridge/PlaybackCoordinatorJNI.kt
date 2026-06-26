@@ -92,7 +92,7 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
         @JvmStatic private external fun nativeQueueClear(ptr: Long)
         @JvmStatic private external fun nativeSkipNext(ptr: Long): Int
         @JvmStatic private external fun nativeSkipPrevious(ptr: Long): Int
-        @JvmStatic private external fun nativeSkipToIndex(ptr: Long, index: Int): Int
+        @JvmStatic private external fun nativeSkipToIndex(ptr: Long, index: Int, autoPlay: Boolean): Int
         @JvmStatic private external fun nativeQueueGetIndex(ptr: Long): Int
         @JvmStatic private external fun nativeQueueGetCount(ptr: Long): Int
         @JvmStatic private external fun nativeQueueSetShuffle(ptr: Long, enabled: Boolean)
@@ -311,9 +311,9 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
         return nativeSkipPrevious(nativePtr)
     }
 
-    fun skipToIndex(index: Int): Int {
+    fun skipToIndex(index: Int, autoPlay: Boolean): Int {
         if (nativePtr == 0L) return -1
-        return nativeSkipToIndex(nativePtr, index)
+        return nativeSkipToIndex(nativePtr, index, autoPlay)
     }
 
     fun queueGetIndex(): Int {

@@ -2,14 +2,29 @@
  * aviation_coordinator.c — Top-level orchestrator implementation.
  *
  * Thread-safe via pthread_mutex. All public methods acquire the mutex.
- * State transitions emit domain events after releasing the mutex
- * (via the EventBus's snapshot-then-fire pattern).
+ * State transitions enqueue domain/command events while the mutex is held,
+ * then flush those events after releasing the mutex.
  */
 
 #include "aviation_coordinator.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define AVIATION_COORDINATOR_MAX_PENDING_EVENTS 16
+
+typedef enum {
+    AVIATION_PENDING_COMMAND,
+    AVIATION_PENDING_DOMAIN,
+} AviationPendingEventType;
+
+typedef struct {
+    AviationPendingEventType type;
+    union {
+        AviationCommandEvent command;
+        AviationDomainEvent domain;
+    } event;
+} AviationPendingEvent;
 
 /* ─── Internal state ──────────────────────────────────────────────── */
 
@@ -27,21 +42,96 @@ struct AviationCoordinator {
     bool was_playing_before_interruption;
     bool in_ad_break;
     bool was_playing_before_ad_break;
+
+    AviationPendingEvent pending_events[AVIATION_COORDINATOR_MAX_PENDING_EVENTS];
+    int pending_event_count;
+    bool pending_event_overflowed;
 };
 
 /* ─── Internal helpers ────────────────────────────────────────────── */
 
+static void enqueue_command_event(AviationCoordinator *coord, const AviationCommandEvent *event) {
+    if (!coord || !event)
+        return;
+    if (coord->pending_event_count >= AVIATION_COORDINATOR_MAX_PENDING_EVENTS) {
+        coord->pending_event_overflowed = true;
+        return;
+    }
+    AviationPendingEvent *pending = &coord->pending_events[coord->pending_event_count++];
+    pending->type = AVIATION_PENDING_COMMAND;
+    pending->event.command = *event;
+    /* Retain for the event's lifetime: the flush runs after the mutex is
+       released, and a racing caller may release the item's handle first. */
+    if (pending->event.command.nativeHandle && coord->retain_fn) {
+        coord->retain_fn(pending->event.command.nativeHandle);
+    }
+}
+
+static void enqueue_domain_event(AviationCoordinator *coord, const AviationDomainEvent *event) {
+    if (!coord || !event)
+        return;
+    if (coord->pending_event_count >= AVIATION_COORDINATOR_MAX_PENDING_EVENTS) {
+        coord->pending_event_overflowed = true;
+        return;
+    }
+    AviationPendingEvent *pending = &coord->pending_events[coord->pending_event_count++];
+    pending->type = AVIATION_PENDING_DOMAIN;
+    pending->event.domain = *event;
+}
+
+static void context_enqueue_command(void *user_data, const AviationCommandEvent *event) {
+    enqueue_command_event((AviationCoordinator *)user_data, event);
+}
+
+static void context_enqueue_domain(void *user_data, const AviationDomainEvent *event) {
+    enqueue_domain_event((AviationCoordinator *)user_data, event);
+}
+
+static void unlock_and_emit_pending(AviationCoordinator *coord) {
+    int count = coord->pending_event_count;
+    bool overflowed = coord->pending_event_overflowed;
+    AviationPendingEvent *pending = NULL;
+
+    if (count > 0) {
+        pending = (AviationPendingEvent *)malloc((size_t)count * sizeof(AviationPendingEvent));
+    }
+    if (pending) {
+        memcpy(pending, coord->pending_events, (size_t)count * sizeof(AviationPendingEvent));
+    } else if (count > 0) {
+        count = 0;
+        overflowed = true;
+    }
+    coord->pending_event_count = 0;
+    coord->pending_event_overflowed = false;
+
+    pthread_mutex_unlock(&coord->mutex);
+
+    for (int i = 0; i < count; i++) {
+        if (pending[i].type == AVIATION_PENDING_COMMAND) {
+            aviation_event_bus_emit_command(coord->event_bus, &pending[i].event.command);
+            if (pending[i].event.command.nativeHandle && coord->release_fn) {
+                coord->release_fn(pending[i].event.command.nativeHandle);
+            }
+        } else {
+            aviation_event_bus_emit_domain(coord->event_bus, &pending[i].event.domain);
+        }
+    }
+
+    if (overflowed) {
+        AviationDomainEvent evt;
+        memset(&evt, 0, sizeof(evt));
+        evt.type = AVIATION_EVT_ERROR_OCCURRED;
+        strncpy(evt.errorMessage, "Coordinator pending event buffer overflowed", AVIATION_MAX_ERROR_LEN - 1);
+        strncpy(evt.errorCode, "EVENT_OVERFLOW", AVIATION_MAX_ERROR_CODE_LEN - 1);
+        aviation_event_bus_emit_domain(coord->event_bus, &evt);
+    }
+
+    free(pending);
+}
+
 /**
  * Perform a state transition. Must be called with mutex held.
- * The event bus emits via snapshot-then-fire, so it is safe to hold
- * the mutex during emit (the bus copies listeners under its own lock
- * and fires outside of it).
- *
- * HOWEVER: if a listener calls back into the coordinator, it will
- * deadlock because we hold the coordinator mutex. To avoid this,
- * we rely on the convention that listeners MUST NOT re-enter the
- * coordinator synchronously. In practice, all bridge layers dispatch
- * callbacks asynchronously (to main thread or a handler thread).
+ * Events are enqueued and flushed by unlock_and_emit_pending().
  */
 static void transition(AviationCoordinator *coord, AviationPlaybackState new_state) {
     AviationPlaybackState old_state = coord->state;
@@ -53,7 +143,7 @@ static void transition(AviationCoordinator *coord, AviationPlaybackState new_sta
         evt.type = AVIATION_EVT_STATE_CHANGED;
         evt.oldState = (int32_t)old_state;
         evt.newState = (int32_t)new_state;
-        aviation_event_bus_emit_domain(coord->event_bus, &evt);
+        enqueue_domain_event(coord, &evt);
     }
 }
 
@@ -67,7 +157,7 @@ static void emit_queue_mutated(AviationCoordinator *coord) {
     AviationDomainEvent evt;
     memset(&evt, 0, sizeof(evt));
     evt.type = AVIATION_EVT_QUEUE_ITEM_CHANGED;
-    aviation_event_bus_emit_domain(coord->event_bus, &evt);
+    enqueue_domain_event(coord, &evt);
 }
 
 static void emit_current_item_changed(AviationCoordinator *coord) {
@@ -77,7 +167,7 @@ static void emit_current_item_changed(AviationCoordinator *coord) {
     evt.item = coord->context.current_item;
     evt.itemSource = coord->context.item_source;
     evt.queueIndex = coord->context.queue_index;
-    aviation_event_bus_emit_domain(coord->event_bus, &evt);
+    enqueue_domain_event(coord, &evt);
 }
 
 /* ─── Lifecycle ───────────────────────────────────────────────────── */
@@ -99,6 +189,9 @@ AviationCoordinator *aviation_coordinator_create(NativeHandleRetain retain_fn, N
     }
 
     aviation_context_init(&coord->context, coord->event_bus);
+    coord->context.command_emitter = context_enqueue_command;
+    coord->context.domain_emitter = context_enqueue_domain;
+    coord->context.emitter_user_data = coord;
 
     coord->queue = aviation_queue_create();
     if (!coord->queue) {
@@ -120,6 +213,15 @@ void aviation_coordinator_destroy(AviationCoordinator *coord) {
         coord->release_fn(coord->context.current_item.nativeHandle);
     }
 
+    /* Drain unflushed pending events that hold event-lifetime retains */
+    for (int i = 0; i < coord->pending_event_count; i++) {
+        AviationPendingEvent *p = &coord->pending_events[i];
+        if (p->type == AVIATION_PENDING_COMMAND && p->event.command.nativeHandle && coord->release_fn) {
+            coord->release_fn(p->event.command.nativeHandle);
+        }
+    }
+    coord->pending_event_count = 0;
+
     aviation_event_bus_remove_all_listeners(coord->event_bus);
     aviation_event_bus_destroy(coord->event_bus);
     aviation_queue_destroy(coord->queue);
@@ -129,8 +231,8 @@ void aviation_coordinator_destroy(AviationCoordinator *coord) {
 
 /* ─── Inbound commands ────────────────────────────────────────────── */
 
-void aviation_coordinator_load(AviationCoordinator *coord, const AviationMediaItem *item,
-                               AviationItemSource source, int queue_index) {
+void aviation_coordinator_load(AviationCoordinator *coord, const AviationMediaItem *item, AviationItemSource source,
+                               int queue_index) {
     if (!coord || !item)
         return;
 
@@ -169,7 +271,7 @@ void aviation_coordinator_load(AviationCoordinator *coord, const AviationMediaIt
     AviationStateResult r = aviation_state_play(coord->state, &coord->context);
     apply_state_result(coord, r);
 
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 void aviation_coordinator_load_and_play(AviationCoordinator *coord, const AviationMediaItem *item,
@@ -212,7 +314,7 @@ void aviation_coordinator_load_and_play(AviationCoordinator *coord, const Aviati
     AviationStateResult r = aviation_state_play(coord->state, &coord->context);
     apply_state_result(coord, r);
 
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 void aviation_coordinator_play(AviationCoordinator *coord) {
@@ -223,7 +325,7 @@ void aviation_coordinator_play(AviationCoordinator *coord) {
     AviationStateResult r = aviation_state_play(coord->state, &coord->context);
     apply_state_result(coord, r);
 
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 void aviation_coordinator_pause(AviationCoordinator *coord) {
@@ -235,7 +337,7 @@ void aviation_coordinator_pause(AviationCoordinator *coord) {
     AviationStateResult r = aviation_state_pause(coord->state, &coord->context);
     apply_state_result(coord, r);
 
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 void aviation_coordinator_seek_to(AviationCoordinator *coord, int64_t position_ms) {
@@ -246,7 +348,7 @@ void aviation_coordinator_seek_to(AviationCoordinator *coord, int64_t position_m
     AviationStateResult r = aviation_state_seek(coord->state, position_ms, &coord->context);
     apply_state_result(coord, r);
 
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 void aviation_coordinator_stop(AviationCoordinator *coord) {
@@ -269,7 +371,7 @@ void aviation_coordinator_stop(AviationCoordinator *coord) {
     coord->context.item_source = AVIATION_SOURCE_NONE;
     coord->context.queue_index = -1;
 
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 void aviation_coordinator_set_rate(AviationCoordinator *coord, double rate) {
@@ -283,15 +385,15 @@ void aviation_coordinator_set_rate(AviationCoordinator *coord, double rate) {
     memset(&cmd, 0, sizeof(cmd));
     cmd.type = AVIATION_CMD_DECODER_SET_RATE;
     cmd.rate = rate;
-    aviation_event_bus_emit_command(coord->event_bus, &cmd);
+    enqueue_command_event(coord, &cmd);
 
     AviationDomainEvent evt;
     memset(&evt, 0, sizeof(evt));
     evt.type = AVIATION_EVT_RATE_CHANGED;
     evt.rate = rate;
-    aviation_event_bus_emit_domain(coord->event_bus, &evt);
+    enqueue_domain_event(coord, &evt);
 
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 void aviation_coordinator_set_volume(AviationCoordinator *coord, double volume) {
@@ -305,9 +407,9 @@ void aviation_coordinator_set_volume(AviationCoordinator *coord, double volume) 
     memset(&cmd, 0, sizeof(cmd));
     cmd.type = AVIATION_CMD_DECODER_SET_VOLUME;
     cmd.volume = volume;
-    aviation_event_bus_emit_command(coord->event_bus, &cmd);
+    enqueue_command_event(coord, &cmd);
 
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 void aviation_coordinator_set_muted(AviationCoordinator *coord, bool muted) {
@@ -321,9 +423,9 @@ void aviation_coordinator_set_muted(AviationCoordinator *coord, bool muted) {
     memset(&cmd, 0, sizeof(cmd));
     cmd.type = AVIATION_CMD_DECODER_SET_MUTED;
     cmd.muted = muted;
-    aviation_event_bus_emit_command(coord->event_bus, &cmd);
+    enqueue_command_event(coord, &cmd);
 
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 void aviation_coordinator_set_loop(AviationCoordinator *coord, bool loop) {
@@ -331,7 +433,7 @@ void aviation_coordinator_set_loop(AviationCoordinator *coord, bool loop) {
         return;
     pthread_mutex_lock(&coord->mutex);
     coord->context.loop = loop;
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 /* ─── Queue operations ────────────────────────────────────────────── */
@@ -343,7 +445,7 @@ int aviation_coordinator_queue_set(AviationCoordinator *coord, const AviationMed
     int result = aviation_queue_set(coord->queue, items, count);
     if (result == 0)
         emit_queue_mutated(coord);
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
     return result;
 }
 
@@ -354,7 +456,7 @@ int aviation_coordinator_queue_add(AviationCoordinator *coord, const AviationMed
     int result = aviation_queue_add(coord->queue, item);
     if (result == 0)
         emit_queue_mutated(coord);
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
     return result;
 }
 
@@ -366,7 +468,7 @@ int aviation_coordinator_queue_insert_after(AviationCoordinator *coord, const Av
     int result = aviation_queue_insert_after(coord->queue, item, after_index);
     if (result == 0)
         emit_queue_mutated(coord);
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
     return result;
 }
 
@@ -377,7 +479,7 @@ int aviation_coordinator_queue_remove(AviationCoordinator *coord, int index) {
     int result = aviation_queue_remove(coord->queue, index);
     if (result == 0)
         emit_queue_mutated(coord);
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
     return result;
 }
 
@@ -388,7 +490,7 @@ int aviation_coordinator_queue_move(AviationCoordinator *coord, int from_index, 
     int result = aviation_queue_move(coord->queue, from_index, to_index);
     if (result == 0)
         emit_queue_mutated(coord);
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
     return result;
 }
 
@@ -398,7 +500,7 @@ void aviation_coordinator_queue_clear(AviationCoordinator *coord) {
     pthread_mutex_lock(&coord->mutex);
     aviation_queue_clear(coord->queue);
     emit_queue_mutated(coord);
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 int aviation_coordinator_skip_next(AviationCoordinator *coord) {
@@ -412,15 +514,15 @@ int aviation_coordinator_skip_next(AviationCoordinator *coord) {
         AviationDomainEvent evt;
         memset(&evt, 0, sizeof(evt));
         evt.type = AVIATION_EVT_QUEUE_END;
-        aviation_event_bus_emit_domain(coord->event_bus, &evt);
-        pthread_mutex_unlock(&coord->mutex);
+        enqueue_domain_event(coord, &evt);
+        unlock_and_emit_pending(coord);
         return -1;
     }
 
     aviation_queue_set_index(coord->queue, next_index);
     const AviationMediaItem *item = aviation_queue_get_item(coord->queue, next_index);
     if (!item) {
-        pthread_mutex_unlock(&coord->mutex);
+        unlock_and_emit_pending(coord);
         return -1;
     }
 
@@ -452,7 +554,7 @@ int aviation_coordinator_skip_next(AviationCoordinator *coord) {
     AviationStateResult r = aviation_state_play(coord->state, &coord->context);
     apply_state_result(coord, r);
 
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
     return next_index;
 }
 
@@ -463,14 +565,14 @@ int aviation_coordinator_skip_previous(AviationCoordinator *coord) {
 
     int prev_index = aviation_queue_resolve_previous(coord->queue);
     if (prev_index < 0) {
-        pthread_mutex_unlock(&coord->mutex);
+        unlock_and_emit_pending(coord);
         return -1;
     }
 
     aviation_queue_set_index(coord->queue, prev_index);
     const AviationMediaItem *item = aviation_queue_get_item(coord->queue, prev_index);
     if (!item) {
-        pthread_mutex_unlock(&coord->mutex);
+        unlock_and_emit_pending(coord);
         return -1;
     }
 
@@ -501,18 +603,22 @@ int aviation_coordinator_skip_previous(AviationCoordinator *coord) {
     AviationStateResult r = aviation_state_play(coord->state, &coord->context);
     apply_state_result(coord, r);
 
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
     return prev_index;
 }
 
 int aviation_coordinator_skip_to_index(AviationCoordinator *coord, int index) {
+    return aviation_coordinator_skip_to_index_ex(coord, index, true);
+}
+
+int aviation_coordinator_skip_to_index_ex(AviationCoordinator *coord, int index, bool auto_play) {
     if (!coord)
         return -1;
     pthread_mutex_lock(&coord->mutex);
 
     const AviationMediaItem *item = aviation_queue_get_item(coord->queue, index);
     if (!item) {
-        pthread_mutex_unlock(&coord->mutex);
+        unlock_and_emit_pending(coord);
         return -1;
     }
 
@@ -533,7 +639,9 @@ int aviation_coordinator_skip_to_index(AviationCoordinator *coord, int index) {
     coord->context.has_current_item = true;
     coord->context.item_source = AVIATION_SOURCE_QUEUE;
     coord->context.queue_index = index;
-    coord->auto_play_pending = true;
+    /* auto_play controls whether READY auto-advances to PLAYING. When false the
+       item loads and settles at READY without an audible start. */
+    coord->auto_play_pending = auto_play;
 
     /* Retain new nativeHandle */
     if (item->nativeHandle && coord->retain_fn) {
@@ -542,10 +650,12 @@ int aviation_coordinator_skip_to_index(AviationCoordinator *coord, int index) {
 
     emit_current_item_changed(coord);
 
+    /* Both paths transition IDLE/STOPPED -> LOADING; only auto_play_pending
+       differs, exactly like load() vs load_and_play(). */
     AviationStateResult r = aviation_state_play(coord->state, &coord->context);
     apply_state_result(coord, r);
 
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
     return 0;
 }
 
@@ -592,7 +702,7 @@ void aviation_coordinator_queue_set_shuffle(AviationCoordinator *coord, bool ena
     pthread_mutex_lock(&coord->mutex);
     aviation_queue_set_shuffle(coord->queue, enabled);
     emit_queue_mutated(coord);
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 bool aviation_coordinator_queue_get_shuffle(const AviationCoordinator *coord) {
@@ -610,7 +720,7 @@ void aviation_coordinator_queue_set_repeat(AviationCoordinator *coord, AviationR
     pthread_mutex_lock(&coord->mutex);
     aviation_queue_set_repeat(coord->queue, mode);
     emit_queue_mutated(coord);
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 AviationRepeatMode aviation_coordinator_queue_get_repeat(const AviationCoordinator *coord) {
@@ -665,7 +775,7 @@ void aviation_coordinator_content_pause_requested(AviationCoordinator *coord) {
     AviationStateResult r = aviation_state_pause(coord->state, &coord->context);
     apply_state_result(coord, r);
 
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 void aviation_coordinator_content_resume_requested(AviationCoordinator *coord) {
@@ -692,14 +802,14 @@ void aviation_coordinator_content_resume_requested(AviationCoordinator *coord) {
             AviationCommandEvent cmd;
             memset(&cmd, 0, sizeof(cmd));
             cmd.type = AVIATION_CMD_DECODER_PLAY;
-            aviation_event_bus_emit_command(coord->event_bus, &cmd);
+            enqueue_command_event(coord, &cmd);
         } else {
             AviationStateResult r = aviation_state_play(coord->state, &coord->context);
             apply_state_result(coord, r);
         }
     }
 
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 bool aviation_coordinator_is_in_ad_break(const AviationCoordinator *coord) {
@@ -726,9 +836,9 @@ void aviation_coordinator_on_decoder_event(AviationCoordinator *coord, const Avi
         memset(&evt, 0, sizeof(evt));
         evt.type = AVIATION_EVT_POSITION_UPDATED;
         evt.position = event->position;
-        aviation_event_bus_emit_domain(coord->event_bus, &evt);
+        enqueue_domain_event(coord, &evt);
 
-        pthread_mutex_unlock(&coord->mutex);
+        unlock_and_emit_pending(coord);
         return;
     }
 
@@ -741,12 +851,11 @@ void aviation_coordinator_on_decoder_event(AviationCoordinator *coord, const Avi
            legacy combined bitrateBps for adapters that haven't been
            updated yet (e.g., Android's JNI inbound path currently only
            populates bitrateBps). */
-        evt.videoBitrateBps = event->videoBitrateBps
-            ? event->videoBitrateBps : event->bitrateBps;
+        evt.videoBitrateBps = event->videoBitrateBps ? event->videoBitrateBps : event->bitrateBps;
         evt.audioBitrateBps = event->audioBitrateBps;
-        aviation_event_bus_emit_domain(coord->event_bus, &evt);
+        enqueue_domain_event(coord, &evt);
 
-        pthread_mutex_unlock(&coord->mutex);
+        unlock_and_emit_pending(coord);
         return;
     }
 
@@ -761,7 +870,7 @@ void aviation_coordinator_on_decoder_event(AviationCoordinator *coord, const Avi
         apply_state_result(coord, play_r);
     }
 
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 void aviation_coordinator_on_interruption(AviationCoordinator *coord, bool began, bool should_resume) {
@@ -779,7 +888,7 @@ void aviation_coordinator_on_interruption(AviationCoordinator *coord, bool began
         apply_state_result(coord, r);
     }
 
-    pthread_mutex_unlock(&coord->mutex);
+    unlock_and_emit_pending(coord);
 }
 
 /* ─── State queries ───────────────────────────────────────────────── */

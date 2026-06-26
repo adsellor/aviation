@@ -85,12 +85,15 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
     private val container = FabricAwareFrameLayout(viewContext)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var attachedEngine: HybridPlaybackEngine? = null
+    @Volatile private var attachmentGeneration = 0
 
     private var playerView: PlayerView
 
     private var _pipEnabled = false
+    private var _playInBackground = false
     private var isInPip = false
     private var pipFragmentTag: String? = null
+    private var pipFragmentGeneration = 0
     private var pipReceiverRegistered = false
 
     /** Saved visibility of root view children before PiP reparenting. */
@@ -164,6 +167,17 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
             mainHandler.post { updatePipParams() }
         }
 
+    // Background audio continuation. On Android, ExoPlayer keeps decoding while
+    // the app is backgrounded as long as the player is not released, so there is
+    // no AVPlayerLayer-style detach to perform here; reliable background/lock-
+    // screen playback is governed by the Media3 session (see Media3SessionAdapter).
+    // We store the flag for parity with the shared spec and future use.
+    override var playInBackground: Boolean
+        get() = _playInBackground
+        set(value) {
+            _playInBackground = value
+        }
+
     // PiP overlay actions are hardcoded: [skip back] [play/pause] [skip forward].
     // No need for a configurable prop — AVKit manages iOS PiP controls
     // automatically, and Android PiP only supports 3 actions max.
@@ -208,6 +222,7 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
         }
 
     private var _surfaceType: SurfaceType = SurfaceType.SURFACEVIEW
+    private var surfaceSwitchGeneration = 0
     override var surfaceType: SurfaceType
         get() = _surfaceType
         set(value) {
@@ -223,9 +238,12 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
         get() = _adTagUrl
         set(value) {
             _adTagUrl = value
-            // Publish to the shared registry so the IMA plugin can read it
-            // during its attach callback without needing a direct reference.
-            AviationVideoViewPluginRegistry.adTagUrl = value
+            val engine = attachedEngine ?: return
+            mainHandler.post {
+                if (attachedEngine === engine) {
+                    AviationVideoViewPluginRegistry.notifyAdTagUrlChanged(engine, value)
+                }
+            }
         }
 
     // -- Source & AutoPlay --
@@ -337,7 +355,10 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
         if (isDebuggable(viewContext)) Log.d(TAG, "attachEngine called, hybridEngine=$hybridEngine")
         val oldEngine = attachedEngine
         attachedEngine = hybridEngine
+        val generation = ++attachmentGeneration
         mainHandler.post {
+            if (attachmentGeneration != generation || attachedEngine !== hybridEngine) return@post
+
             // Remove listeners from old engine's player on the main thread.
             oldEngine?.underlyingPlayer?.removeListener(pipPlaybackListener)
             oldEngine?.underlyingPlayer?.removeListener(trackSelectionListener)
@@ -345,22 +366,32 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
             // Notify plugins immediately so they can set up hooks on the
             // decoder adapter (ad overlay, IMA integration, etc.) BEFORE
             // the first loadAndPlay() triggers ExoPlayer creation.
-            AviationVideoViewPluginRegistry.notifyAttached(playerView, container)
+            AviationVideoViewPluginRegistry.notifyAttached(
+                playerView,
+                container,
+                hybridEngine,
+                _adTagUrl
+            )
 
             // Attach ExoPlayer to the PlayerView if already built,
             // otherwise poll until it's created (deferred creation).
-            tryAttachExoPlayer(hybridEngine, 0)
+            tryAttachExoPlayer(hybridEngine, 0, generation)
 
             // If source was set before engine was attached, load it now.
             loadSourceIfReady()
         }
     }
 
-    private fun tryAttachExoPlayer(hybridEngine: HybridPlaybackEngine, attempt: Int) {
+    private fun tryAttachExoPlayer(hybridEngine: HybridPlaybackEngine, attempt: Int, generation: Int) {
+        if (attachmentGeneration != generation) return
         if (attachedEngine !== hybridEngine) return
         val exo = hybridEngine.underlyingPlayer
         if (exo != null) {
+            playerView.player?.removeListener(pipPlaybackListener)
+            playerView.player?.removeListener(trackSelectionListener)
             playerView.player = exo
+            exo.removeListener(pipPlaybackListener)
+            exo.removeListener(trackSelectionListener)
             exo.addListener(pipPlaybackListener)
             exo.addListener(trackSelectionListener)
             if (isDebuggable(viewContext)) Log.d(TAG, "attached exo attempt=$attempt surface=$_surfaceType")
@@ -371,7 +402,7 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
         } else if (attempt < 50) {
             // Poll with longer window (50 × 100ms = 5s) since ExoPlayer
             // creation is deferred until the first handleLoad() call.
-            mainHandler.postDelayed({ tryAttachExoPlayer(hybridEngine, attempt + 1) }, 100)
+            mainHandler.postDelayed({ tryAttachExoPlayer(hybridEngine, attempt + 1, generation) }, 100)
         } else {
             Log.w(TAG, "attachEngine: ExoPlayer not built after $attempt polls — will attach when player is ready")
         }
@@ -380,10 +411,13 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
     override fun detachEngine() {
         val oldEngine = attachedEngine
         attachedEngine = null
+        attachmentGeneration++
         mainHandler.post {
             oldEngine?.underlyingPlayer?.removeListener(pipPlaybackListener)
             oldEngine?.underlyingPlayer?.removeListener(trackSelectionListener)
-            playerView.player = null
+            if (playerView.player === oldEngine?.underlyingPlayer || attachedEngine == null) {
+                playerView.player = null
+            }
             // Notify plugins
             AviationVideoViewPluginRegistry.notifyDetached()
         }
@@ -725,11 +759,17 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
             return
         }
         val fragment = PipHelperFragment(this)
+        val generation = ++pipFragmentGeneration
         pipFragmentTag = fragment.fragmentTag
         // Post to avoid "FragmentManager is already executing transactions" when
         // onViewAttachedToWindow fires inside a react-native-screens transaction.
         mainHandler.post {
-            if (!activity.isFinishing && !activity.isDestroyed) {
+            if (pipFragmentGeneration == generation &&
+                pipFragmentTag == fragment.fragmentTag &&
+                container.isAttachedToWindow &&
+                !activity.isFinishing &&
+                !activity.isDestroyed
+            ) {
                 activity.supportFragmentManager.beginTransaction()
                     .add(fragment, fragment.fragmentTag)
                     .commitAllowingStateLoss()
@@ -738,13 +778,14 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
     }
 
     private fun removePipHelperFragment() {
-        val activity = findActivity(container.context) as? FragmentActivity ?: return
+        pipFragmentGeneration++
         val tag = pipFragmentTag ?: return
+        pipFragmentTag = null
+        val activity = findActivity(container.context) as? FragmentActivity ?: return
         val fragment = activity.supportFragmentManager.findFragmentByTag(tag) ?: return
         activity.supportFragmentManager.beginTransaction()
             .remove(fragment)
             .commitAllowingStateLoss()
-        pipFragmentTag = null
     }
 
     // -- Private --
@@ -774,6 +815,7 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
     private fun switchSurfaceType() {
         val oldView = playerView
         val exo = oldView.player
+        val generation = ++surfaceSwitchGeneration
         if (isDebuggable(viewContext)) Log.d(TAG, "switchSurfaceType START: target=$_surfaceType exo=$exo")
 
         // Inflate the new PlayerView.
@@ -787,13 +829,21 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
 
             if (textureView.isAvailable) {
                 // Already available (unlikely on fresh inflate, but handle it).
-                finishSwitch(oldView, newView, exo)
+                if (generation == surfaceSwitchGeneration && playerView === oldView) {
+                    finishSwitch(oldView, newView, exo)
+                } else {
+                    removeDetachedSurfaceView(newView)
+                }
             } else {
                 textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
                         if (isDebuggable(viewContext)) Log.d(TAG, "TextureView surface available ${w}x${h}")
                         textureView.surfaceTextureListener = null
-                        finishSwitch(oldView, newView, exo)
+                        if (generation == surfaceSwitchGeneration && playerView === oldView) {
+                            finishSwitch(oldView, newView, exo)
+                        } else {
+                            removeDetachedSurfaceView(newView)
+                        }
                     }
                     override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
                     override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
@@ -824,6 +874,11 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
         container.removeView(oldView)
         playerView = newView
         if (isDebuggable(viewContext)) Log.d(TAG, "switchSurfaceType DONE (TextureView)")
+    }
+
+    private fun removeDetachedSurfaceView(view: PlayerView) {
+        view.player = null
+        (view.parent as? ViewGroup)?.removeView(view)
     }
 
     private fun applyVideoTrackSelection() {

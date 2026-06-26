@@ -1,136 +1,109 @@
-#import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
+#import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
+typedef void (^AviationVoidBlock)(void);
+typedef BOOL (^AviationCommandGuardBlock)(uint32_t commandType);
+typedef uint32_t (^AviationDomainEventSubscribeBlock)(void (^callback)(int32_t type, int32_t queueIndex));
+typedef void (^AviationDomainEventUnsubscribeBlock)(uint32_t subscriptionId);
+typedef void (^AviationStateChangeUnsubscribeBlock)(void);
+typedef AviationStateChangeUnsubscribeBlock _Nullable (^AviationStateChangeSubscribeBlock)(void (^callback)(int32_t state));
+typedef void (^AviationSetAdModeBlock)(NSString *title, double durationSeconds);
+typedef void (^AviationEmitAdDomainEventBlock)(int32_t type,
+    int32_t breakIndex, double breakTimeMs, int32_t totalAdsInBreak,
+    NSString *_Nullable adId, NSString *_Nullable title,
+    double durationMs, double currentMs,
+    int32_t adIndexInBreak, int32_t adTotalAdsInBreak,
+    BOOL isSkippable, double skipOffsetMs,
+    NSString *_Nullable errorMessage);
+typedef void (^AviationInstallCommandGuardBlock)(NSObject *owner, AviationCommandGuardBlock block);
+typedef void (^AviationClearCommandGuardBlock)(NSObject *owner);
+
 // ---------------------------------------------------------------------------
-// VideoViewPlugin — protocol for plugins that hook into the VideoView lifecycle
+// VideoView attachment
 // ---------------------------------------------------------------------------
 
 /**
- * AviationVideoViewPlugin — Implemented by external packages (e.g., IMA ads)
- * to hook into the core VideoView's lifecycle.
+ * Per-engine attachment passed to optional VideoView sidecars such as IMA.
  *
- * When a VideoView attaches an AVPlayer, it iterates all registered plugins
- * and calls `onVideoViewAttached:container:viewController:`. The plugin can
- * add its own overlay views (e.g., ad container) to the provided container.
- *
- * When the VideoView detaches, `onVideoViewDetached` is called so plugins
- * can clean up.
+ * This object deliberately carries the concrete engine identity and callbacks
+ * instead of exposing process-global "current engine" state.
  */
-@protocol AviationVideoViewPlugin <NSObject>
+@interface AviationVideoViewAttachment : NSObject
 
-/// Called when a VideoView attaches an AVPlayer.
-/// - Parameters:
-///   - player: The AVPlayer being rendered.
-///   - container: The VideoView's container UIView. Plugins may add subviews.
-///   - viewController: The nearest UIViewController (may be nil during setup).
-- (void)onVideoViewAttachedWithPlayer:(AVPlayer *)player
-                             container:(UIView *)container
-                        viewController:(nullable UIViewController *)viewController;
+@property (nonatomic, weak, nullable) AVPlayer *player;
+@property (nonatomic, copy) NSString *engineId;
+@property (nonatomic, copy) NSString *adTagUrl;
 
-/// Called when a VideoView detaches its AVPlayer.
-- (void)onVideoViewDetached;
+@property (nonatomic, copy, nullable) AviationVoidBlock contentPauseBlock;
+@property (nonatomic, copy, nullable) AviationVoidBlock contentResumeBlock;
+@property (nonatomic, copy, nullable) AviationSetAdModeBlock setAdModeBlock;
+@property (nonatomic, copy, nullable) AviationVoidBlock clearAdModeBlock;
+@property (nonatomic, copy, nullable) AviationInstallCommandGuardBlock installCommandGuardBlock;
+@property (nonatomic, copy, nullable) AviationClearCommandGuardBlock clearCommandGuardBlock;
+@property (nonatomic, copy, nullable) AviationDomainEventSubscribeBlock domainEventSubscribeBlock;
+@property (nonatomic, copy, nullable) AviationDomainEventUnsubscribeBlock domainEventUnsubscribeBlock;
+@property (nonatomic, copy, nullable) AviationEmitAdDomainEventBlock emitAdDomainEventBlock;
+@property (nonatomic, copy, nullable) AviationStateChangeSubscribeBlock stateChangeSubscribeBlock;
+
+- (instancetype)initWithPlayer:(AVPlayer *)player
+                       engineId:(NSString *)engineId
+                       adTagUrl:(NSString *)adTagUrl;
+
+- (void)contentPauseRequested;
+- (void)contentResumeRequested;
+- (void)setNowPlayingAdModeWithTitle:(NSString *)title durationSeconds:(double)durationSeconds NS_SWIFT_NAME(setNowPlayingAdMode(withTitle:durationSeconds:));
+- (void)clearNowPlayingAdMode;
+- (void)installCommandGuardWithOwner:(NSObject *)owner block:(AviationCommandGuardBlock)block;
+- (void)clearCommandGuardWithOwner:(NSObject *)owner;
+- (uint32_t)subscribeToDomainEvents:(void (^)(int32_t type, int32_t queueIndex))callback NS_SWIFT_NAME(subscribe(toDomainEvents:));
+- (void)unsubscribeDomainEvent:(uint32_t)subscriptionId;
+- (void)emitAdDomainEventWithType:(int32_t)type
+                       breakIndex:(int32_t)breakIndex
+                       breakTimeMs:(double)breakTimeMs
+                   totalAdsInBreak:(int32_t)totalAdsInBreak
+                              adId:(nullable NSString *)adId
+                             title:(nullable NSString *)title
+                        durationMs:(double)durationMs
+                         currentMs:(double)currentMs
+                    adIndexInBreak:(int32_t)adIndexInBreak
+               adTotalAdsInBreak:(int32_t)adTotalAdsInBreak
+                       isSkippable:(BOOL)isSkippable
+                      skipOffsetMs:(double)skipOffsetMs
+                      errorMessage:(nullable NSString *)errorMessage NS_SWIFT_NAME(emitAdDomainEvent(withType:breakIndex:breakTimeMs:totalAdsInBreak:adId:title:durationMs:currentMs:adIndexInBreak:adTotalAdsInBreak:isSkippable:skipOffsetMs:errorMessage:));
+- (nullable AviationStateChangeUnsubscribeBlock)subscribeToStateChanges:(void (^)(int32_t state))callback NS_SWIFT_NAME(subscribe(toStateChanges:));
 
 @end
 
 // ---------------------------------------------------------------------------
-// AviationEngineRegistry
+// VideoView plugin registry
 // ---------------------------------------------------------------------------
 
+@protocol AviationVideoViewPlugin <NSObject>
+
+- (void)onVideoViewAttachedWithAttachment:(AviationVideoViewAttachment *)attachment
+                                container:(UIView *)container
+                           viewController:(nullable UIViewController *)viewController;
+
+- (void)onVideoViewDetached;
+
+@end
+
 /**
- * AviationEngineRegistry — Pure ObjC registry for cross-package access
- * to the singleton PlaybackEngine's AVPlayer and coordinator actions.
+ * Pure ObjC plugin registry for optional native VideoView sidecars.
  *
- * Plugin packages (e.g., @aviation/ima-ads) cannot `import Aviation`
- * because the Aviation module's umbrella header includes C++ (.hpp) files.
- * This ObjC class is imported directly via header search paths.
- *
- * The Aviation module's Swift code sets these values when the engine
- * is created, and plugin Swift code reads them.
+ * Plugin packages import this ObjC header directly because importing the
+ * Aviation Swift module from plugin pods is not reliable with C++ headers.
  */
 @interface AviationEngineRegistry : NSObject
 
-/// The underlying AVPlayer from the singleton PlaybackEngine.
-@property (class, nonatomic, weak, nullable) AVPlayer *avPlayer;
-
-/// Block called to pause content (for ad breaks).
-@property (class, nonatomic, copy, nullable) void (^contentPauseBlock)(void);
-
-/// Block called to resume content (after ad breaks).
-@property (class, nonatomic, copy, nullable) void (^contentResumeBlock)(void);
-
-/// Block called to set now playing ad mode (title, durationSeconds).
-@property (class, nonatomic, copy, nullable) void (^setAdModeBlock)(NSString *title, double durationSeconds);
-
-/// Block called to clear now playing ad mode and restore content metadata.
-@property (class, nonatomic, copy, nullable) void (^clearAdModeBlock)(void);
-
-// MARK: - Command Guard & Event Bus (Pipeline Integration)
-
-/// Block that returns YES if the given command type should be suppressed.
-/// Used by IMA command guard to block play/seek during ad breaks.
-@property (class, nonatomic, copy, nullable) BOOL (^commandGuardBlock)(uint32_t commandType);
-
-/// Block to subscribe to domain events. Takes a callback block and returns subscription ID.
-/// Wraps aviation_event_bus_subscribe_domain() for cross-module access.
-@property (class, nonatomic, copy, nullable) uint32_t (^domainEventSubscribeBlock)(void (^_Nonnull callback)(int32_t type, int32_t queueIndex));
-
-/// Block to unsubscribe from domain events. Takes subscription ID.
-@property (class, nonatomic, copy, nullable) void (^domainEventUnsubscribeBlock)(uint32_t subscriptionId);
-
-/// Block to emit an ad domain event through the C event bus.
-/// Parameters map to AviationAdBreakInfo + AviationAdInfo + error message fields.
-@property (class, nonatomic, copy, nullable) void (^emitAdDomainEventBlock)(int32_t type,
-    int32_t breakIndex, double breakTimeMs, int32_t totalAdsInBreak,
-    NSString * _Nullable adId, NSString * _Nullable title,
-    double durationMs, double currentMs,
-    int32_t adIndexInBreak, int32_t adTotalAdsInBreak,
-    BOOL isSkippable, double skipOffsetMs,
-    NSString * _Nullable errorMessage);
-
-/// Convenience: call contentPauseBlock if set.
-+ (void)contentPauseRequested;
-
-/// Convenience: call contentResumeBlock if set.
-+ (void)contentResumeRequested;
-
-/// Convenience: call setAdModeBlock if set.
-+ (void)setNowPlayingAdModeWithTitle:(NSString *)title durationSeconds:(double)durationSeconds;
-
-/// Convenience: call clearAdModeBlock if set.
-+ (void)clearNowPlayingAdMode;
-
-// MARK: - Engine State Change Subscription
-
-/// Block to subscribe to engine playback state changes.
-/// Takes a state-change callback (state as int32: 0=idle,1=loading,2=ready,3=playing,4=paused,5=buffering,6=stopped,7=error)
-/// and returns an unsubscribe block. Set by core when the engine is wired.
-/// IMA uses this to hook into 'ready' state without importing HybridPlaybackEngine.
-@property (class, nonatomic, copy, nullable) void (^ _Nullable (^stateChangeSubscribeBlock)(void (^_Nonnull callback)(int32_t state)))(void);
-
-// MARK: - Ad Tag URL
-
-/// The current ad tag URL set via VideoView's adTagUrl prop.
-/// IMA plugin reads this during onVideoViewAttached to decide whether to
-/// run a pre-roll. Empty string means no ads for the current VideoView.
-@property (class, nonatomic, copy) NSString *adTagUrl;
-
-// MARK: - VideoView Plugin Registry
-
-/// Register a plugin to receive VideoView lifecycle callbacks.
 + (void)registerVideoViewPlugin:(id<AviationVideoViewPlugin>)plugin;
-
-/// Unregister a plugin.
 + (void)unregisterVideoViewPlugin:(id<AviationVideoViewPlugin>)plugin;
-
-/// Notify all plugins that a VideoView attached.
-+ (void)notifyVideoViewAttachedWithPlayer:(AVPlayer *)player
-                                 container:(UIView *)container
-                            viewController:(nullable UIViewController *)viewController;
-
-/// Notify all plugins that a VideoView detached.
++ (void)notifyVideoViewAttachedWithAttachment:(AviationVideoViewAttachment *)attachment
+                                    container:(UIView *)container
+                               viewController:(nullable UIViewController *)viewController;
 + (void)notifyVideoViewDetached;
 
 @end

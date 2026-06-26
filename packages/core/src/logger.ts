@@ -1,6 +1,10 @@
 /**
  * Aviation logging module with zero-cost disabled path.
  *
+ * Loggers are instance-scoped: `createAviation({ logLevel, logger })` builds
+ * one via `createAviationLogger()` and injects it into the player, store,
+ * and wiring modules. There is no module-level logger state.
+ *
  * When logLevel is 'none' (the default), all log methods are no-op functions.
  * No conditional checks, no argument evaluation beyond normal JS function call
  * overhead. To avoid template literal evaluation at call sites, prefer:
@@ -8,7 +12,6 @@
  * over:
  *   log.debug('tag', `loaded ${uri}`)
  */
-
 
 export type LogLevel = 'none' | 'info' | 'debug' | 'verbose';
 
@@ -20,20 +23,32 @@ export interface AviationLogger {
   error(tag: string, message: string, data?: Record<string, unknown>): void;
 }
 
-
 const consoleLogger: AviationLogger = {
-  info: (tag, msg, data) => console.info(`[Aviation:${tag}] ${msg}`, data ?? ''),
+  info: (tag, msg, data) =>
+    console.info(`[Aviation:${tag}] ${msg}`, data ?? ''),
   debug: (tag, msg, data) =>
     console.debug(`[Aviation:${tag}] ${msg}`, data ?? ''),
   verbose: (tag, msg, data) =>
     console.debug(`[Aviation:${tag}] ${msg}`, data ?? ''),
-  warn: (tag, msg, data) => console.warn(`[Aviation:${tag}] ${msg}`, data ?? ''),
+  warn: (tag, msg, data) =>
+    console.warn(`[Aviation:${tag}] ${msg}`, data ?? ''),
   error: (tag, msg, data) =>
     console.error(`[Aviation:${tag}] ${msg}`, data ?? ''),
 };
 
-
 const noop = () => {};
+
+/**
+ * Shared no-op logger. Used as the default when a module is created without
+ * an injected logger (e.g. a store constructed directly in tests).
+ */
+export const noopLogger: AviationLogger = {
+  info: noop as AviationLogger['info'],
+  debug: noop as AviationLogger['debug'],
+  verbose: noop as AviationLogger['verbose'],
+  warn: noop as AviationLogger['warn'],
+  error: noop as AviationLogger['error'],
+};
 
 /** Numeric priority for level comparison. */
 const LEVEL_PRIORITY: Record<LogLevel, number> = {
@@ -44,81 +59,44 @@ const LEVEL_PRIORITY: Record<LogLevel, number> = {
 };
 
 /**
- * Module-level log object. All methods start as no-ops.
- * `configureLogger()` replaces methods based on the configured level.
- */
-export const log = {
-  info: noop as AviationLogger['info'],
-  debug: noop as AviationLogger['debug'],
-  verbose: noop as AviationLogger['verbose'],
-  warn: noop as AviationLogger['warn'],
-  error: noop as AviationLogger['error'],
-};
-
-
-/**
- * Configure the logger with a level and optional custom logger implementation.
+ * Build a level-filtered logger.
  *
- * - level='none': all methods become no-ops (zero cost)
+ * - level='none': all methods are no-ops (zero cost)
  * - level='info': info + warn + error active
  * - level='debug': info + debug + warn + error active
  * - level='verbose': all methods active
  *
  * warn and error are always active unless level='none'.
  */
-export function configureLogger(options: {
+export function createAviationLogger(options: {
   level: LogLevel;
   logger?: AviationLogger;
-}): void {
+}): AviationLogger {
   const { level, logger } = options;
   const activeLogger = logger ?? consoleLogger;
   const priority = LEVEL_PRIORITY[level];
 
   if (priority === 0) {
-    // level='none': everything is a no-op
-    log.info = noop as AviationLogger['info'];
-    log.debug = noop as AviationLogger['debug'];
-    log.verbose = noop as AviationLogger['verbose'];
-    log.warn = noop as AviationLogger['warn'];
-    log.error = noop as AviationLogger['error'];
-    return;
+    return noopLogger;
   }
 
-  // info: active at info(1) and above
-  log.info =
-    priority >= LEVEL_PRIORITY.info
-      ? (tag, msg, data) => activeLogger.info(tag, msg, data)
-      : (noop as AviationLogger['info']);
-
-  // debug: active at debug(2) and above
-  log.debug =
-    priority >= LEVEL_PRIORITY.debug
-      ? (tag, msg, data) => activeLogger.debug(tag, msg, data)
-      : (noop as AviationLogger['debug']);
-
-  // verbose: active at verbose(3) only
-  log.verbose =
-    priority >= LEVEL_PRIORITY.verbose
-      ? (tag, msg, data) => activeLogger.verbose(tag, msg, data)
-      : (noop as AviationLogger['verbose']);
-
-  // warn and error: always active when level != 'none'
-  log.warn = (tag, msg, data) => activeLogger.warn(tag, msg, data);
-  log.error = (tag, msg, data) => activeLogger.error(tag, msg, data);
+  return {
+    info:
+      priority >= LEVEL_PRIORITY.info
+        ? (tag, msg, data) => activeLogger.info(tag, msg, data)
+        : (noop as AviationLogger['info']),
+    debug:
+      priority >= LEVEL_PRIORITY.debug
+        ? (tag, msg, data) => activeLogger.debug(tag, msg, data)
+        : (noop as AviationLogger['debug']),
+    verbose:
+      priority >= LEVEL_PRIORITY.verbose
+        ? (tag, msg, data) => activeLogger.verbose(tag, msg, data)
+        : (noop as AviationLogger['verbose']),
+    warn: (tag, msg, data) => activeLogger.warn(tag, msg, data),
+    error: (tag, msg, data) => activeLogger.error(tag, msg, data),
+  };
 }
-
-/**
- * Reset logger to default state (all no-ops).
- * Called by Aviation.teardown().
- */
-export function resetLogger(): void {
-  log.info = noop as AviationLogger['info'];
-  log.debug = noop as AviationLogger['debug'];
-  log.verbose = noop as AviationLogger['verbose'];
-  log.warn = noop as AviationLogger['warn'];
-  log.error = noop as AviationLogger['error'];
-}
-
 
 /**
  * Emit a misuse warning that is always visible in development builds,
@@ -130,7 +108,11 @@ export function resetLogger(): void {
  *
  * Unlike `log.warn`, this is NOT silenced by logLevel='none'.
  */
-export function devWarn(tag: string, message: string, data?: Record<string, unknown>): void {
+export function devWarn(
+  tag: string,
+  message: string,
+  data?: Record<string, unknown>
+): void {
   if (__DEV__) {
     console.warn(`[Aviation:${tag}] ${message}`, data ?? '');
   }

@@ -76,6 +76,13 @@ typedef enum {
     AVIATION_DECODER_BUFFERING = 3,
     AVIATION_DECODER_ENDED = 4,
     AVIATION_DECODER_ERROR = 5,
+    /* Externally observed transport changes (PiP controls, native
+       fullscreen transport, media notifications, interruptions). The
+       platform decoder was paused/resumed by an actor other than the
+       coordinator; the state machine syncs to it. Command-driven
+       pauses/plays also report these — the transitions are idempotent. */
+    AVIATION_DECODER_PAUSED = 6,
+    AVIATION_DECODER_PLAYING = 7,
 } AviationDecoderState;
 
 /**
@@ -354,8 +361,8 @@ typedef struct {
     char ttffUri[AVIATION_MAX_URI_LEN];
 
     /* BITRATE_CHANGED payload */
-    int64_t videoBitrateBps;   /* 0 = unavailable */
-    int64_t audioBitrateBps;   /* 0 = unavailable */
+    int64_t videoBitrateBps; /* 0 = unavailable */
+    int64_t audioBitrateBps; /* 0 = unavailable */
 } AviationDomainEvent;
 
 /**
@@ -376,8 +383,8 @@ typedef struct {
 
     /* BITRATE_CHANGE */
     int64_t bitrateBps;
-    int64_t videoBitrateBps;   /* video-only bitrate, 0 if unavailable */
-    int64_t audioBitrateBps;   /* audio-only bitrate, 0 if unavailable */
+    int64_t videoBitrateBps; /* video-only bitrate, 0 if unavailable */
+    int64_t audioBitrateBps; /* audio-only bitrate, 0 if unavailable */
 } AviationDecoderEvent;
 
 /* ─── Callback types ──────────────────────────────────────────────── */

@@ -26,6 +26,9 @@ extern "C" {
 
 /* ─── State context ───────────────────────────────────────────────── */
 
+typedef void (*AviationCommandEmitter)(void *user_data, const AviationCommandEvent *event);
+typedef void (*AviationDomainEmitter)(void *user_data, const AviationDomainEvent *event);
+
 /**
  * Shared context passed to every state handler.
  * Provides access to current item, position, properties, and event bus.
@@ -50,6 +53,11 @@ typedef struct {
 
     /* Event bus for emitting events */
     AviationEventBus *event_bus;
+
+    /* Optional deferred emitters owned by the coordinator. */
+    AviationCommandEmitter command_emitter;
+    AviationDomainEmitter domain_emitter;
+    void *emitter_user_data;
 } AviationPlaybackContext;
 
 /* ─── State transition result ─────────────────────────────────────── */

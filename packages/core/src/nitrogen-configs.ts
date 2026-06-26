@@ -25,6 +25,7 @@ export const VideoViewConfig = {
   validAttributes: {
     resizeMode: true,
     pipEnabled: true,
+    playInBackground: true,
     onPipStart: true,
     onPipStop: true,
     surfaceType: true,

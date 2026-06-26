@@ -48,8 +48,8 @@ void aviation_coordinator_destroy(AviationCoordinator *coord);
  * Stops current playback if any, sets the item, emits CURRENT_ITEM_CHANGED,
  * transitions to Loading, but does not auto-play.
  */
-void aviation_coordinator_load(AviationCoordinator *coord, const AviationMediaItem *item,
-                               AviationItemSource source, int queue_index);
+void aviation_coordinator_load(AviationCoordinator *coord, const AviationMediaItem *item, AviationItemSource source,
+                               int queue_index);
 
 /**
  * Load a media item and start playback.
@@ -120,10 +120,19 @@ int aviation_coordinator_skip_next(AviationCoordinator *coord);
 int aviation_coordinator_skip_previous(AviationCoordinator *coord);
 
 /**
- * Skip to a specific queue index.
+ * Skip to a specific queue index and begin playback (auto-play).
  * Returns 0 on success, -1 on invalid index.
  */
 int aviation_coordinator_skip_to_index(AviationCoordinator *coord, int index);
+
+/**
+ * Skip to a specific queue index.
+ * When auto_play is true the item begins playing once loaded; when false it is
+ * positioned and loaded but left paused (settles at READY). This is the native
+ * primitive behind "position without autoplay".
+ * Returns 0 on success, -1 on invalid index.
+ */
+int aviation_coordinator_skip_to_index_ex(AviationCoordinator *coord, int index, bool auto_play);
 
 /**
  * Resolve the next N queue indices from the current position.

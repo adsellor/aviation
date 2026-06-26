@@ -89,3 +89,6 @@ nitrogen/
 packages/core/cpp/core/tests/test_memory_leaks
 packages/core/cpp/core/tests/test_memory_leaks_asan
 *.dSYM/
+
+# example app wip
+example/*

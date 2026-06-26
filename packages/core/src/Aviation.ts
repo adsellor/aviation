@@ -1,9 +1,7 @@
 import { AudioSession } from './imperative/AudioSession';
 import { PlaybackEngine } from './imperative/PlaybackEngine';
-import { MediaItem } from './imperative/MediaItem';
-import { store } from './store';
-import { configureLogger, resetLogger, log } from './logger';
-import type { LogLevel, AviationLogger } from './logger';
+import { MediaItem, isMediaItem } from './imperative/MediaItem';
+import { createAviationStore, type AviationStore } from './store';
 import type { AudioSession as AudioSessionHybrid } from './specs/AudioSession.nitro';
 import type { PlaybackEngine as PlaybackEngineHybrid } from './specs/PlaybackEngine.nitro';
 import type { MediaItem as MediaItemHybrid } from './specs/MediaItem.nitro';
@@ -16,356 +14,429 @@ import type {
   MediaItemConfig,
 } from './specs/types.nitro';
 import type { AdsController } from './specs/AdsController.nitro';
-import type { MediaPlugin } from './plugins/MediaPlugin';
-
-// Module imports
+import type { MediaPlugin, PluginContext } from './plugins/MediaPlugin';
 import {
-  wireRemoteCommands,
-  applyPendingOverrides,
-  overrideRemoteCommand as _overrideRemoteCommand,
-  clearRemoteCommandOverride as _clearRemoteCommandOverride,
-  onRemoteCommand as _onRemoteCommand,
-  resetRemoteCommands,
+  createRemoteCommandHub,
+  type RemoteCommandHandler,
 } from './modules/remoteCommands';
 import {
-  setCastController as _setCastController,
-  getCastController as _getCastController,
-  wireAirPlayDetection,
-  releaseCastController,
-  resetCastState,
+  createCastWiring,
+  type CastControllerLike,
 } from './modules/castWiring';
+import { createAdsWiring } from './modules/adsWiring';
 import {
-  clearCache as _clearCache,
-  getCacheSize as _getCacheSize,
-  isCached as _isCached,
-  setCacheEnabled as _setCacheEnabled,
-  onCacheEvent as _onCacheEvent,
-  onPlaybackMetric as _onPlaybackMetric,
-  preload as _preload,
-  setPreloadConfig as _setPreloadConfig,
-  setPreloadEnabled as _setPreloadEnabled,
-  setBufferConfig as _setBufferConfig,
-} from './modules/cachePreload';
+  createAudioFocusArbiter,
+  type AudioFocusArbiter,
+  type AudioFocusHandle,
+  type AudioFocusPolicy,
+} from './services/audioFocus';
 import {
-  setAdsController as _setAdsController,
-  getAdsController as _getAdsController,
-  releaseAdsController,
-  resetAdsController,
-} from './modules/adsWiring';
+  createAviationLogger,
+  type AviationLogger,
+  type LogLevel,
+} from './logger';
 
-// Re-export types that consumers import from Aviation
-export type { CastControllerLike } from './modules/castWiring';
-export type { RemoteCommandHandler } from './modules/remoteCommands';
+export type { CastControllerLike, RemoteCommandHandler };
+export type { AudioFocusPolicy };
 
-export interface SetupOptions {
-  /**
-   * Plugins to activate. Each plugin receives the engine during setup
-   * and can register decoders, rendering surfaces, or other capabilities.
-   *
-   * @example
-   * ```ts
-   * import { VideoPlugin } from '@react-native-aviation/video';
-   * await Aviation.setup({ plugins: [VideoPlugin] });
-   * ```
-   */
-  plugins?: MediaPlugin[];
-  /** Audio session config. Default: { category: 'playback' }. */
-  audio?: AudioSessionConfig;
-  /**
-   * Defer audio session activation until first play/loadAndPlay so launching
-   * Aviation doesn't interrupt background audio (Spotify, podcasts, etc).
-   * Default: true.
-   */
-  deferActivation?: boolean;
-  /** Remote commands to enable on lock screen / notification. */
-  enabledCommands?: RemoteCommand[];
-  /** Compact commands for Android notification (up to 3). iOS: no-op. */
-  compactCommands?: RemoteCommand[];
-  /** Skip forward/backward interval in ms. Default: 15000. */
-  skipIntervalMs?: number;
-  // Cache, preload, and buffer are now configured via plugins:
-  // CachePlugin({ maxSizeBytes: ... })
-  // PreloadPlugin({ preloadCount: ... })
-  // BufferPlugin({ minBufferMs: ... })
-  /**
-   * Release audio focus when the queue is fully exhausted. Re-acquired on
-   * the next play/load. Does not fire on `stop()` or single-item end.
-   * Default: true.
-   */
-  autoDeactivateOnQueueEnd?: boolean;
-  /** Log verbosity level. Default: 'none' (no logging). */
+/** Options for {@link createAviation}. */
+export interface CreateAviationOptions {
+  audioFocusPolicy?: AudioFocusPolicy;
   logLevel?: LogLevel;
-  /** Custom logger implementation. Requires logLevel != 'none'. */
   logger?: AviationLogger;
-  /** Initial queue applied after plugins are wired but before `setup()` resolves. */
+}
+
+/**
+ * Instance-scoped services shared by all players of one Aviation instance:
+ * the audio-focus arbiter and logger, plus a `dispose()` that tears them down.
+ */
+interface AviationServices {
+  readonly audioFocus: AudioFocusArbiter;
+  readonly log: AviationLogger;
+  dispose(): Promise<void>;
+}
+
+export interface CreatePlayerOptions {
+  id?: string;
+  plugins?: MediaPlugin[];
+  audio?: AudioSessionConfig;
+  deferActivation?: boolean;
+  enabledCommands?: RemoteCommand[];
+  compactCommands?: RemoteCommand[];
+  skipIntervalMs?: number;
+  autoDeactivateOnQueueEnd?: boolean;
   queue?: SetQueueOptions;
 }
 
 export interface SetQueueOptions {
   items: Array<MediaItemConfig | MediaItemHybrid>;
-  /** Item to make current. Omit to leave the engine without a current item. */
   startIndex?: number;
-  /** Begin playback at `startIndex` immediately. Default false — pause-on-load. */
   autoPlay?: boolean;
 }
 
-function isMediaItemHybrid(value: unknown): value is MediaItemHybrid {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    'uri' in value &&
-    typeof (value as Record<string, unknown>).dispose === 'function'
-  );
+export type PlayerLifecycleState =
+  | 'idle'
+  | 'settingUp'
+  | 'ready'
+  | 'tearingDown'
+  | 'failed'
+  | 'disposed';
+
+export interface Aviation {
+  createPlayer(options?: CreatePlayerOptions): Promise<AviationPlayer>;
+  getPlayer(id: string): AviationPlayer | undefined;
+  disposePlayer(id: string): Promise<void>;
+  dispose(): Promise<void>;
 }
 
-async function applyQueue(
-  engine: PlaybackEngineHybrid,
-  options: SetQueueOptions
-): Promise<void> {
-  const hybrids = options.items.map((item) =>
-    isMediaItemHybrid(item) ? item : MediaItem.create(item)
-  );
-  engine.setQueue(hybrids);
-  log.debug('queue', 'setQueue', { count: hybrids.length });
+export interface AviationPlayer {
+  readonly id: string;
+  readonly store: AviationStore;
+  readonly state: PlayerLifecycleState;
+  readonly engine: PlaybackEngineHybrid;
+  readonly session: AudioSessionHybrid;
 
-  if (options.startIndex == null) return;
-  const index = options.startIndex;
-  if (index < 0 || index >= hybrids.length) {
-    log.warn('queue', 'startIndex out of range, ignoring', {
-      index,
-      length: hybrids.length,
-    });
-    return;
+  onReady(): Promise<void>;
+  tryGetEngine(): PlaybackEngineHybrid | undefined;
+  /** Whether a plugin with the given name is installed on this player. */
+  hasPlugin(name: string): boolean;
+  setQueue(options: SetQueueOptions): Promise<void>;
+  activateSession(): Promise<void>;
+  deactivateSession(): Promise<void>;
+  dispose(): Promise<void>;
+
+  overrideRemoteCommand(
+    command: RemoteCommand,
+    handler: RemoteCommandHandler
+  ): void;
+  clearRemoteCommandOverride(command: RemoteCommand): void;
+  onRemoteCommand(
+    command: RemoteCommand,
+    callback: RemoteCommandHandler
+  ): () => void;
+
+  clearCache(): Promise<void>;
+  getCacheSize(): number;
+  isCached(uri: string): boolean;
+  setCacheEnabled(enabled: boolean): void;
+  onCacheEvent(
+    callback: (event: { uri: string; hit: boolean; bytes: number }) => void
+  ): () => void;
+  onPlaybackMetric(callback: (event: PlaybackMetricEvent) => void): () => void;
+  /**
+   * Fires when the current item finishes playing naturally (not on stop()
+   * or skip). Returns an unsubscribe function.
+   */
+  onPlaybackEnded(callback: () => void): () => void;
+  preload(items: MediaItemHybrid[]): void;
+  setPreloadConfig(config: PreloadConfig): void;
+  setPreloadEnabled(enabled: boolean): void;
+  setBufferConfig(config: BufferConfig): void;
+
+  setAdsController(controller: AdsController): void;
+  clearAdsController(): void;
+  getAdsController(): AdsController | undefined;
+
+  setCastController(controller: CastControllerLike): void;
+  clearCastController(): void;
+  getCastController(): CastControllerLike | undefined;
+}
+
+type ReadyWaiter = {
+  resolve: () => void;
+  reject: (error: Error) => void;
+};
+
+function asError(error: unknown, fallback: string): Error {
+  if (error instanceof Error) return error;
+  return new Error(`${fallback} ${String(error)}`);
+}
+
+class AviationPlayerImpl implements AviationPlayer {
+  readonly store: AviationStore;
+
+  private sessionRef: AudioSessionHybrid | null = null;
+  private engineRef: PlaybackEngineHybrid | null = null;
+  private audioFocusHandle: AudioFocusHandle | null = null;
+  private lifecycleState: PlayerLifecycleState = 'idle';
+  private setupPromise: Promise<void> | null = null;
+  private teardownPromise: Promise<void> | null = null;
+  private sessionActivated = false;
+  private readyWaiters: ReadyWaiter[] = [];
+  private lastSetupError: Error | null = null;
+  private autoDeactivateOnQueueEnd = true;
+  private registeredPlugins: MediaPlugin[] = [];
+  private nativeCallbackGeneration = 0;
+
+  private readonly remoteCommands: ReturnType<typeof createRemoteCommandHub>;
+  private readonly cast: ReturnType<typeof createCastWiring>;
+  private readonly ads: ReturnType<typeof createAdsWiring>;
+
+  constructor(
+    readonly id: string,
+    private readonly services: AviationServices,
+    private readonly options: CreatePlayerOptions,
+    private readonly onDisposed?: (player: AviationPlayerImpl) => void
+  ) {
+    this.store = createAviationStore(services.log);
+    this.remoteCommands = createRemoteCommandHub(services.log);
+    this.cast = createCastWiring(this.store, services.log);
+    this.ads = createAdsWiring(this.store, services.log);
   }
 
-  // Navigate via the queue so the engine reports the right queueIndex
-  // in onCurrentItemChange (source: 'queue').
-  log.debug('queue', 'skipToIndex begin', { index, autoPlay: !!options.autoPlay });
-  try {
-    await engine.skipToIndex(index);
-    log.debug('queue', 'skipToIndex resolved', {
-      index,
-      engineQueueIndex: engine.queueIndex,
-      state: engine.state,
-    });
-  } catch (e) {
-    log.warn('queue', 'skipToIndex failed', { index, error: e });
-    throw e;
+  get state(): PlayerLifecycleState {
+    return this.lifecycleState;
   }
-  if (!options.autoPlay) {
+
+  get engine(): PlaybackEngineHybrid {
+    return this.getEngineOrThrow();
+  }
+
+  get session(): AudioSessionHybrid {
+    if (!this.sessionRef) {
+      throw new Error(`[Aviation:${this.id}] Player has no audio session.`);
+    }
+    return this.sessionRef;
+  }
+
+  private get log() {
+    return this.services.log;
+  }
+
+  async setup(): Promise<void> {
+    if (this.lifecycleState === 'ready') return;
+    if (this.setupPromise) return this.setupPromise;
+    if (this.lifecycleState !== 'idle' && this.lifecycleState !== 'failed') {
+      throw new Error(
+        `[Aviation:${this.id}] setup() is not valid from ${this.lifecycleState}.`
+      );
+    }
+
+    this.lifecycleState = 'settingUp';
+    this.lastSetupError = null;
+    this.setupPromise = this.runSetup();
+
     try {
-      await engine.pause();
-      log.debug('queue', 'paused after autoPlay=false', { state: engine.state });
-    } catch (e) {
-      log.warn('queue', 'pause after skip failed', { error: e });
+      await this.setupPromise;
+    } finally {
+      this.setupPromise = null;
     }
   }
-}
 
-let _session: AudioSessionHybrid | null = null;
-let _engine: PlaybackEngineHybrid | null = null;
-let _isSetup = false;
-let _sessionActivated = false;
-let _readyResolvers: (() => void)[] = [];
-let _autoDeactivateOnQueueEnd = true;
-let _registeredPlugins: MediaPlugin[] = [];
-
-function wireNativeCallbacks(engine: PlaybackEngineHybrid) {
-  engine.clearCallbacks();
-
-  engine.onStateChange((state) => {
-    log.verbose('engine', 'state changed', { state });
-
-    // Lazy audio session activation: if setup() was called with deferActivation,
-    // the session was configured but not activated. Activate it the first time
-    // the engine moves into an active state — i.e. the user has initiated
-    // playback and it is now appropriate to claim audio focus.
-    if (
-      !_sessionActivated &&
-      _session &&
-      (state === 'loading' || state === 'playing' || state === 'buffering')
-    ) {
-      _sessionActivated = true;
-      _session.activate().catch((e) => {
-        log.warn('engine', 'lazy audio session activation failed', { error: e });
-      });
-    }
-
-    store.setPlaybackState(state);
-  });
-
-  engine.onMediaPositionChange((position) => {
-    store.setMediaPosition(position);
-  });
-
-  engine.onCurrentItemChange((item, source) => {
-    const queueIndex = source === 'queue' ? engine.queueIndex : -1;
-    log.debug('engine', 'current item changed', { uri: item?.uri, source, queueIndex });
-    store.setCurrentItem(item, source, queueIndex);
-  });
-
-  engine.onPlaybackMetric((event) => {
-    log.debug('engine', 'playback metric', { type: event.type, uri: event.uri });
-    store.setPlaybackMetric(event);
-  });
-
-  engine.onError((message, code) => {
-    log.error('engine', 'playback error', { message, code });
-    store.setError(message, code);
-  });
-
-  engine.onPlaybackEnded(() => {
-    log.debug('engine', 'playback ended');
-  });
-
-  engine.onQueueEnd(() => {
-    log.debug('engine', 'queue ended');
-    store.notifyQueueEnd();
-
-    if (_autoDeactivateOnQueueEnd && _sessionActivated && _session) {
-      _session.deactivate().then(() => {
-        _sessionActivated = false;
-        log.debug('engine', 'audio session deactivated (queue ended)');
-      }).catch((e) => {
-        log.warn('engine', 'auto session deactivation failed', { error: e });
-      });
-    }
-  });
-}
-
-function getEngineOrThrow(): PlaybackEngineHybrid {
-  if (!_engine)
-    throw new Error(
-      '[Aviation] Aviation.getEngine() called before setup() completed. ' +
-        'Await Aviation.setup() in your app entry point before accessing the engine.'
-    );
-  return _engine;
-}
-
-export const Aviation = {
-  async setup(options?: SetupOptions): Promise<void> {
-    if (_isSetup) {
-      log.warn('setup', 'setup() called more than once, ignoring');
-      return;
-    }
-
-    const audioConfig = options?.audio ?? { category: 'playback' as const };
-    const enabledCommands = options?.enabledCommands ?? [
-      'play', 'pause', 'nextTrack', 'previousTrack',
-      'skipForward', 'skipBackward', 'seekTo', 'togglePlayPause',
+  private async runSetup(): Promise<void> {
+    const options = this.options;
+    const audioConfig = options.audio ?? { category: 'playback' as const };
+    const enabledCommands = options.enabledCommands ?? [
+      'play',
+      'pause',
+      'nextTrack',
+      'previousTrack',
+      'skipForward',
+      'skipBackward',
+      'seekTo',
+      'togglePlayPause',
     ];
-    const compactCommands = options?.compactCommands;
-    const skipIntervalMs = options?.skipIntervalMs ?? 15000;
+    const skipIntervalMs = options.skipIntervalMs ?? 15000;
+    const deferActivation = options.deferActivation ?? true;
 
-    configureLogger({ level: options?.logLevel ?? 'none', logger: options?.logger });
-    log.debug('setup', 'initializing', { audio: audioConfig, commands: enabledCommands, skipIntervalMs });
-
-    const deferActivation = options?.deferActivation ?? true;
-    _autoDeactivateOnQueueEnd = options?.autoDeactivateOnQueueEnd ?? true;
-
-    _session = AudioSession.create(audioConfig);
-    _engine = PlaybackEngine.create();
-    AudioSession.setShared(_session);
-
-    if (!deferActivation) {
-      await _session.activate();
-      _sessionActivated = true;
-      log.debug('setup', 'audio session activated');
-    } else {
-      log.debug('setup', 'audio session activation deferred until first play()');
-    }
-
-    _engine.setAudioSession(_session);
-    _engine.setEnabledCommands(enabledCommands);
-    if (compactCommands) _engine.setCompactCommands(compactCommands);
-    _engine.setSkipIntervalMs(skipIntervalMs);
-
-    // Wire modules
-    wireRemoteCommands(_engine);
-    applyPendingOverrides(_engine);
-    wireNativeCallbacks(_engine);
-    log.debug('setup', 'native callbacks wired');
-
-    wireAirPlayDetection(_session);
-
-    // Dedup by name to avoid double-activating decoders / double-registering subscribers.
-    const plugins = options?.plugins ?? [];
-    const seen = new Set<string>();
+    this.autoDeactivateOnQueueEnd = options.autoDeactivateOnQueueEnd ?? true;
     const registered: MediaPlugin[] = [];
-    for (const plugin of plugins) {
-      if (seen.has(plugin.name)) {
-        log.warn('setup', `duplicate plugin '${plugin.name}' ignored`);
-        continue;
+
+    try {
+      this.sessionRef = AudioSession.create(audioConfig);
+      this.engineRef = PlaybackEngine.create();
+      const session = this.sessionRef;
+      const engine = this.engineRef;
+      const generation = this.nextNativeCallbackGeneration();
+      this.audioFocusHandle = this.services.audioFocus.createHandle({
+        playerId: this.id,
+        session,
+        onActiveChanged: (active) => {
+          if (this.sessionRef === session) {
+            this.sessionActivated = active;
+          }
+        },
+      });
+
+      if (!deferActivation) {
+        await this.activateSession();
       }
-      seen.add(plugin.name);
-      log.debug('setup', `initializing plugin: ${plugin.name}`);
-      plugin.onSetup(_engine);
-      registered.push(plugin);
+
+      engine.setAudioSession(session);
+      engine.setEnabledCommands(enabledCommands);
+      if (options.compactCommands) {
+        engine.setCompactCommands(options.compactCommands);
+      }
+      engine.setSkipIntervalMs(skipIntervalMs);
+
+      this.wireNativeCallbacks(engine, generation);
+      this.remoteCommands.wire(engine, () =>
+        this.isCurrentNativeCallback(engine, generation)
+      );
+      this.remoteCommands.applyPendingOverrides(engine);
+
+      this.cast.wireAirPlayDetection(session, () =>
+        this.isCurrentNativeCallback(engine, generation)
+      );
+
+      // Share the array reference so hasPlugin() sees plugins as they are
+      // registered, including from a later plugin's setup().
+      this.registeredPlugins = registered;
+      const seen = new Set<string>();
+      for (const plugin of options.plugins ?? []) {
+        if (seen.has(plugin.name)) {
+          this.log.warn('setup', `duplicate plugin '${plugin.name}' ignored`);
+          continue;
+        }
+        seen.add(plugin.name);
+        registered.push(plugin);
+        const context = this.createPluginContext(engine);
+        await plugin.setup(context);
+      }
+
+      if (options.queue) {
+        await this.applyQueue(options.queue);
+      }
+
+      this.lifecycleState = 'ready';
+      this.store.setReady();
+      this.resolveReadyWaiters();
+      this.log.info('setup', 'Aviation player initialized', {
+        playerId: this.id,
+        plugins: registered.map((p) => p.name),
+      });
+    } catch (e) {
+      await this.cleanupFailedSetup(registered, e);
+      throw e;
     }
-    _registeredPlugins = registered;
+  }
 
-    _isSetup = true;
-    store.setReady();
+  private async cleanupFailedSetup(
+    registered: MediaPlugin[],
+    setupError: unknown
+  ): Promise<void> {
+    this.nextNativeCallbackGeneration();
 
-    // Flush onReady waiters
-    for (const resolve of _readyResolvers) resolve();
-    _readyResolvers = [];
-
-    // Apply the queue last so plugins are fully wired before the first item.
-    if (options?.queue) {
-      await applyQueue(_engine, options.queue);
-    }
-
-    log.info('setup', 'Aviation initialized', { plugins: plugins.map(p => p.name) });
-  },
-
-  async teardown(): Promise<void> {
-    if (!_isSetup) return;
-    log.info('teardown', 'tearing down Aviation');
-
-    if (_engine) {
-      try { await _engine.stop(); } catch (e) { log.warn('teardown', 'engine stop failed', { error: e }); }
-      try { _engine.release(); } catch (e) { log.warn('teardown', 'engine release failed', { error: e }); }
-    }
-
-    if (_session) {
-      try { await _session.deactivate(); } catch (e) { log.warn('teardown', 'session deactivate failed', { error: e }); }
-    }
-
-    // Reverse order; collect errors so one broken plugin can't mask others
-    // and teardown continues so no resources leak.
-    const pluginErrors: Array<{ name: string; error: unknown }> = [];
-    for (const plugin of [..._registeredPlugins].reverse()) {
+    for (const plugin of [...registered].reverse()) {
       try {
-        plugin.onTeardown();
+        await plugin.teardown(this.createPluginContext(this.engineRef));
+      } catch (teardownError) {
+        this.log.warn(
+          'setup',
+          `plugin ${plugin.name} teardown after setup failure failed`,
+          { error: teardownError }
+        );
+      }
+    }
+
+    if (this.engineRef) {
+      try {
+        await this.engineRef.stop();
+      } catch (stopError) {
+        this.log.warn('setup', 'engine stop after setup failure failed', {
+          error: stopError,
+        });
+      }
+      try {
+        this.engineRef.release();
+      } catch (releaseError) {
+        this.log.warn('setup', 'engine release after setup failure failed', {
+          error: releaseError,
+        });
+      }
+    }
+
+    await this.releaseAudioFocus(
+      'setup',
+      'session deactivate after setup failure failed'
+    );
+
+    this.lifecycleState = 'failed';
+    this.lastSetupError = asError(
+      setupError,
+      `[Aviation:${this.id}] setup failed.`
+    );
+    this.engineRef = null;
+    this.sessionRef = null;
+    this.audioFocusHandle = null;
+    this.sessionActivated = false;
+    this.autoDeactivateOnQueueEnd = true;
+    this.registeredPlugins = [];
+    this.cast.releaseController();
+    this.ads.releaseController();
+    this.cast.resetState();
+    this.ads.resetController();
+    this.store.resetSnapshotsForSetupFailure();
+    this.rejectReadyWaiters(this.lastSetupError);
+  }
+
+  async dispose(): Promise<void> {
+    if (this.lifecycleState === 'disposed') return;
+    if (this.teardownPromise) return this.teardownPromise;
+    if (this.setupPromise) {
+      await this.setupPromise.catch(() => {});
+    }
+
+    this.lifecycleState = 'tearingDown';
+    this.teardownPromise = this.runDispose();
+
+    try {
+      await this.teardownPromise;
+    } finally {
+      this.teardownPromise = null;
+      this.onDisposed?.(this);
+    }
+  }
+
+  private async runDispose(): Promise<void> {
+    this.nextNativeCallbackGeneration();
+
+    const pluginErrors: Array<{ name: string; error: unknown }> = [];
+    for (const plugin of [...this.registeredPlugins].reverse()) {
+      try {
+        await plugin.teardown(this.createPluginContext(this.engineRef));
       } catch (e) {
-        log.warn('teardown', `plugin ${plugin.name} teardown failed`, { error: e });
+        this.log.warn('teardown', `plugin ${plugin.name} teardown failed`, {
+          error: e,
+        });
         pluginErrors.push({ name: plugin.name, error: e });
       }
     }
-    _registeredPlugins = [];
 
-    releaseCastController();
-    releaseAdsController();
+    this.registeredPlugins = [];
+    this.cast.releaseController();
+    this.ads.releaseController();
 
-    // Flip _isSetup before nulling _engine so concurrent
-    // `isSetup ? getEngine() : undefined` reads see a consistent state.
-    _isSetup = false;
-    _engine = null;
-    _session = null;
-    _sessionActivated = false;
-    _autoDeactivateOnQueueEnd = true;
-    _readyResolvers = [];
+    if (this.engineRef) {
+      try {
+        await this.engineRef.stop();
+      } catch (e) {
+        this.log.warn('teardown', 'engine stop failed', { error: e });
+      }
+      try {
+        this.engineRef.release();
+      } catch (e) {
+        this.log.warn('teardown', 'engine release failed', { error: e });
+      }
+    }
 
-    resetRemoteCommands();
-    resetCastState();
-    resetAdsController();
-    store.reset();
+    await this.releaseAudioFocus('teardown', 'session deactivate failed');
 
-    log.info('teardown', 'Aviation torn down');
-    resetLogger();
+    this.lifecycleState = 'disposed';
+    this.lastSetupError = null;
+    this.engineRef = null;
+    this.sessionRef = null;
+    this.audioFocusHandle = null;
+    this.sessionActivated = false;
+    this.autoDeactivateOnQueueEnd = true;
+    this.remoteCommands.reset();
+    this.cast.resetState();
+    this.ads.resetController();
+    this.store.reset();
+    this.rejectReadyWaiters(
+      new Error(`[Aviation:${this.id}] Player disposed before it became ready.`)
+    );
 
-    // Rethrow AFTER cleanup so state is consistent when the caller sees the error.
     if (pluginErrors.length > 0) {
       const causes = pluginErrors.map(({ error }) => error);
       const msg = `Plugin teardown failed: ${pluginErrors
@@ -378,188 +449,397 @@ export const Aviation = {
       err.errors = causes;
       throw err;
     }
-  },
+  }
 
-  overrideRemoteCommand(command: RemoteCommand, handler: (event: import('./specs/types.nitro').RemoteCommandEvent) => void): void {
-    _overrideRemoteCommand(command, handler, _engine);
-  },
+  onReady(): Promise<void> {
+    if (this.lifecycleState === 'ready') return Promise.resolve();
+    if (this.lifecycleState === 'failed') {
+      return Promise.reject(
+        this.lastSetupError ?? new Error(`[Aviation:${this.id}] setup failed.`)
+      );
+    }
+    if (this.lifecycleState === 'disposed') {
+      return Promise.reject(new Error(`[Aviation:${this.id}] disposed.`));
+    }
+    return new Promise<void>((resolve, reject) => {
+      this.readyWaiters.push({ resolve, reject });
+    });
+  }
+
+  tryGetEngine(): PlaybackEngineHybrid | undefined {
+    return this.engineRef ?? undefined;
+  }
+
+  hasPlugin(name: string): boolean {
+    return this.registeredPlugins.some((plugin) => plugin.name === name);
+  }
+
+  async setQueue(options: SetQueueOptions): Promise<void> {
+    await this.applyQueue(options);
+  }
+
+  async activateSession(): Promise<void> {
+    if (!this.audioFocusHandle) {
+      throw new Error(`[Aviation:${this.id}] Player has no audio session.`);
+    }
+    await this.audioFocusHandle.request();
+  }
+
+  async deactivateSession(): Promise<void> {
+    if (!this.audioFocusHandle) {
+      throw new Error(`[Aviation:${this.id}] Player has no audio session.`);
+    }
+    await this.audioFocusHandle.release();
+  }
+
+  private async releaseAudioFocus(tag: string, message: string): Promise<void> {
+    const handle = this.audioFocusHandle;
+    if (!handle) {
+      if (!this.sessionRef) return;
+      try {
+        await this.sessionRef.deactivate();
+      } catch (e) {
+        this.log.warn(tag, message, { error: e });
+      }
+      return;
+    }
+
+    try {
+      await handle.dispose();
+    } catch (e) {
+      this.log.warn(tag, message, { error: e });
+    }
+  }
+
+  overrideRemoteCommand(
+    command: RemoteCommand,
+    handler: RemoteCommandHandler
+  ): void {
+    this.remoteCommands.override(command, handler, this.engineRef ?? undefined);
+  }
 
   clearRemoteCommandOverride(command: RemoteCommand): void {
-    _clearRemoteCommandOverride(command, _engine);
-  },
+    this.remoteCommands.clearOverride(command, this.engineRef ?? undefined);
+  }
 
-  onRemoteCommand(command: RemoteCommand, callback: (event: import('./specs/types.nitro').RemoteCommandEvent) => void): () => void {
-    return _onRemoteCommand(command, callback);
-  },
+  onRemoteCommand(
+    command: RemoteCommand,
+    callback: RemoteCommandHandler
+  ): () => void {
+    return this.remoteCommands.observe(command, callback);
+  }
 
-  get isSetup(): boolean {
-    return _isSetup;
-  },
-
-  /**
-   * Returns a promise that resolves when `Aviation.setup()` completes.
-   * If already set up, resolves immediately.
-   *
-   * Use this to gate rendering or actions on Aviation readiness without
-   * managing state yourself.
-   *
-   * @example
-   * ```ts
-   * await Aviation.onReady();
-   * // Aviation is now set up — safe to use engine, hooks, etc.
-   * ```
-   */
-  onReady(): Promise<void> {
-    if (_isSetup) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      _readyResolvers.push(resolve);
-    });
-  },
-
-  /**
-   * Activate the audio session, acquiring audio focus from the OS.
-   *
-   * Only needed when `deferActivation: true` was passed to `setup()`, or
-   * after a manual `deactivateSession()` call. Under normal operation
-   * (eager activation, or lazy activation via first play), this is handled
-   * automatically.
-   *
-   * On iOS: calls `AVAudioSession.setActive(true)`.
-   * On Android: acquires audio focus.
-   *
-   * Rejects if `Aviation.setup()` has not been called.
-   */
-  async activateSession(): Promise<void> {
-    if (!_session) {
-      throw new Error(
-        '[Aviation] activateSession() called before setup(). Call Aviation.setup() first.'
-      );
-    }
-    await _session.activate();
-    _sessionActivated = true;
-    log.debug('session', 'audio session activated');
-  },
-
-  /**
-   * Deactivate the audio session, releasing audio focus back to the OS.
-   *
-   * Call this when playback has stopped and you want to allow other apps
-   * (e.g. Spotify, podcast apps) to resume their audio — without calling
-   * the full `Aviation.teardown()`.
-   *
-   * The engine and all state are preserved. Call `activateSession()` or
-   * start playback again (with `deferActivation: false`) to re-acquire
-   * focus before the next play.
-   *
-   * On iOS: calls `AVAudioSession.setActive(false)`.
-   * On Android: releases audio focus.
-   *
-   * Rejects if `Aviation.setup()` has not been called.
-   */
-  async deactivateSession(): Promise<void> {
-    if (!_session) {
-      throw new Error(
-        '[Aviation] deactivateSession() called before setup(). Call Aviation.setup() first.'
-      );
-    }
-    await _session.deactivate();
-    _sessionActivated = false;
-    log.debug('session', 'audio session deactivated');
-  },
-
-  getEngine(): PlaybackEngineHybrid {
-    return getEngineOrThrow();
-  },
-
-  /**
-   * Returns the engine if available, or `undefined` before setup / after teardown.
-   *
-   * Prefer this over `isSetup ? getEngine() : undefined` in render paths — it is
-   * a single atomic read and cannot observe a torn state between the two checks.
-   */
-  tryGetEngine(): PlaybackEngineHybrid | undefined {
-    return _engine ?? undefined;
-  },
-
-  getSession(): AudioSessionHybrid {
-    if (!_session)
-      throw new Error('[Aviation] Not initialized. Call Aviation.setup() first.');
-    return _session;
-  },
-
-  /**
-   * Replace the playback queue. Accepts the same shape as
-   * {@link SetupOptions.queue} so boot-time and runtime queue
-   * configuration share one API.
-   *
-   * Pass plain {@link MediaItemConfig} objects or pre-created
-   * {@link MediaItem} HybridObjects — mixed arrays work too.
-   *
-   * @example
-   * ```ts
-   * await Aviation.setQueue({ items: TRACKS, startIndex: 0 });
-   * await Aviation.setQueue({ items: TRACKS, startIndex: 0, autoPlay: true });
-   * ```
-   *
-   * Rejects if {@link Aviation.setup} has not been called.
-   */
-  async setQueue(options: SetQueueOptions): Promise<void> {
-    await applyQueue(getEngineOrThrow(), options);
-  },
-
-  async clearCache(): Promise<void> {
-    return _clearCache(getEngineOrThrow);
-  },
+  clearCache(): Promise<void> {
+    this.log.debug('cache', 'clearing cache');
+    return this.getEngineOrThrow().clearCache();
+  }
 
   getCacheSize(): number {
-    return _getCacheSize(getEngineOrThrow);
-  },
+    return this.getEngineOrThrow().getCacheSize();
+  }
 
   isCached(uri: string): boolean {
-    return _isCached(getEngineOrThrow, uri);
-  },
+    return this.getEngineOrThrow().isCached(uri);
+  }
 
   setCacheEnabled(enabled: boolean): void {
-    _setCacheEnabled(getEngineOrThrow, enabled);
-  },
+    this.log.debug('cache', 'cache enabled changed', { enabled });
+    this.getEngineOrThrow().setCacheEnabled(enabled);
+  }
 
-  onCacheEvent(callback: (event: { uri: string; hit: boolean; bytes: number }) => void): () => void {
-    return _onCacheEvent(callback);
-  },
+  onCacheEvent(
+    callback: (event: { uri: string; hit: boolean; bytes: number }) => void
+  ): () => void {
+    return this.store.subscribeCacheEvent(() => {
+      const evt = this.store.lastCacheEvent;
+      if (evt) callback(evt);
+    });
+  }
 
   onPlaybackMetric(callback: (event: PlaybackMetricEvent) => void): () => void {
-    return _onPlaybackMetric(callback);
-  },
+    return this.store.subscribePlaybackMetric(() => {
+      const evt = this.store.lastPlaybackMetric;
+      if (evt) callback(evt);
+    });
+  }
+
+  onPlaybackEnded(callback: () => void): () => void {
+    return this.store.subscribePlaybackEnded(callback);
+  }
 
   preload(items: MediaItemHybrid[]): void {
-    _preload(getEngineOrThrow, items);
-  },
+    this.log.debug('preload', 'preloading items', { count: items.length });
+    this.getEngineOrThrow().preload(items);
+  }
 
   setPreloadConfig(config: PreloadConfig): void {
-    _setPreloadConfig(getEngineOrThrow, config);
-  },
+    this.getEngineOrThrow().setPreloadConfig(config);
+  }
 
   setPreloadEnabled(enabled: boolean): void {
-    _setPreloadEnabled(getEngineOrThrow, enabled);
-  },
+    this.log.debug('preload', 'preload enabled changed', { enabled });
+    this.getEngineOrThrow().setPreloadEnabled(enabled);
+  }
 
   setBufferConfig(config: BufferConfig): void {
-    _setBufferConfig(getEngineOrThrow, config);
-  },
+    this.getEngineOrThrow().setBufferConfig(config);
+  }
 
   setAdsController(controller: AdsController): void {
-    _setAdsController(controller);
-  },
+    this.ads.setController(controller);
+  }
+
+  clearAdsController(): void {
+    this.ads.clearController();
+  }
 
   getAdsController(): AdsController | undefined {
-    return _getAdsController();
-  },
+    return this.ads.getController();
+  }
 
-  setCastController(controller: import('./modules/castWiring').CastControllerLike): void {
-    _setCastController(controller, _engine);
-  },
+  setCastController(controller: CastControllerLike): void {
+    this.cast.setController(controller, this.engineRef);
+  }
 
-  getCastController(): import('./modules/castWiring').CastControllerLike | undefined {
-    return _getCastController();
-  },
-};
+  clearCastController(): void {
+    this.cast.clearController();
+  }
+
+  getCastController(): CastControllerLike | undefined {
+    return this.cast.getController();
+  }
+
+  private async applyQueue(options: SetQueueOptions): Promise<void> {
+    const engine = this.getEngineOrThrow();
+    const hybrids = options.items.map((item) =>
+      isMediaItem(item) ? item : MediaItem.create(item)
+    );
+    engine.setQueue(hybrids);
+
+    // autoPlay without startIndex starts from the beginning.
+    const autoPlay = options.autoPlay ?? false;
+    const index = options.startIndex ?? (autoPlay ? 0 : undefined);
+    if (index === undefined) return;
+    if (index < 0 || index >= hybrids.length) {
+      this.log.warn('queue', 'startIndex out of range, ignoring', {
+        index,
+        length: hybrids.length,
+      });
+      return;
+    }
+
+    // The native skipToIndex primitive positions and loads the item, only
+    // auto-playing when asked. The promise resolves on the loading -> ready
+    // transition either way, so a non-autoplay queue settles in 'ready'
+    // without the old pause-during-LOADING dance.
+    await engine.skipToIndex(index, autoPlay);
+  }
+
+  private wireNativeCallbacks(
+    engine: PlaybackEngineHybrid,
+    generation: number
+  ): void {
+    engine.clearCallbacks();
+
+    engine.onStateChange((state) => {
+      if (!this.isCurrentNativeCallback(engine, generation)) return;
+
+      if (
+        !this.sessionActivated &&
+        this.audioFocusHandle &&
+        (state === 'loading' || state === 'playing' || state === 'buffering')
+      ) {
+        const handle = this.audioFocusHandle;
+        this.sessionActivated = true;
+        handle.request().catch((e) => {
+          if (
+            !this.isCurrentNativeCallback(engine, generation) ||
+            this.audioFocusHandle !== handle
+          ) {
+            return;
+          }
+
+          this.sessionActivated = false;
+          this.log.warn('engine', 'lazy audio session activation failed', {
+            error: e,
+          });
+        });
+      }
+
+      this.store.setPlaybackState(state);
+    });
+
+    engine.onMediaPositionChange((position) => {
+      if (!this.isCurrentNativeCallback(engine, generation)) return;
+      this.store.setMediaPosition(position);
+    });
+
+    engine.onCurrentItemChange((item, source) => {
+      if (!this.isCurrentNativeCallback(engine, generation)) return;
+
+      const queueIndex = source === 'queue' ? engine.queueIndex : -1;
+      this.store.setCurrentItem(item, source, queueIndex);
+    });
+
+    engine.onPlaybackMetric((event) => {
+      if (!this.isCurrentNativeCallback(engine, generation)) return;
+      this.store.setPlaybackMetric(event);
+    });
+
+    engine.onError((message, code) => {
+      if (!this.isCurrentNativeCallback(engine, generation)) return;
+      this.store.setError(message, code);
+    });
+
+    engine.onPlaybackEnded(() => {
+      if (!this.isCurrentNativeCallback(engine, generation)) return;
+      this.store.notifyPlaybackEnded();
+    });
+
+    engine.onQueueEnd(() => {
+      if (!this.isCurrentNativeCallback(engine, generation)) return;
+
+      this.store.notifyQueueEnd();
+
+      if (
+        this.autoDeactivateOnQueueEnd &&
+        this.sessionActivated &&
+        this.audioFocusHandle
+      ) {
+        const handle = this.audioFocusHandle;
+        handle.release().catch((e) => {
+          if (
+            !this.isCurrentNativeCallback(engine, generation) ||
+            this.audioFocusHandle !== handle
+          ) {
+            return;
+          }
+
+          this.log.warn('engine', 'auto session deactivation failed', {
+            error: e,
+          });
+        });
+      }
+    });
+
+    engine.onQueueChange(() => {
+      if (!this.isCurrentNativeCallback(engine, generation)) return;
+      this.store.notifyQueueChanged();
+    });
+  }
+
+  private createPluginContext(
+    engine: PlaybackEngineHybrid | null
+  ): PluginContext {
+    return {
+      player: this,
+      engine: engine ?? this.getEngineOrThrow(),
+      store: this.store,
+    };
+  }
+
+  private nextNativeCallbackGeneration(): number {
+    this.nativeCallbackGeneration++;
+    return this.nativeCallbackGeneration;
+  }
+
+  private isCurrentNativeCallback(
+    engine: PlaybackEngineHybrid,
+    generation: number
+  ): boolean {
+    return (
+      this.engineRef === engine &&
+      this.nativeCallbackGeneration === generation &&
+      (this.lifecycleState === 'settingUp' || this.lifecycleState === 'ready')
+    );
+  }
+
+  private getEngineOrThrow(): PlaybackEngineHybrid {
+    if (!this.engineRef) {
+      throw new Error(`[Aviation:${this.id}] Player is not ready.`);
+    }
+    return this.engineRef;
+  }
+
+  private resolveReadyWaiters(): void {
+    for (const { resolve } of this.readyWaiters) resolve();
+    this.readyWaiters = [];
+  }
+
+  private rejectReadyWaiters(error: Error): void {
+    for (const { reject } of this.readyWaiters) reject(error);
+    this.readyWaiters = [];
+  }
+}
+
+class AviationImpl implements Aviation {
+  private readonly players = new Map<string, AviationPlayerImpl>();
+  private nextPlayerId = 1;
+
+  constructor(private readonly services: AviationServices) {}
+
+  async createPlayer(
+    options: CreatePlayerOptions = {}
+  ): Promise<AviationPlayer> {
+    const id = options.id ?? `player-${this.nextPlayerId++}`;
+    if (this.players.has(id)) {
+      throw new Error(`[Aviation] Player '${id}' already exists.`);
+    }
+
+    const player = new AviationPlayerImpl(
+      id,
+      this.services,
+      {
+        ...options,
+        id,
+      },
+      (disposedPlayer) => {
+        if (this.players.get(disposedPlayer.id) === disposedPlayer) {
+          this.players.delete(disposedPlayer.id);
+        }
+      }
+    );
+    this.players.set(id, player);
+    try {
+      await player.setup();
+      return player;
+    } catch (e) {
+      this.players.delete(id);
+      throw e;
+    }
+  }
+
+  getPlayer(id: string): AviationPlayer | undefined {
+    return this.players.get(id);
+  }
+
+  async disposePlayer(id: string): Promise<void> {
+    const player = this.players.get(id);
+    if (!player) return;
+    this.players.delete(id);
+    await player.dispose();
+  }
+
+  async dispose(): Promise<void> {
+    const players = Array.from(this.players.values());
+    this.players.clear();
+    await Promise.all(players.map((player) => player.dispose()));
+    await this.services.dispose();
+  }
+}
+
+export function createAviation(options: CreateAviationOptions = {}): Aviation {
+  const audioFocus = createAudioFocusArbiter({
+    policy: options.audioFocusPolicy ?? 'exclusive',
+  });
+  const log = createAviationLogger({
+    level: options.logLevel ?? 'none',
+    logger: options.logger,
+  });
+
+  return new AviationImpl({
+    audioFocus,
+    log,
+    dispose: () => audioFocus.dispose(),
+  });
+}

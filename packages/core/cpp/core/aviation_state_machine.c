@@ -27,13 +27,25 @@ void aviation_context_init(AviationPlaybackContext *ctx, AviationEventBus *bus) 
 }
 
 void aviation_context_emit_command(AviationPlaybackContext *ctx, const AviationCommandEvent *event) {
-    if (ctx && ctx->event_bus && event) {
+    if (!ctx || !event)
+        return;
+    if (ctx->command_emitter) {
+        ctx->command_emitter(ctx->emitter_user_data, event);
+        return;
+    }
+    if (ctx->event_bus) {
         aviation_event_bus_emit_command(ctx->event_bus, event);
     }
 }
 
 void aviation_context_emit_domain(AviationPlaybackContext *ctx, const AviationDomainEvent *event) {
-    if (ctx && ctx->event_bus && event) {
+    if (!ctx || !event)
+        return;
+    if (ctx->domain_emitter) {
+        ctx->domain_emitter(ctx->emitter_user_data, event);
+        return;
+    }
+    if (ctx->event_bus) {
         aviation_event_bus_emit_domain(ctx->event_bus, event);
     }
 }
@@ -143,6 +155,9 @@ static AviationStateResult loading_on_decoder(const AviationDecoderEvent *event,
         switch (event->decoderState) {
         case AVIATION_DECODER_READY:
             return aviation_state_transition(AVIATION_STATE_READY);
+        case AVIATION_DECODER_PLAYING:
+            /* Decoder is already rendering (load raced an external play). */
+            return aviation_state_transition(AVIATION_STATE_PLAYING);
         case AVIATION_DECODER_ERROR: {
             AviationDomainEvent de = evt_error("Decoder error during load", "LOAD_ERROR");
             aviation_context_emit_domain(ctx, &de);
@@ -190,6 +205,26 @@ static AviationStateResult ready_stop(AviationPlaybackContext *ctx) {
 }
 
 static AviationStateResult ready_on_decoder(const AviationDecoderEvent *event, AviationPlaybackContext *ctx) {
+    if (event->type == AVIATION_DECODER_EVT_STATE_CHANGED) {
+        switch (event->decoderState) {
+        case AVIATION_DECODER_PLAYING:
+            /* External play (PiP / fullscreen transport / notification). No
+               command emitted — the decoder is already playing. */
+            return aviation_state_transition(AVIATION_STATE_PLAYING);
+        case AVIATION_DECODER_ENDED: {
+            AviationDomainEvent de = evt_playback_ended();
+            aviation_context_emit_domain(ctx, &de);
+            return aviation_state_transition(AVIATION_STATE_STOPPED);
+        }
+        case AVIATION_DECODER_ERROR: {
+            AviationDomainEvent de = evt_error("Decoder error while ready", "PLAYBACK_ERROR");
+            aviation_context_emit_domain(ctx, &de);
+            return aviation_state_transition(AVIATION_STATE_ERROR);
+        }
+        default:
+            return aviation_state_noop();
+        }
+    }
     if (event->type == AVIATION_DECODER_EVT_ERROR) {
         AviationDomainEvent de = evt_error(event->errorMessage, event->errorCode);
         aviation_context_emit_domain(ctx, &de);
@@ -229,6 +264,11 @@ static AviationStateResult playing_on_decoder(const AviationDecoderEvent *event,
         switch (event->decoderState) {
         case AVIATION_DECODER_BUFFERING:
             return aviation_state_transition(AVIATION_STATE_BUFFERING);
+        case AVIATION_DECODER_PAUSED:
+            /* External pause (PiP / fullscreen transport / notification /
+               interruption). No command emitted — the decoder is already
+               paused; the machine syncs to it. */
+            return aviation_state_transition(AVIATION_STATE_PAUSED);
         case AVIATION_DECODER_ENDED: {
             AviationDomainEvent de = evt_playback_ended();
             aviation_context_emit_domain(ctx, &de);
@@ -274,6 +314,27 @@ static AviationStateResult paused_stop(AviationPlaybackContext *ctx) {
 }
 
 static AviationStateResult paused_on_decoder(const AviationDecoderEvent *event, AviationPlaybackContext *ctx) {
+    if (event->type == AVIATION_DECODER_EVT_STATE_CHANGED) {
+        switch (event->decoderState) {
+        case AVIATION_DECODER_PLAYING:
+            /* External resume — no command emitted, decoder already playing. */
+            return aviation_state_transition(AVIATION_STATE_PLAYING);
+        case AVIATION_DECODER_ENDED: {
+            /* Platforms can report the pause (rate -> 0) before the
+               played-to-end signal; auto-advance must still fire. */
+            AviationDomainEvent de = evt_playback_ended();
+            aviation_context_emit_domain(ctx, &de);
+            return aviation_state_transition(AVIATION_STATE_STOPPED);
+        }
+        case AVIATION_DECODER_ERROR: {
+            AviationDomainEvent de = evt_error("Decoder error while paused", "PLAYBACK_ERROR");
+            aviation_context_emit_domain(ctx, &de);
+            return aviation_state_transition(AVIATION_STATE_ERROR);
+        }
+        default:
+            return aviation_state_noop();
+        }
+    }
     if (event->type == AVIATION_DECODER_EVT_ERROR) {
         AviationDomainEvent de = evt_error(event->errorMessage, event->errorCode);
         aviation_context_emit_domain(ctx, &de);
@@ -317,6 +378,12 @@ static AviationStateResult buffering_on_decoder(const AviationDecoderEvent *even
             aviation_context_emit_command(ctx, &ce);
             return aviation_state_transition(AVIATION_STATE_PLAYING);
         }
+        case AVIATION_DECODER_PLAYING:
+            /* Buffer recovered and decoder already playing — no command. */
+            return aviation_state_transition(AVIATION_STATE_PLAYING);
+        case AVIATION_DECODER_PAUSED:
+            /* External pause while rebuffering. */
+            return aviation_state_transition(AVIATION_STATE_PAUSED);
         case AVIATION_DECODER_ENDED: {
             AviationDomainEvent de = evt_playback_ended();
             aviation_context_emit_domain(ctx, &de);

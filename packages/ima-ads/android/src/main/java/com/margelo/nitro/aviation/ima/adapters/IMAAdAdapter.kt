@@ -51,6 +51,7 @@ class IMAAdAdapter(private val context: Context) {
     // MARK: - IMA SDK objects
 
     private var imaAdsLoader: ImaAdsLoader? = null
+    private var registeredPlayer: ExoPlayer? = null
 
     // MARK: - Configuration
 
@@ -73,6 +74,8 @@ class IMAAdAdapter(private val context: Context) {
         private set
     @Volatile var currentAdInfo: AdInfoSnapshot? = null
         private set
+
+    @Volatile private var released: Boolean = false
 
     data class AdBreakInfoSnapshot(
         var breakIndex: Int = 0,
@@ -159,6 +162,9 @@ class IMAAdAdapter(private val context: Context) {
         decoderAdapter: ExoPlayerDecoderAdapter,
         adViewProvider: AdViewProvider
     ) {
+        detachFromDecoder(preserveCuePoints = true)
+
+        released = false
         this.coordinator = coordinator
         this.decoderAdapter = decoderAdapter
         this.adViewProvider = adViewProvider
@@ -209,9 +215,40 @@ class IMAAdAdapter(private val context: Context) {
         // Hook 3: Receive the ExoPlayer reference once it's built.
         // ImaAdsLoader.setPlayer() must be called before the first ad request.
         decoderAdapter.onPlayerReady = { player ->
-            player.addListener(playerListener)
-            loader.setPlayer(player)
-            if (BuildConfig.DEBUG) Log.d(TAG, "Player ready — listener attached, IMA player set")
+            if (!released) {
+                registeredPlayer?.removeListener(playerListener)
+                registeredPlayer = player
+                player.addListener(playerListener)
+                loader.setPlayer(player)
+                if (BuildConfig.DEBUG) Log.d(TAG, "Player ready — listener attached, IMA player set")
+            }
+        }
+    }
+
+    private fun detachFromDecoder(preserveCuePoints: Boolean) {
+        registeredPlayer?.removeListener(playerListener)
+        registeredPlayer = null
+
+        decoderAdapter?.playerBuilderCustomizer = null
+        decoderAdapter?.mediaItemTransformer = null
+        decoderAdapter?.onPlayerReady = null
+
+        stopProgressTimer()
+        imaAdsLoader?.release()
+        imaAdsLoader = null
+
+        coordinator = null
+        decoderAdapter = null
+        adViewProvider = null
+
+        isPlayingAd = false
+        currentAdBreakInfo = null
+        currentAdInfo = null
+        adBreakCount = 0
+        firedCuePointTimes.clear()
+
+        if (!preserveCuePoints) {
+            cuePoints.clear()
         }
     }
 
@@ -256,6 +293,7 @@ class IMAAdAdapter(private val context: Context) {
     }
 
     fun pauseAd() {
+        if (released) return
         // On Android with Media3 IMA extension, the ExoPlayer controls
         // both content and ad playback. Pausing the player pauses the ad.
         if (BuildConfig.DEBUG) Log.d(TAG, "pauseAd()")
@@ -263,12 +301,14 @@ class IMAAdAdapter(private val context: Context) {
     }
 
     fun resumeAd() {
+        if (released) return
         // Resume the player which resumes the current ad.
         if (BuildConfig.DEBUG) Log.d(TAG, "resumeAd()")
         decoderAdapter?.exoPlayer?.play()
     }
 
     fun requestAd(adTagUrl: String) {
+        if (released) return
         // For manual mid-roll requests, we need to set the tag and
         // let the next content load include the ad configuration.
         this.adTagUrl = adTagUrl
@@ -278,30 +318,18 @@ class IMAAdAdapter(private val context: Context) {
     // MARK: - Lifecycle
 
     fun release() {
-        stopProgressTimer()
+        if (released) return
+        released = true
 
-        mainHandler.post {
-            decoderAdapter?.exoPlayer?.removeListener(playerListener)
+        val cleanup = Runnable {
+            detachFromDecoder(preserveCuePoints = false)
         }
 
-        // Clear integration hooks on the decoder adapter
-        decoderAdapter?.playerBuilderCustomizer = null
-        decoderAdapter?.mediaItemTransformer = null
-        decoderAdapter?.onPlayerReady = null
-
-        imaAdsLoader?.release()
-        imaAdsLoader = null
-
-        coordinator = null
-        decoderAdapter = null
-        adViewProvider = null
-
-        isPlayingAd = false
-        currentAdBreakInfo = null
-        currentAdInfo = null
-        adBreakCount = 0
-        cuePoints.clear()
-        firedCuePointTimes.clear()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cleanup.run()
+        } else {
+            mainHandler.post(cleanup)
+        }
     }
 
     // MARK: - Event-Driven Ad Requests
@@ -315,6 +343,8 @@ class IMAAdAdapter(private val context: Context) {
      * points for the new content item and logs the state for debugging.
      */
     fun onCurrentItemChanged() {
+        if (released) return
+
         // Reset fired cue points for the new content item
         firedCuePointTimes.clear()
 
@@ -348,6 +378,8 @@ class IMAAdAdapter(private val context: Context) {
         adInfo: AdInfoSnapshot? = null,
         errorMessage: String? = null
     ) {
+        if (released) return
+
         coordinator?.emitDomainAdEvent(
             type = type,
             breakIndex = breakInfo?.breakIndex ?: 0,
@@ -368,6 +400,8 @@ class IMAAdAdapter(private val context: Context) {
     // MARK: - Private: Ad event handling
 
     private fun handleAdEvent(adEvent: com.google.ads.interactivemedia.v3.api.AdEvent) {
+        if (released) return
+
         if (BuildConfig.DEBUG) Log.d(TAG, "Ad event: ${adEvent.type}")
 
         when (adEvent.type) {
@@ -487,6 +521,8 @@ class IMAAdAdapter(private val context: Context) {
     // MARK: - Private: Ad state tracking
 
     private fun updateAdState(player: ExoPlayer) {
+        if (released) return
+
         val wasPlayingAd = isPlayingAd
         val nowPlayingAd = player.isPlayingAd
 
@@ -502,9 +538,12 @@ class IMAAdAdapter(private val context: Context) {
     // MARK: - Private: Progress timer
 
     private fun startProgressTimer() {
+        if (released) return
+
         stopProgressTimer()
         val runnable = object : Runnable {
             override fun run() {
+                if (released) return
                 if (!isPlayingAd) return
                 val player = decoderAdapter?.exoPlayer ?: return
 

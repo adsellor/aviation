@@ -11,13 +11,6 @@ class HybridIMAdsControllerFactory: HybridIMAdsControllerFactorySpec {
 
     func createIMAdsController() throws -> (any HybridIMAdsControllerSpec) {
         let controller = HybridIMAdsController()
-        HybridIMAdsController.current = controller
-
-        // Subscribe to domain events early so the adapter receives
-        // EVT_CURRENT_ITEM_CHANGED even before the VideoView mounts.
-        // This eliminates the need for an explicit requestAd() call
-        // from JS as a workaround for late VideoView attachment.
-        controller.adapter.subscribeToDomainEvents()
 
         // Register the VideoView plugin so ads auto-attach when a VideoView mounts
         let plugin = IMAVideoViewPlugin(controller: controller)

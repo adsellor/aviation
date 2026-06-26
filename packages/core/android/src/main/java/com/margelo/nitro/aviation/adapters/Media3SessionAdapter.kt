@@ -380,7 +380,7 @@ class Media3SessionAdapter(private val context: Context) : com.margelo.nitro.avi
      * Update MediaSession metadata only if it differs from last pushed state.
      * Reduces redundant IPC overhead for energy optimization.
      */
-    private fun MediaSession.Builder.setMediaMetadataIfChanged(metadata: androidx.media3.common.MediaMetadata): MediaSession.Builder {
+    private fun Media3MediaItem.Builder.setMediaMetadataIfChanged(metadata: androidx.media3.common.MediaMetadata): Media3MediaItem.Builder {
         // Convert metadata to Bundle for comparison
         val newBundle = Bundle().apply {
             metadata.title?.let { putString("title", it.toString()) }

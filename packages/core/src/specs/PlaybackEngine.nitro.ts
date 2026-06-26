@@ -36,10 +36,19 @@ import type { AudioSession } from './AudioSession.nitro';
  *   engine.play()         // fire-and-forget (sync dispatch)
  *   await engine.play()   // wait for state transition (async)
  *
+ * Supersession: when a pending transport command (load, loadAndPlay, play,
+ * skipTo*) is replaced by a newer one, the pending promise RESOLVES once the
+ * newer command takes over — replacement by the caller's own newer intent is
+ * not a failure. A pending command interrupted by stop() or release()
+ * rejects, since the operation genuinely did not complete.
+ *
  * Properties are always synchronous get/set.
  */
 export interface PlaybackEngine
   extends HybridObject<{ ios: 'swift'; android: 'kotlin' }> {
+  /** Stable native identity for this playback engine instance. */
+  readonly engineId: string;
+
   // ─── Playback Commands (async — state transitions) ──────────────
 
   /**
@@ -165,8 +174,16 @@ export interface PlaybackEngine
   /** Skip to previous item. Resolves when previous item is playing. */
   skipToPrevious(): Promise<void>;
 
-  /** Skip to a specific index. Resolves when that item is playing. */
-  skipToIndex(index: number): Promise<void>;
+  /**
+   * Skip to a specific index.
+   *
+   * When `autoPlay` is true the item begins playing once loaded; when false it
+   * is positioned and loaded but left paused at its start (state settles on
+   * `ready` without an audible start). Either way the promise resolves once the
+   * item has loaded (the `loading -> ready` transition), so callers can await
+   * positioning without waiting for playback.
+   */
+  skipToIndex(index: number, autoPlay: boolean): Promise<void>;
 
   /** Current queue contents (read-only snapshot). */
   readonly queueItems: MediaItem[];
@@ -228,7 +245,7 @@ export interface PlaybackEngine
   //
   // Nitro pattern: single callback per event type per registration.
   // The Nitro bridge translates these into native listener patterns.
-  // The JS Aviation singleton fans out to multiple subscribers.
+  // The owning AviationPlayer fans out to multiple JS subscribers.
 
   /**
    * Clear all registered native callbacks. Called internally by
@@ -237,8 +254,8 @@ export interface PlaybackEngine
    */
   clearCallbacks(): void;
 
-  /** Fires when the playback state changes. Returns an unsubscribe function. */
-  onStateChange(callback: (state: PlaybackState) => void): () => void;
+  /** Fires when the playback state changes. */
+  onStateChange(callback: (state: PlaybackState) => void): void;
 
   /** Fires on time/position updates (~250ms interval during playback). */
   onMediaPositionChange(callback: (position: MediaPosition) => void): void;
@@ -265,6 +282,9 @@ export interface PlaybackEngine
    * repeat mode is 'off').
    */
   onQueueEnd(callback: () => void): void;
+
+  /** Fires when queue contents or queue configuration changes. */
+  onQueueChange(callback: () => void): void;
 
   /** Fires on playback metric events (cache, preload, TTFF). */
   onPlaybackMetric(callback: (event: PlaybackMetricEvent) => void): void;
@@ -298,7 +318,7 @@ export interface PlaybackEngine
   /** Check if a specific URI is cached. */
   isCached(uri: string): boolean;
 
-  /** Enable or disable caching at runtime. */
+  /** Enable or disable caching while the player is active. */
   setCacheEnabled(enabled: boolean): void;
 
   // ─── Preload Configuration ──────────────────────────────────────────

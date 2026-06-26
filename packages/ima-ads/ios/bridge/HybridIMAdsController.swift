@@ -4,15 +4,10 @@ import UIKit
 import WebKit
 
 class HybridIMAdsController: HybridIMAdsControllerSpec {
-    // MARK: - Singleton registry (set by factory, read by video view)
-
-    // Most-recently-created controller, looked up by HybridIMAdsVideoView.attachEngine()
-    // to avoid cross-package HybridObject passing.
-    weak static var current: HybridIMAdsController?
-
     // MARK: - HybridObject
 
     var memorySize: Int { MemoryLayout<HybridIMAdsController>.size + 256 }
+    private(set) var boundEngineId: String?
 
     // MARK: - Adapter
 
@@ -20,15 +15,20 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
 
     var videoViewPlugin: IMAVideoViewPlugin?
     private var commandInterceptor: IMACommandInterceptor?
+    private let commandGuardOwner = NSObject()
 
     // MARK: - Attached engine reference
 
-    private weak var attachedEngine: AnyObject?
+    private var attachedEngine: AviationVideoViewAttachment?
     private var adStateUnsub: (() -> Void)?
-    
+
     // MARK: - Promise tracking for async ad requests
-    
+
     private var adRequestPromise: Promise<Void>?
+
+    func bindToEngine(engineId: String) throws {
+        boundEngineId = engineId
+    }
 
     // MARK: - State
 
@@ -267,9 +267,9 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
     func release() throws {
         adStateUnsub?()
         adStateUnsub = nil
+        clearInstalledCommandGuard()
         adapter.release()
         attachedEngine = nil
-        AviationEngineRegistry.commandGuardBlock = nil
         commandInterceptor = nil
         if let plugin = videoViewPlugin {
             AviationEngineRegistry.unregisterVideoViewPlugin(plugin)
@@ -280,21 +280,23 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
     // MARK: - Internal: Engine attachment (called by AdsVideoView)
 
     func attachToEngine(
-        _ engine: AnyObject,
-        contentPlayer: AVPlayer,
-        contentPauseRequested: @escaping () -> Void,
-        contentResumeRequested: @escaping () -> Void,
+        _ attachment: AviationVideoViewAttachment,
         adContainer: UIView,
         viewController: UIViewController?
     ) {
-        adStateUnsub?()
-        adStateUnsub = nil
+        detachFromEngine()
+        guard let contentPlayer = attachment.player else { return }
 
-        attachedEngine = engine
+        attachedEngine = attachment
         adapter.configure(
+            attachment: attachment,
             contentPlayer: contentPlayer,
-            contentPauseRequested: contentPauseRequested,
-            contentResumeRequested: contentResumeRequested,
+            contentPauseRequested: { [weak attachment] in
+                attachment?.contentPauseRequested()
+            },
+            contentResumeRequested: { [weak attachment] in
+                attachment?.contentResumeRequested()
+            },
             adContainer: adContainer,
             viewController: viewController
         )
@@ -302,34 +304,41 @@ class HybridIMAdsController: HybridIMAdsControllerSpec {
         // Suppress play/seek during ad breaks (IMA-01).
         let interceptor = IMACommandInterceptor(adAdapter: adapter)
         commandInterceptor = interceptor
-        AviationEngineRegistry.commandGuardBlock = { [weak interceptor] commandType in
+        attachment.installCommandGuard(withOwner: commandGuardOwner) { [weak interceptor] commandType in
             return interceptor?.shouldSuppressCommand(commandType) ?? false
         }
 
         // Pre-roll sequence: when engine reaches 'ready' (state==2) and a tag is set,
         // run the ad request. IMA's CONTENT_RESUME_REQUESTED fires engine.play() after.
-        if let subscribe = AviationEngineRegistry.stateChangeSubscribeBlock {
-            adStateUnsub = subscribe { [weak self] state in
-                guard state == 2, let self else { return }
-                let tag = AviationEngineRegistry.adTagUrl
-                guard !tag.isEmpty else { return }
+        adStateUnsub = attachment.subscribe(toStateChanges: { [weak self, weak attachment] state in
+            guard state == 2, let self, let attachment else { return }
+            let tag = attachment.adTagUrl
+            guard !tag.isEmpty else { return }
 
-                #if DEBUG
-                    NSLog("[Aviation.IMA] Pre-roll sequence triggered for tag: %@", tag)
-                #endif
+            #if DEBUG
+                NSLog("[Aviation.IMA] Pre-roll sequence triggered for tag: %@", tag)
+            #endif
 
-                self.adapter.setAdTagUrl(tag)
-                self.adapter.requestAds(withTagUrl: tag)
-            }
-        }
+            adapter.setAdTagUrl(tag)
+            adapter.requestAds(withTagUrl: tag)
+        })
     }
 
-    func requestInitialAds() {
-        adapter.requestAds()
+    func detachFromEngine() {
+        adStateUnsub?()
+        adStateUnsub = nil
+        clearInstalledCommandGuard()
+        adapter.detachFromEngine()
+        attachedEngine = nil
+        commandInterceptor = nil
     }
 
     func triggerAdRequest(tag: String) {
         adapter.setAdTagUrl(tag)
         adapter.requestAds(withTagUrl: tag)
+    }
+
+    private func clearInstalledCommandGuard() {
+        attachedEngine?.clearCommandGuard(withOwner: commandGuardOwner)
     }
 }

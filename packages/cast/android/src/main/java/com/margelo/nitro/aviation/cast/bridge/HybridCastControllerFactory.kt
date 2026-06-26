@@ -8,7 +8,6 @@ import com.margelo.nitro.aviation.cast.CastConfig
 import com.margelo.nitro.aviation.cast.HybridCastControllerFactorySpec
 import com.margelo.nitro.aviation.cast.HybridCastControllerSpec
 import com.margelo.nitro.aviation.ContextHolder
-import java.util.concurrent.Executors
 
 /**
  * HybridCastControllerFactory — Factory for creating HybridCastController instances.
@@ -36,7 +35,7 @@ class HybridCastControllerFactory : HybridCastControllerFactorySpec() {
             Log.e(TAG, "[Aviation.Cast] ERROR: ContextHolder not initialized")
             return
         }
-        CastContext.getSharedInstance(context, Executors.newSingleThreadExecutor())
+        CastContext.getSharedInstance(context, CastContextExecutor.executor)
             .addOnSuccessListener { castContext ->
                 _castContext = castContext
                 Log.d(TAG, "[Aviation.Cast] CastContext initialized successfully")
@@ -48,6 +47,7 @@ class HybridCastControllerFactory : HybridCastControllerFactorySpec() {
 
     override fun createCastController(config: CastConfig): HybridCastControllerSpec {
         ensureCastContext()
+        _activeController?.release()
         val controller = HybridCastController()
         _activeController = controller
         return controller

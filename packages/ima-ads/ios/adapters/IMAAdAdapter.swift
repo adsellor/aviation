@@ -7,6 +7,7 @@ class IMAAdAdapter: NSObject {
     // MARK: - Dependencies
 
     private weak var contentPlayer: AVPlayer?
+    private var attachment: AviationVideoViewAttachment?
 
     // Closures (not direct refs) because PlaybackCoordinatorBridge is ObjC++/C++
     // and can't be imported cross-module.
@@ -41,6 +42,7 @@ class IMAAdAdapter: NSObject {
     private var cuePoints: [CuePointEntry] = []
     private var firedCuePointTimes: Set<Double> = []
     private var cuePointObserverToken: Any?
+    private weak var cuePointObserverPlayer: AVPlayer?
 
     // MARK: - State
 
@@ -70,6 +72,7 @@ class IMAAdAdapter: NSObject {
     // True from requestAds() through resetAdSession(). Event-driven requests
     // check this to avoid competing with an in-flight explicit requestAd().
     private var hasActiveAdSession: Bool = false
+    private var isReleased: Bool = false
 
     // MARK: - Domain Event Subscription
 
@@ -99,9 +102,19 @@ class IMAAdAdapter: NSObject {
         let displayContainer = adDisplayContainer
         let playhead = contentPlayhead
         let timer = progressTimer
+        let observerToken = cuePointObserverToken
+        let observerPlayer = cuePointObserverPlayer
+        let subscriptionId = domainSubscriptionId
+        let attachment = attachment
         if !Thread.isMainThread {
             DispatchQueue.main.async {
                 timer?.invalidate()
+                if let observerToken, let observerPlayer {
+                    observerPlayer.removeTimeObserver(observerToken)
+                }
+                if subscriptionId > 0 {
+                    attachment?.unsubscribeDomainEvent(subscriptionId)
+                }
                 manager?.destroy()
                 _ = loader
                 _ = displayContainer
@@ -109,6 +122,12 @@ class IMAAdAdapter: NSObject {
             }
         } else {
             timer?.invalidate()
+            if let observerToken, let observerPlayer {
+                observerPlayer.removeTimeObserver(observerToken)
+            }
+            if subscriptionId > 0 {
+                attachment?.unsubscribeDomainEvent(subscriptionId)
+            }
             manager?.destroy()
         }
     }
@@ -116,12 +135,17 @@ class IMAAdAdapter: NSObject {
     // MARK: - Configuration
 
     func configure(
+        attachment: AviationVideoViewAttachment,
         contentPlayer: AVPlayer,
         contentPauseRequested: @escaping () -> Void,
         contentResumeRequested: @escaping () -> Void,
         adContainer: UIView,
         viewController: UIViewController?
     ) {
+        detachFromConfiguredPlayer(preserveCuePoints: true)
+
+        isReleased = false
+        self.attachment = attachment
         self.contentPlayer = contentPlayer
         onContentPauseRequested = contentPauseRequested
         onContentResumeRequested = contentResumeRequested
@@ -147,6 +171,38 @@ class IMAAdAdapter: NSObject {
         )
 
         subscribeToDomainEvents()
+    }
+
+    private func detachFromConfiguredPlayer(preserveCuePoints: Bool) {
+        stopProgressTimer()
+        removeCuePointObserver()
+        unsubscribeFromDomainEvents()
+
+        adsManager?.destroy()
+        adsManager = nil
+
+        adsLoader?.delegate = nil
+        adsLoader = nil
+
+        contentPlayhead = nil
+        adDisplayContainer = nil
+        contentPlayer = nil
+        onContentPauseRequested = nil
+        onContentResumeRequested = nil
+        adContainer = nil
+        viewController = nil
+        attachment = nil
+
+        isPlayingAd = false
+        currentAdBreakInfo = nil
+        currentAdInfo = nil
+        adBreakCount = 0
+        firedCuePointTimes.removeAll()
+        hasActiveAdSession = false
+
+        if !preserveCuePoints {
+            cuePoints.removeAll()
+        }
     }
 
     func setAdTagUrl(_ url: String) {
@@ -191,6 +247,7 @@ class IMAAdAdapter: NSObject {
     // MARK: - Ad Request
 
     func requestAds() {
+        guard !isReleased else { return }
         guard let adTagUrl, !adTagUrl.isEmpty else {
             NSLog("[Aviation.IMA] No ad tag URL configured")
             return
@@ -201,6 +258,7 @@ class IMAAdAdapter: NSObject {
     func requestAds(withTagUrl tagUrl: String) {
         let performRequest = { [weak self] in
             guard let self else { return }
+            guard !isReleased else { return }
             guard let adsLoader,
                   let adDisplayContainer
             else {
@@ -252,7 +310,7 @@ class IMAAdAdapter: NSObject {
 
     func skipAd() {
         let perform = { [weak self] in
-            guard let self, let adsManager else { return }
+            guard let self, !isReleased, let adsManager else { return }
             adsManager.skip()
         }
         if Thread.isMainThread { perform() }
@@ -261,7 +319,7 @@ class IMAAdAdapter: NSObject {
 
     func pauseAd() {
         let perform = { [weak self] in
-            guard let self, let adsManager else { return }
+            guard let self, !isReleased, let adsManager else { return }
             adsManager.pause()
         }
         if Thread.isMainThread { perform() }
@@ -270,7 +328,7 @@ class IMAAdAdapter: NSObject {
 
     func resumeAd() {
         let perform = { [weak self] in
-            guard let self, let adsManager else { return }
+            guard let self, !isReleased, let adsManager else { return }
             adsManager.resume()
         }
         if Thread.isMainThread { perform() }
@@ -281,28 +339,19 @@ class IMAAdAdapter: NSObject {
 
     // Main-thread only — IMA owns UIKit views + AVPlayer interstitial coordinators.
     func release() {
-        let perform = { [weak self] in
-            guard let self else { return }
-            stopProgressTimer()
-            removeCuePointObserver()
-            unsubscribeFromDomainEvents()
+        guard !isReleased else { return }
+        isReleased = true
 
-            adsManager?.destroy()
-            adsManager = nil
+        let perform = { [self] in
+            detachFromConfiguredPlayer(preserveCuePoints: false)
+        }
+        if Thread.isMainThread { perform() }
+        else { DispatchQueue.main.async(execute: perform) }
+    }
 
-            adsLoader?.delegate = nil
-            adsLoader = nil
-
-            contentPlayhead = nil
-            adDisplayContainer = nil
-
-            isPlayingAd = false
-            currentAdBreakInfo = nil
-            currentAdInfo = nil
-            adBreakCount = 0
-            cuePoints.removeAll()
-            firedCuePointTimes.removeAll()
-            hasActiveAdSession = false
+    func detachFromEngine() {
+        let perform = { [self] in
+            detachFromConfiguredPlayer(preserveCuePoints: true)
         }
         if Thread.isMainThread { perform() }
         else { DispatchQueue.main.async(execute: perform) }
@@ -320,16 +369,19 @@ class IMAAdAdapter: NSObject {
         ) { [weak self] time in
             self?.checkCuePoints(at: time)
         }
+        cuePointObserverPlayer = player
     }
 
     private func removeCuePointObserver() {
-        if let token = cuePointObserverToken, let player = contentPlayer {
+        if let token = cuePointObserverToken, let player = cuePointObserverPlayer {
             player.removeTimeObserver(token)
         }
         cuePointObserverToken = nil
+        cuePointObserverPlayer = nil
     }
 
     private func checkCuePoints(at time: CMTime) {
+        guard !isReleased else { return }
         guard !isPlayingAd else { return }
         let currentMs = CMTimeGetSeconds(time) * 1000.0
 
@@ -353,6 +405,7 @@ class IMAAdAdapter: NSObject {
     // MARK: - Private: Progress Timer
 
     private func startProgressTimer() {
+        guard !isReleased else { return }
         stopProgressTimer()
         progressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             self?.updateAdProgress()
@@ -365,6 +418,7 @@ class IMAAdAdapter: NSObject {
     }
 
     private func updateAdProgress() {
+        guard !isReleased else { return }
         guard let adsManager, isPlayingAd else { return }
         guard var info = currentAdInfo else { return }
 
@@ -378,17 +432,17 @@ class IMAAdAdapter: NSObject {
 
     // MARK: - Domain Event Subscription
 
-    // Called early (before VideoView attaches) so EVT_CURRENT_ITEM_CHANGED
-    // fires on the very first loadAndPlay(). Idempotent.
+    // Subscribes to the attached player's domain events. Idempotent.
     func subscribeToDomainEvents() {
+        guard !isReleased else { return }
         guard domainSubscriptionId == 0 else { return }
 
-        guard let subscribeBlock = AviationEngineRegistry.domainEventSubscribeBlock else {
+        guard let attachment else {
             NSLog("[Aviation.IMA] No domain event subscribe block available")
             return
         }
 
-        domainSubscriptionId = subscribeBlock { [weak self] type, _ in
+        domainSubscriptionId = attachment.subscribe(toDomainEvents: { [weak self] type, _ in
             guard let self else { return }
             switch type {
             case 4: // EVT_CURRENT_ITEM_CHANGED
@@ -398,7 +452,7 @@ class IMAAdAdapter: NSObject {
             default:
                 break
             }
-        }
+        })
         #if DEBUG
             NSLog("[Aviation.IMA] Subscribed to domain events (id=%d)", domainSubscriptionId)
         #endif
@@ -406,12 +460,13 @@ class IMAAdAdapter: NSObject {
 
     func unsubscribeFromDomainEvents() {
         guard domainSubscriptionId > 0 else { return }
-        AviationEngineRegistry.domainEventUnsubscribeBlock?(domainSubscriptionId)
+        attachment?.unsubscribeDomainEvent(domainSubscriptionId)
         domainSubscriptionId = 0
     }
 
     private func onCurrentItemChanged() {
         dispatchPrecondition(condition: .onQueue(.main))
+        guard !isReleased else { return }
 
         firedCuePointTimes.removeAll()
 
@@ -438,6 +493,7 @@ class IMAAdAdapter: NSObject {
     }
 
     private func onContentEnded() {
+        guard !isReleased else { return }
         guard let adsLoader else { return }
         #if DEBUG
             NSLog("[Aviation.IMA] Content ended — signaling contentComplete for post-roll")
@@ -463,28 +519,28 @@ class IMAAdAdapter: NSObject {
     // 14=AD_STARTED, 15=AD_COMPLETED, 16=AD_PROGRESS, 17=AD_SKIPPED,
     // 18=AD_TAPPED, 19=AD_ERROR, 20=AD_BUFFERING, 21=ALL_ADS_COMPLETED.
 
-    // Forwards through AviationEngineRegistry because aviation_event_bus_emit_domain()
-    // can't be called cross-module.
     private func emitAdDomainEvent(
         type: Int32,
         breakInfo: AdBreakInfoSnapshot? = nil,
         adInfo: AdInfoSnapshot? = nil,
         errorMessage: String? = nil
     ) {
-        AviationEngineRegistry.emitAdDomainEventBlock?(
-            type,
-            Int32(breakInfo?.breakIndex ?? 0),
-            breakInfo?.breakTimeMs ?? 0.0,
-            Int32(breakInfo?.totalAdsInBreak ?? 0),
-            adInfo?.adId,
-            adInfo?.title,
-            adInfo?.durationMs ?? 0.0,
-            adInfo?.currentMs ?? 0.0,
-            Int32(adInfo?.adIndexInBreak ?? 0),
-            Int32(adInfo?.totalAdsInBreak ?? 0),
-            adInfo?.isSkippable ?? false,
-            adInfo?.skipOffsetMs ?? 0.0,
-            errorMessage
+        guard !isReleased else { return }
+
+        attachment?.emitAdDomainEvent(
+            withType: type,
+            breakIndex: Int32(breakInfo?.breakIndex ?? 0),
+            breakTimeMs: breakInfo?.breakTimeMs ?? 0.0,
+            totalAdsInBreak: Int32(breakInfo?.totalAdsInBreak ?? 0),
+            adId: adInfo?.adId,
+            title: adInfo?.title,
+            durationMs: adInfo?.durationMs ?? 0.0,
+            currentMs: adInfo?.currentMs ?? 0.0,
+            adIndexInBreak: Int32(adInfo?.adIndexInBreak ?? 0),
+            adTotalAdsInBreak: Int32(adInfo?.totalAdsInBreak ?? 0),
+            isSkippable: adInfo?.isSkippable ?? false,
+            skipOffsetMs: adInfo?.skipOffsetMs ?? 0.0,
+            errorMessage: errorMessage
         )
     }
 }
@@ -493,6 +549,8 @@ class IMAAdAdapter: NSObject {
 
 extension IMAAdAdapter: IMAAdsLoaderDelegate {
     func adsLoader(_: IMAAdsLoader, adsLoadedWith adsLoadedData: IMAAdsLoadedData) {
+        guard !isReleased else { return }
+
         #if DEBUG
             NSLog("[Aviation.IMA] Ads loaded successfully")
         #endif
@@ -509,6 +567,8 @@ extension IMAAdAdapter: IMAAdsLoaderDelegate {
     }
 
     func adsLoader(_: IMAAdsLoader, failedWith adErrorData: IMAAdLoadingErrorData) {
+        guard !isReleased else { return }
+
         let message = adErrorData.adError.message ?? "Unknown IMA error"
         NSLog("[Aviation.IMA] Ads load failed: %@", message)
         hasActiveAdSession = false
@@ -525,6 +585,8 @@ extension IMAAdAdapter: IMAAdsLoaderDelegate {
 
 extension IMAAdAdapter: IMAAdsManagerDelegate {
     func adsManager(_ adsManager: IMAAdsManager, didReceive event: IMAAdEvent) {
+        guard !isReleased else { return }
+
         #if DEBUG
             NSLog("[Aviation.IMA] Ad event: %d", event.type.rawValue)
         #endif
@@ -566,8 +628,8 @@ extension IMAAdAdapter: IMAAdsManagerDelegate {
                 emitAdDomainEvent(type: 14, breakInfo: breakInfo, adInfo: adInfo)
 
                 // Update now playing info to show ad metadata
-                AviationEngineRegistry.setNowPlayingAdModeWithTitle(
-                    ad.adTitle,
+                attachment?.setNowPlayingAdMode(
+                    withTitle: ad.adTitle,
                     durationSeconds: ad.duration
                 )
             }
@@ -604,7 +666,7 @@ extension IMAAdAdapter: IMAAdsManagerDelegate {
                 currentAdInfo = nil
 
                 // Restore content metadata in now playing
-                AviationEngineRegistry.clearNowPlayingAdMode()
+                attachment?.clearNowPlayingAdMode()
             }
 
         case .SKIPPED:
@@ -628,7 +690,7 @@ extension IMAAdAdapter: IMAAdsManagerDelegate {
             emitAdDomainEvent(type: 21)
 
             // Restore content metadata in now playing
-            AviationEngineRegistry.clearNowPlayingAdMode()
+            attachment?.clearNowPlayingAdMode()
 
         case .AD_BREAK_STARTED:
             // IMA SDK fires this before the first ad in a break.
@@ -641,6 +703,8 @@ extension IMAAdAdapter: IMAAdsManagerDelegate {
     }
 
     func adsManager(_: IMAAdsManager, didReceive error: IMAAdError) {
+        guard !isReleased else { return }
+
         let message = error.message ?? "Unknown ad error"
         NSLog("[Aviation.IMA] Ad error: %@", message)
 
@@ -652,13 +716,15 @@ extension IMAAdAdapter: IMAAdsManagerDelegate {
         emitAdDomainEvent(type: 19, errorMessage: message)
 
         // Restore content metadata in now playing
-        AviationEngineRegistry.clearNowPlayingAdMode()
+        attachment?.clearNowPlayingAdMode()
 
         // Resume content on error
         onContentResumeRequested?()
     }
 
     func adsManagerDidRequestContentPause(_: IMAAdsManager) {
+        guard !isReleased else { return }
+
         #if DEBUG
             NSLog("[Aviation.IMA] Content pause requested")
         #endif
@@ -666,6 +732,8 @@ extension IMAAdAdapter: IMAAdsManagerDelegate {
     }
 
     func adsManagerDidRequestContentResume(_: IMAAdsManager) {
+        guard !isReleased else { return }
+
         #if DEBUG
             NSLog("[Aviation.IMA] Content resume requested")
         #endif
@@ -688,7 +756,7 @@ extension IMAAdAdapter: IMAAdsManagerDelegate {
             currentAdBreakInfo = nil
             currentAdInfo = nil
 
-            AviationEngineRegistry.clearNowPlayingAdMode()
+            attachment?.clearNowPlayingAdMode()
         }
 
         onContentResumeRequested?()

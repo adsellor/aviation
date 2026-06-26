@@ -1,6 +1,7 @@
 import { useSyncExternalStore, useRef } from 'react';
-import { store } from '../store';
+import { useAviationPlayer } from '../AviationContext';
 import type { CastState, CastDevice } from '../specs/types.nitro';
+import type { AviationPlayer } from '../Aviation';
 
 export interface CastStateInfo {
   /** Current cast connection state. */
@@ -16,10 +17,6 @@ const IDLE_CAST_STATE: CastStateInfo = {
   device: undefined,
   isConnected: false,
 };
-
-function subscribeCastState(cb: () => void): () => void {
-  return store.subscribeCastState(cb);
-}
 
 /**
  * Subscribe to AirPlay/cast connection state changes.
@@ -37,7 +34,9 @@ function subscribeCastState(cb: () => void): () => void {
  * }
  * ```
  */
-export function useCastState(): CastStateInfo {
+export function useCastState(playerArg?: AviationPlayer): CastStateInfo {
+  const player = useAviationPlayer(playerArg);
+  const store = player.store;
   const ref = useRef<CastStateInfo>(IDLE_CAST_STATE);
 
   const getSnapshot = () => {
@@ -60,5 +59,5 @@ export function useCastState(): CastStateInfo {
     return ref.current;
   };
 
-  return useSyncExternalStore(subscribeCastState, getSnapshot);
+  return useSyncExternalStore(store.subscribeCastState, getSnapshot);
 }

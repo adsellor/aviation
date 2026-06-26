@@ -40,7 +40,11 @@ private const val TIME_UPDATE_INTERVAL_MS = 250L
  * iOS DecoderState enum in AVPlayerDecoderAdapter.swift.
  */
 enum class DecoderState {
-    IDLE, LOADING, READY, BUFFERING, ENDED, ERROR
+    // Ordinals map 1:1 to AviationDecoderState in aviation_types.h — append only.
+    // PAUSED/PLAYING report transport changes observed at the platform level
+    // (media notification, PiP, interruptions); command-driven changes also
+    // report these — the C state machine transitions are idempotent.
+    IDLE, LOADING, READY, BUFFERING, ENDED, ERROR, PAUSED, PLAYING
 }
 
 /**
@@ -239,12 +243,21 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             syncCachedPositions()
             if (isPlaying) {
-                // Decoder is actively playing — report READY (decoder providing frames).
-                dispatchStateChanged(DecoderState.READY)
+                dispatchStateChanged(DecoderState.PLAYING)
                 startTimeUpdates()
             } else {
                 stopTimeUpdates()
-                // Don't report pause — pause is command-driven from the bridge.
+                // Pauses are reported from onPlayWhenReadyChanged.
+            }
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            // Transport intent, independent of buffering — catches pauses that
+            // land mid-rebuffer. Ended/idle stay with onPlaybackStateChanged.
+            if (playWhenReady) return
+            val state = exoPlayer?.playbackState ?: return
+            if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) {
+                dispatchStateChanged(DecoderState.PAUSED)
             }
         }
 
@@ -369,16 +382,16 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
      */
     override fun handleLoad(
         uri: String,
-        mimeType: String? = null,
-        headers: Map<String, String>? = null,
-        startPositionMs: Double? = null,
-        endPositionMs: Double? = null,
-        drmConfiguration: Media3MediaItem.DrmConfiguration? = null,
-        dataSourceFactory: DataSource.Factory? = null,
-        title: String? = null,
-        artist: String? = null,
-        album: String? = null,
-        artworkUri: String? = null
+        mimeType: String?,
+        headers: Map<String, String>?,
+        startPositionMs: Double?,
+        endPositionMs: Double?,
+        drmConfiguration: Media3MediaItem.DrmConfiguration?,
+        dataSourceFactory: DataSource.Factory?,
+        title: String?,
+        artist: String?,
+        album: String?,
+        artworkUri: String?
     ) {
         mainHandler.post {
             if (released) return@post
@@ -431,14 +444,17 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
      * by PreloadAdapter through the full DRM+Cache pipeline.
      */
     override fun handleLoadMediaSource(
-        mediaSource: MediaSource,
-        title: String? = null,
-        artist: String? = null,
-        album: String? = null,
-        artworkUri: String? = null
+        mediaSource: Any,
+        startPositionMs: Double?,
+        endPositionMs: Double?,
+        title: String?,
+        artist: String?,
+        album: String?,
+        artworkUri: String?
     ) {
         mainHandler.post {
             if (released) return@post
+            val source = mediaSource as? MediaSource ?: return@post
             ensurePlayerBuilt()
             val player = exoPlayer ?: return@post
 
@@ -458,7 +474,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
             player.seekTo(0)
 
             // Set the pre-built MediaSource directly
-            player.setMediaSource(mediaSource)
+            player.setMediaSource(source)
             player.prepare()
         }
     }

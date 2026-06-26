@@ -1,6 +1,6 @@
 /// IMACommandInterceptor — Command guard for IMA ad breaks.
 ///
-/// Registered on AviationEngineRegistry.commandGuardBlock. When an ad
+/// Registered on the attached playback engine. When an ad
 /// break is active, suppresses play and seek commands as defense-in-depth
 /// (the IMA SDK's contentPauseRequested/contentResumeRequested is primary).
 ///

@@ -1,25 +1,35 @@
-
-export { Aviation } from './Aviation';
+export { createAviation } from './Aviation';
 export type {
-  SetupOptions,
+  Aviation,
+  AviationPlayer,
+  CreateAviationOptions,
+  AudioFocusPolicy,
+  CreatePlayerOptions,
+  PlayerLifecycleState,
   SetQueueOptions,
   RemoteCommandHandler,
 } from './Aviation';
-export type { MediaPlugin } from './plugins/MediaPlugin';
+export { AviationProvider, useAviationPlayer } from './AviationContext';
+export type {
+  MediaPlugin,
+  PluginContext,
+  PluginPlayer,
+} from './plugins/MediaPlugin';
+export { AudioPlugin } from './plugins/AudioPlugin';
 export { CachePlugin } from './plugins/CachePlugin';
 export { PreloadPlugin } from './plugins/PreloadPlugin';
 export { BufferPlugin } from './plugins/BufferPlugin';
 export type { LogLevel, AviationLogger } from './logger';
-
+export { devWarn } from './logger';
 
 export { AviationError } from './errors';
 export type { AviationErrorCode } from './errors';
-
 
 export { usePlayer } from './hooks/usePlayer';
 export type { PlayerState } from './hooks/usePlayer';
 export { usePlayerActions } from './hooks/usePlayerActions';
 export type { PlayerActions } from './hooks/usePlayerActions';
+export { useAviationReady } from './hooks/useAviationReady';
 export { usePlayback } from './hooks/usePlayback';
 export type { PlaybackInfo } from './hooks/usePlayback';
 export { usePlaybackFor } from './hooks/usePlaybackFor';
@@ -36,11 +46,9 @@ export type { AdStateInfo } from './hooks/useAdState';
 export { useCastState } from './hooks/useCastState';
 export type { CastStateInfo } from './hooks/useCastState';
 
-
 export { PlaybackEngine } from './imperative/PlaybackEngine';
 export { AudioSession } from './imperative/AudioSession';
 export { MediaItem } from './imperative/MediaItem';
-
 
 export type {
   PlaybackState,

@@ -1,5 +1,5 @@
-import NitroModules
 import GoogleCast
+import NitroModules
 
 /**
  * HybridCastControllerFactory — Factory for creating HybridCastController instances.
@@ -22,6 +22,8 @@ class HybridCastControllerFactory: HybridCastControllerFactorySpec {
     private var _activeController: HybridCastController?
 
     func createCastController(config: CastConfig) throws -> (any HybridCastControllerSpec) {
+        try? _activeController?.release()
+
         guard GCKCastContext.isSharedInstanceInitialized() else {
             NSLog("[Aviation.Cast] ERROR: GCKCastContext not initialized. Call GCKCastContext.setSharedInstanceWith() in AppDelegate before using Cast.")
             let controller = HybridCastController()

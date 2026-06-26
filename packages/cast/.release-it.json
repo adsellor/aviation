@@ -17,7 +17,7 @@
       "npm run typecheck",
       "npm run nitrogen"
     ],
-    "after:bump": "npm run prepare",
+    "after:bump": "npm run prepack",
     "after:release": "echo Successfully released @react-native-aviation/cast v${version} to npm."
   },
   "plugins": {

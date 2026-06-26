@@ -1,14 +1,19 @@
-import { createElement, useState, type RefObject } from 'react';
+import { createElement, useEffect, useState, type RefObject } from 'react';
 import { Modal, StyleSheet, View, type ViewProps } from 'react-native';
 import { getHostComponent } from 'react-native-nitro-modules';
-import { Aviation } from '@react-native-aviation/core';
-import type { PlaybackEngineInstance as PlaybackEngineHybrid } from '@react-native-aviation/core';
+import { devWarn, useAviationPlayer } from '@react-native-aviation/core';
 import type {
+  AviationPlayer,
   VideoTrackSelection,
   SubtitleTrackSelection,
   AudioTrackSelection,
 } from '@react-native-aviation/core';
-import type { ResizeMode, SurfaceType, FullscreenConfig, VideoSource } from '../types';
+import type {
+  ResizeMode,
+  SurfaceType,
+  FullscreenConfig,
+  VideoSource,
+} from '../types';
 import type {
   NitroVideoViewProps,
   VideoViewMethods,
@@ -39,10 +44,13 @@ export interface VideoViewProps extends ViewProps {
   source?: VideoSource;
   /** When true (default), `source` loads and plays. When false, loads only. */
   autoPlay?: boolean;
-  /** Defaults to the singleton from `Aviation.getEngine()`. Override for multi-engine setups. */
-  engine?: PlaybackEngineHybrid;
   resizeMode?: ResizeMode;
   pipEnabled?: boolean;
+  /**
+   * Keep the video's audio playing while the app is backgrounded. Default false.
+   * iOS requires the `audio` UIBackgroundMode in the host app's Info.plist.
+   */
+  playInBackground?: boolean;
   onPipStart?: () => void;
   onPipStop?: () => void;
   onFullscreenEnter?: () => void;
@@ -69,13 +77,9 @@ export interface VideoViewProps extends ViewProps {
    * Updating triggers a new ad request on the next content load.
    */
   adTagUrl?: string;
+  /** Player whose engine this view should render. Defaults to nearest AviationProvider. */
+  player?: AviationPlayer;
   videoRef?: RefObject<VideoViewRef | null>;
-  /**
-   * Hint that this view lives in a recycling container. Nitro recycling is
-   * class-level so this is documentation-only — pass a unique `key` to force
-   * a fresh native view.
-   */
-  recycle?: boolean;
 }
 
 const DEFAULT_VIDEO_TRACK: VideoTrackSelection = { type: 'auto' };
@@ -86,9 +90,9 @@ const EMPTY_SOURCE: VideoSource = { uri: '', mediaType: 'videoOnDemand' };
 export function VideoView({
   source,
   autoPlay = true,
-  engine: engineProp,
   resizeMode = 'contain',
   pipEnabled = false,
+  playInBackground = false,
   onPipStart,
   onPipStop,
   onFullscreenEnter,
@@ -99,13 +103,25 @@ export function VideoView({
   selectedAudioTrack = DEFAULT_AUDIO_TRACK,
   fullscreenControls,
   adTagUrl,
+  player: playerProp,
   videoRef,
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  recycle: _recycle = false,
   ...viewProps
 }: VideoViewProps): React.JSX.Element {
-  const engine = engineProp ?? Aviation.tryGetEngine();
+  const player = useAviationPlayer(playerProp);
+  const engine = player.engine;
   const [isFullscreen, setIsFullscreen] = useState(false);
+
+  useEffect(() => {
+    if (!player.hasPlugin('video')) {
+      devWarn(
+        'video',
+        `VideoView attached to player '${player.id}' without VideoPlugin.`,
+        {
+          hint: "Add VideoPlugin from '@react-native-aviation/video' to createPlayer({ plugins }) for video-capable players.",
+        }
+      );
+    }
+  }, [player]);
 
   const handleFullscreenEnter = () => {
     setIsFullscreen(true);
@@ -117,15 +133,20 @@ export function VideoView({
     onFullscreenExit?.();
   };
 
-  const { pipStartCb, pipStopCb, fullscreenEnterCb, fullscreenExitCb, hybridRefCb } =
-    useVideoViewCallbacks({
-      engine,
-      onPipStart,
-      onPipStop,
-      onFullscreenEnter: handleFullscreenEnter,
-      onFullscreenExit: handleFullscreenExit,
-      videoRef,
-    });
+  const {
+    pipStartCb,
+    pipStopCb,
+    fullscreenEnterCb,
+    fullscreenExitCb,
+    hybridRefCb,
+  } = useVideoViewCallbacks({
+    engine,
+    onPipStart,
+    onPipStop,
+    onFullscreenEnter: handleFullscreenEnter,
+    onFullscreenExit: handleFullscreenExit,
+    videoRef,
+  });
 
   return (
     <>
@@ -133,6 +154,7 @@ export function VideoView({
         ...viewProps,
         resizeMode,
         pipEnabled,
+        playInBackground,
         surfaceType,
         selectedVideoTrack,
         selectedSubtitleTrack,
@@ -152,7 +174,12 @@ export function VideoView({
           transparent
           animationType="none"
           statusBarTranslucent
-          supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
+          supportedOrientations={[
+            'portrait',
+            'landscape',
+            'landscape-left',
+            'landscape-right',
+          ]}
           onRequestClose={() => {}}
         >
           <View style={styles.fullscreenOverlay}>{fullscreenControls}</View>

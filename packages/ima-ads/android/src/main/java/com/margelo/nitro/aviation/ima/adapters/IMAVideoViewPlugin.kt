@@ -9,6 +9,7 @@ import androidx.media3.common.AdViewProvider
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import com.margelo.nitro.aviation.AviationVideoViewPlugin
+import com.margelo.nitro.aviation.adapters.ExoPlayerDecoderAdapter
 import com.margelo.nitro.aviation.bridge.HybridPlaybackEngine
 import com.margelo.nitro.aviation.ima.bridge.HybridIMAdsController
 
@@ -38,9 +39,14 @@ class IMAVideoViewPlugin(
 
     private var adOverlayContainer: FrameLayout? = null
 
-    override fun onVideoViewAttached(playerView: PlayerView, container: ViewGroup) {
-        val engine = HybridPlaybackEngine.current ?: run {
-            Log.w(TAG, "onVideoViewAttached: no PlaybackEngine singleton")
+    override fun onVideoViewAttached(
+        playerView: PlayerView,
+        container: ViewGroup,
+        engine: HybridPlaybackEngine,
+        adTagUrl: String
+    ) {
+        val boundEngineId = controller.boundEngineId
+        if (boundEngineId != null && boundEngineId != engine.engineId) {
             return
         }
 
@@ -59,7 +65,7 @@ class IMAVideoViewPlugin(
             override fun getAdViewGroup(): ViewGroup = adView
             override fun getAdOverlayInfos(): List<AdOverlayInfo> {
                 return listOf(
-                    AdOverlayInfo.Builder(adView, AdOverlayInfo.PURPOSE_ADS).build()
+                    AdOverlayInfo(adView, AdOverlayInfo.PURPOSE_OTHER)
                 )
             }
         }
@@ -70,18 +76,34 @@ class IMAVideoViewPlugin(
         // This sets playerBuilderCustomizer, mediaItemTransformer, and
         // onPlayerReady hooks on the decoder adapter — all BEFORE the
         // first loadAndPlay() triggers ExoPlayer creation.
+        val decoderAdapter = engine.decoderAdapter as? ExoPlayerDecoderAdapter ?: return
         controller.attachToEngine(
+            engine = engine,
             coordinator = engine.coordinatorJNI,
-            decoderAdapter = engine.decoderAdapter,
-            adViewProvider = adViewProvider
+            decoderAdapter = decoderAdapter,
+            adViewProvider = adViewProvider,
+            adTagUrl = adTagUrl
         )
     }
 
+    override fun onVideoViewAdTagUrlChanged(
+        engine: HybridPlaybackEngine,
+        adTagUrl: String
+    ) {
+        val boundEngineId = controller.boundEngineId
+        if (boundEngineId != null && boundEngineId != engine.engineId) {
+            return
+        }
+
+        controller.updateAttachedAdTagUrl(engine, adTagUrl)
+    }
+
     override fun onVideoViewDetached() {
-        Log.d(TAG, "onVideoViewDetached: removing ad overlay")
+        Log.d(TAG, "onVideoViewDetached: removing ad overlay and engine hooks")
         adOverlayContainer?.let { overlay ->
             (overlay.parent as? ViewGroup)?.removeView(overlay)
         }
         adOverlayContainer = null
+        controller.detachFromEngine()
     }
 }

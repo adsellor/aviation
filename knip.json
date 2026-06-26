@@ -1,13 +1,26 @@
 {
   "$schema": "https://unpkg.com/knip@5/schema.json",
+  "ignoreIssues": {
+    "packages/cast/src/specs/**": ["types"],
+    "packages/core/src/Aviation.ts": ["types"],
+    "packages/core/src/modules/castWiring.ts": ["types"],
+    "packages/core/src/specs/**": ["types"],
+    "packages/core/src/store.ts": ["types"]
+  },
   "workspaces": {
     ".": {
-      "project": ["src/**/*.{ts,tsx}"],
       "ignoreDependencies": [
-        "@react-native/babel-preset",
+        "@babel/runtime",
         "@react-native/eslint-config",
         "@react-native/eslint-plugin",
+        "@react-native/codegen",
+        "@react-native/gradle-plugin",
+        "@react-native/metro-config",
+        "@testing-library/react-native",
         "@typescript-eslint/eslint-plugin",
+        "react-native",
+        "react-native-builder-bob",
+        "react-native-nitro-modules",
         "eslint-plugin-eslint-comments",
         "eslint-plugin-ft-flow",
         "eslint-plugin-jest",
@@ -19,14 +32,10 @@
       "ignoreBinaries": ["swiftformat", "clang-format"]
     },
     "example": {
-      "project": ["src/**/*.{ts,tsx}"],
+      "project": ["src/**/*.{ts,tsx}", "*.js"],
       "ignoreDependencies": [
-        "@babel/preset-env",
-        "@babel/runtime",
-        "@react-native/typescript-config",
-        "eslint-plugin-react",
-        "metro-config",
-        "@react-native-aviation/core"
+        "@react-native/codegen",
+        "@react-native/gradle-plugin"
       ]
     },
     "packages/ima-ads": {

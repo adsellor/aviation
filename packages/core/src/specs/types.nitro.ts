@@ -86,7 +86,11 @@ export type DrmType = 'fairplay' | 'widevine' | 'clearkey';
 
 export type ResizeMode = 'contain' | 'cover' | 'stretch';
 
-export type VideoTrackSelectionType = 'auto' | 'disabled' | 'resolution' | 'index';
+export type VideoTrackSelectionType =
+  | 'auto'
+  | 'disabled'
+  | 'resolution'
+  | 'index';
 
 export interface VideoTrackSelection {
   type: VideoTrackSelectionType;
@@ -95,7 +99,11 @@ export interface VideoTrackSelection {
 
 // ─── Subtitle & Audio Track Selection ────────────────────────────────
 
-export type SubtitleTrackSelectionType = 'auto' | 'disabled' | 'language' | 'index';
+export type SubtitleTrackSelectionType =
+  | 'auto'
+  | 'disabled'
+  | 'language'
+  | 'index';
 
 export interface SubtitleTrackSelection {
   type: SubtitleTrackSelectionType;
@@ -458,45 +466,3 @@ export interface AvailableTracks {
 }
 
 // ─── Bitrate Configuration ────────────────────────────────────────
-
-/**
- * BitrateConfig — Adaptive bitrate streaming constraints.
- *
- * Controls the platform ABR algorithm's track selection. All fields
- * are optional — omitting a field means "no constraint" (platform default).
- *
- * On Android: maxVideoBitrate and maxAudioBitrate constrain independently.
- * On iOS: audio and video limits are combined into a single
- * preferredPeakBitRate (the platform has no separate control).
- *
- * Units: all bitrate values are in bits per second (bps).
- */
-export interface BitrateConfig {
-  /** Maximum video bitrate in bps. Hard cap for ABR track selection. */
-  maxVideoBitrate?: number;
-  /** Preferred video bitrate in bps. Soft hint — ABR aims for this when bandwidth allows. */
-  preferredVideoBitrate?: number;
-  /** Maximum audio bitrate in bps. Android: independent cap. iOS: combined with video. */
-  maxAudioBitrate?: number;
-  /** Preferred audio bitrate in bps. Soft hint for audio track selection. */
-  preferredAudioBitrate?: number;
-  /** Maximum video resolution height in pixels (e.g. 720, 1080). */
-  maxResolutionHeight?: number;
-}
-
-/**
- * BitrateInfo — Current observed bitrate state.
- *
- * Reported by the platform when the ABR algorithm switches quality levels.
- * Read by the useBitrate() hook (Phase 4).
- *
- * On Android: videoBitrate and audioBitrate are reported separately.
- * On iOS: only videoBitrate is populated (combined stream bitrate);
- * audioBitrate is 0.
- */
-export interface BitrateInfo {
-  /** Currently observed video bitrate in bps. 0 if unavailable or audio-only. */
-  videoBitrate: number;
-  /** Currently observed audio bitrate in bps. 0 if unavailable (always 0 on iOS). */
-  audioBitrate: number;
-}

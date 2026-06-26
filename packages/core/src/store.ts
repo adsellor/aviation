@@ -1,17 +1,13 @@
 /**
- * Internal reactive store for the Aviation singleton.
+ * Instance-local reactive store for an AviationPlayer.
  *
- * This module owns all snapshot state and subscription Sets that hooks
- * read from. It is NOT exported from the package's public barrel
- * (index.tsx) — only hooks import it.
- *
- * Why a separate module?
- * - Keeps the public `Aviation` object's autocomplete clean (no @internal noise)
- * - Hooks get a stable, focused import they can trust
- * - Aviation.ts stays focused on public API + wiring
+ * The store owns all snapshot state and subscription Sets that hooks read
+ * from. A player gets exactly one store; no module-level playback state lives
+ * here.
  */
 import { AviationError, mapNativeErrorCode } from './errors';
-import { log } from './logger';
+import { noopLogger, type AviationLogger } from './logger';
+import { IDLE_POSITION } from './snapshots';
 import type { MediaItem as MediaItemHybrid } from './specs/MediaItem.nitro';
 import type {
   PlaybackState,
@@ -24,9 +20,8 @@ import type {
   CastDevice,
 } from './specs/types.nitro';
 
-
-/** Subscriber callback. */
 type Listener = () => void;
+type ListenerSet = Set<Listener>;
 
 export interface CastStateSnapshot {
   state: CastState;
@@ -34,17 +29,63 @@ export interface CastStateSnapshot {
   isConnected: boolean;
 }
 
+export interface AviationStore {
+  readonly isReady: boolean;
+  readonly playbackState: PlaybackState;
+  readonly mediaPosition: MediaPosition;
+  readonly currentItem: MediaItemHybrid | undefined;
+  readonly currentItemSource: ItemSource;
+  readonly queueIndex: number;
+  readonly queueRevision: number;
+  readonly error: AviationError | undefined;
+  readonly isPlayingAd: boolean;
+  readonly currentAdBreak: AdBreakInfo | undefined;
+  readonly currentAd: AdInfo | undefined;
+  readonly lastCacheEvent:
+    | { uri: string; hit: boolean; bytes: number }
+    | undefined;
+  readonly lastPlaybackMetric: PlaybackMetricEvent | undefined;
 
-const IDLE_POSITION: MediaPosition = {
-  currentMs: 0,
-  durationMs: 0,
-  seekableStartMs: 0,
-  seekableEndMs: 0,
-  isLive: false,
-  progress: 0,
-  liveEdgeOffsetMs: 0,
-  isAtLiveEdge: false,
-};
+  getCastStateSnapshot(): CastStateSnapshot;
+
+  subscribeReady(cb: Listener): () => void;
+  subscribeState(cb: Listener): () => void;
+  subscribePosition(cb: Listener): () => void;
+  subscribeCurrentItem(cb: Listener): () => void;
+  subscribeError(cb: Listener): () => void;
+  subscribeQueue(cb: Listener): () => void;
+  subscribeAdState(cb: Listener): () => void;
+  subscribeCacheEvent(cb: Listener): () => void;
+  subscribePlaybackMetric(cb: Listener): () => void;
+  subscribeCastState(cb: Listener): () => void;
+  /**
+   * Event subscription: fires when the current item finishes playing
+   * naturally. Unlike the snapshot subscriptions above, it is not
+   * re-notified on reset — there is no snapshot to re-read.
+   */
+  subscribePlaybackEnded(cb: Listener): () => void;
+
+  setReady(): void;
+  setPlaybackState(state: PlaybackState): void;
+  setMediaPosition(position: MediaPosition): void;
+  setCurrentItem(
+    item: MediaItemHybrid | undefined,
+    source: ItemSource,
+    queueIndex: number
+  ): void;
+  notifyQueueChanged(): void;
+  setError(message: string, nativeCode: string): void;
+  notifyQueueEnd(): void;
+  notifyPlaybackEnded(): void;
+  setPlaybackMetric(event: PlaybackMetricEvent): void;
+  setAdPlaying(adBreak: AdBreakInfo): void;
+  setAdBreakEnded(): void;
+  setCurrentAd(ad: AdInfo | undefined): void;
+  clearAdState(): void;
+  setCastState(snapshot: CastStateSnapshot): void;
+  reset(): void;
+  resetSnapshotsForSetupFailure(): void;
+}
 
 const IDLE_CAST: CastStateSnapshot = {
   state: 'disconnected',
@@ -52,343 +93,318 @@ const IDLE_CAST: CastStateSnapshot = {
   isConnected: false,
 };
 
-// Written by Aviation.ts wiring, read by hooks.
+export function createAviationStore(
+  log: AviationLogger = noopLogger
+): AviationStore {
+  let isReady = false;
+  let playbackState: PlaybackState = 'idle';
+  let mediaPosition: MediaPosition = { ...IDLE_POSITION };
+  let currentItem: MediaItemHybrid | undefined;
+  let currentItemSource: ItemSource = 'none';
+  let error: AviationError | undefined;
+  let queueIndex = -1;
+  let queueRevision = 0;
 
-let _isReady = false;
-let _playbackState: PlaybackState = 'idle';
-let _mediaPosition: MediaPosition = { ...IDLE_POSITION };
-let _currentItem: MediaItemHybrid | undefined;
-let _currentItemSource: ItemSource = 'none';
-let _error: AviationError | undefined;
-let _queueIndex: number = -1;
+  let isPlayingAd = false;
+  let currentAdBreak: AdBreakInfo | undefined;
+  let currentAd: AdInfo | undefined;
 
-let _isPlayingAd = false;
-let _currentAdBreak: AdBreakInfo | undefined;
-let _currentAd: AdInfo | undefined;
+  let castStateSnapshot: CastStateSnapshot = { ...IDLE_CAST };
 
-let _castStateSnapshot: CastStateSnapshot = { ...IDLE_CAST };
+  let lastCacheEvent: { uri: string; hit: boolean; bytes: number } | undefined;
+  let lastPlaybackMetric: PlaybackMetricEvent | undefined;
 
-let _lastCacheEvent: { uri: string; hit: boolean; bytes: number } | undefined;
-let _lastPlaybackMetric: PlaybackMetricEvent | undefined;
+  const listeners = {
+    ready: new Set<Listener>(),
+    state: new Set<Listener>(),
+    position: new Set<Listener>(),
+    currentItem: new Set<Listener>(),
+    error: new Set<Listener>(),
+    queue: new Set<Listener>(),
+    adState: new Set<Listener>(),
+    cacheEvent: new Set<Listener>(),
+    playbackMetric: new Set<Listener>(),
+    castState: new Set<Listener>(),
+    playbackEnded: new Set<Listener>(),
+  };
 
+  // Snapshot-backed channels re-notify together on reset so hooks re-read the
+  // freshly-cleared state. Derived from `listeners` so a newly added channel is
+  // included by default; `playbackEnded` is excluded because it's an event, not
+  // a snapshot — there is nothing to re-read.
+  const snapshotListenerSets = Object.entries(listeners)
+    .filter(([channel]) => channel !== 'playbackEnded')
+    .map(([, set]) => set);
 
-const _stateListeners = new Set<Listener>();
-const _positionListeners = new Set<Listener>();
-const _currentItemListeners = new Set<Listener>();
-const _errorListeners = new Set<Listener>();
-const _queueListeners = new Set<Listener>();
-const _adStateListeners = new Set<Listener>();
-const _cacheEventListeners = new Set<Listener>();
-const _playbackMetricListeners = new Set<Listener>();
-const _castStateListeners = new Set<Listener>();
-const _readyListeners = new Set<Listener>();
+  const pendingNotificationSets = new Set<ListenerSet>();
+  let notificationFlushScheduled = false;
 
-
-/**
- * Deferred notifier for mutation paths (setPlaybackState, setMediaPosition, etc.)
- *
- * Schedules listener callbacks via queueMicrotask so they always fire after
- * the current JS task — including after React finishes the render that
- * registered new useSyncExternalStore subscriptions.
- *
- * Without this deferral, a native state transition that fires during React's
- * render phase (e.g. because actions.load() is called in a render body)
- * notifies an empty listener set and the update is permanently lost, leaving
- * hooks stuck at their initial `idle` state even though the engine is active.
- *
- * A snapshot of the listener set is captured before the microtask runs so
- * that listeners added or removed synchronously after the mutation are handled
- * correctly.
- */
-function notifySet(set: Set<Listener>): void {
-  const listeners = Array.from(set);
-  queueMicrotask(() => {
-    listeners.forEach((cb) => cb());
-  });
-}
-
-/**
- * Synchronous notifier used only by reset().
- *
- * reset() must notify subscribers synchronously before clearing the listener
- * sets (which happens immediately after in the same call). Using the deferred
- * notifySet here would mean listeners are called after they've been removed,
- * which works (the snapshot is captured before clear), but is harder to reason
- * about. Keeping reset() synchronous preserves the existing teardown contract.
- */
-function notifySetSync(set: Set<Listener>): void {
-  set.forEach((cb) => cb());
-}
-
-// Hooks read snapshots and subscribe here.
-// Aviation.ts mutates state here.
-
-export const store = {
-
-  get isReady(): boolean {
-    return _isReady;
-  },
-
-  get playbackState(): PlaybackState {
-    return _playbackState;
-  },
-  get mediaPosition(): MediaPosition {
-    return _mediaPosition;
-  },
-  get currentItem(): MediaItemHybrid | undefined {
-    return _currentItem;
-  },
-  get currentItemSource(): ItemSource {
-    return _currentItemSource;
-  },
-  get queueIndex(): number {
-    return _queueIndex;
-  },
-  get error(): AviationError | undefined {
-    return _error;
-  },
-
-  get isPlayingAd(): boolean {
-    return _isPlayingAd;
-  },
-  get currentAdBreak(): AdBreakInfo | undefined {
-    return _currentAdBreak;
-  },
-  get currentAd(): AdInfo | undefined {
-    return _currentAd;
-  },
-
-  get lastCacheEvent():
-    | { uri: string; hit: boolean; bytes: number }
-    | undefined {
-    return _lastCacheEvent;
-  },
-  get lastPlaybackMetric(): PlaybackMetricEvent | undefined {
-    return _lastPlaybackMetric;
-  },
-
-  getCastStateSnapshot(): CastStateSnapshot {
-    return _castStateSnapshot;
-  },
-
-
-  subscribeReady(cb: Listener): () => void {
-    _readyListeners.add(cb);
-    return () => {
-      _readyListeners.delete(cb);
-    };
-  },
-
-  subscribeState(cb: Listener): () => void {
-    _stateListeners.add(cb);
-    return () => {
-      _stateListeners.delete(cb);
-    };
-  },
-  subscribePosition(cb: Listener): () => void {
-    _positionListeners.add(cb);
-    return () => {
-      _positionListeners.delete(cb);
-    };
-  },
-  subscribeCurrentItem(cb: Listener): () => void {
-    _currentItemListeners.add(cb);
-    return () => {
-      _currentItemListeners.delete(cb);
-    };
-  },
-  subscribeError(cb: Listener): () => void {
-    _errorListeners.add(cb);
-    return () => {
-      _errorListeners.delete(cb);
-    };
-  },
-  subscribeQueue(cb: Listener): () => void {
-    _queueListeners.add(cb);
-    return () => {
-      _queueListeners.delete(cb);
-    };
-  },
-  subscribeAdState(cb: Listener): () => void {
-    _adStateListeners.add(cb);
-    return () => {
-      _adStateListeners.delete(cb);
-    };
-  },
-  subscribeCacheEvent(cb: Listener): () => void {
-    _cacheEventListeners.add(cb);
-    return () => {
-      _cacheEventListeners.delete(cb);
-    };
-  },
-  subscribePlaybackMetric(cb: Listener): () => void {
-    _playbackMetricListeners.add(cb);
-    return () => {
-      _playbackMetricListeners.delete(cb);
-    };
-  },
-  subscribeCastState(cb: Listener): () => void {
-    _castStateListeners.add(cb);
-    return () => {
-      _castStateListeners.delete(cb);
-    };
-  },
-
-
-  setReady(): void {
-    log.verbose('store', 'aviation ready');
-    _isReady = true;
-    notifySet(_readyListeners);
-  },
-
-  setPlaybackState(state: PlaybackState): void {
-    if (_playbackState === state) return; // deduplicate — no-op on same-value transitions
-    log.verbose('store', 'playback state', { state });
-    _playbackState = state;
-    if (state !== 'error') {
-      _error = undefined;
-    }
-    notifySet(_stateListeners);
-  },
-
-  setMediaPosition(position: MediaPosition): void {
-    // Skip notification if position hasn't meaningfully changed.
-    // The native timer fires even when paused/buffering; deduplicating here
-    // prevents spurious re-renders in those states.
-    const prev = _mediaPosition;
-    if (
-      prev.currentMs === position.currentMs &&
-      prev.durationMs === position.durationMs &&
-      prev.isLive === position.isLive &&
-      prev.isAtLiveEdge === position.isAtLiveEdge
-    ) {
+  function scheduleMicrotask(callback: () => void): void {
+    if (typeof queueMicrotask === 'function') {
+      queueMicrotask(callback);
       return;
     }
-    _mediaPosition = position;
-    notifySet(_positionListeners);
-  },
 
-  setCurrentItem(
-    item: MediaItemHybrid | undefined,
-    source: ItemSource,
-    queueIndex: number
-  ): void {
-    log.verbose('store', 'current item', { uri: item?.uri, source, queueIndex });
-    _currentItem = item;
-    _currentItemSource = source;
-    _queueIndex = queueIndex;
-    notifySet(_currentItemListeners);
-    notifySet(_queueListeners);
-  },
+    Promise.resolve()
+      .then(callback)
+      .catch((flushError: unknown) => {
+        setTimeout(() => {
+          throw flushError;
+        }, 0);
+      });
+  }
 
-  setError(message: string, nativeCode: string): void {
-    log.error('store', 'error set', { message, nativeCode });
-    const code = mapNativeErrorCode(nativeCode);
-    _error = new AviationError(code, message, nativeCode);
-    notifySet(_errorListeners);
-    notifySet(_stateListeners); // state hooks may want to know about errors too
-  },
+  function flushNotifications(): void {
+    notificationFlushScheduled = false;
 
-  notifyQueueEnd(): void {
-    log.verbose('store', 'queue end notified');
-    notifySet(_queueListeners);
-  },
+    const sets = Array.from(pendingNotificationSets);
+    pendingNotificationSets.clear();
 
-  setPlaybackMetric(event: PlaybackMetricEvent): void {
-    log.verbose('store', 'playback metric', { type: event.type });
-    _lastPlaybackMetric = event;
-    notifySet(_playbackMetricListeners);
-
-    // Route cache events to cache listeners for backward compat
-    if (event.type === 'cacheHit' || event.type === 'cacheMiss') {
-      _lastCacheEvent = {
-        uri: event.uri ?? '',
-        hit: event.type === 'cacheHit',
-        bytes: event.bytes ?? 0,
-      };
-      notifySet(_cacheEventListeners);
+    let firstError: unknown;
+    for (const set of sets) {
+      for (const cb of Array.from(set)) {
+        try {
+          cb();
+        } catch (listenerError) {
+          firstError ??= listenerError;
+        }
+      }
     }
-  },
 
-  // Ad state mutators
-  setAdPlaying(adBreak: AdBreakInfo): void {
-    log.verbose('store', 'ad break started');
-    _isPlayingAd = true;
-    _currentAdBreak = adBreak;
-    notifySet(_adStateListeners);
-  },
-  setAdBreakEnded(): void {
-    log.verbose('store', 'ad break ended');
-    _isPlayingAd = false;
-    _currentAdBreak = undefined;
-    _currentAd = undefined;
-    notifySet(_adStateListeners);
-  },
-  setCurrentAd(ad: AdInfo | undefined): void {
-    log.verbose('store', 'current ad updated', { hasAd: !!ad });
-    _currentAd = ad;
-    notifySet(_adStateListeners);
-  },
-  clearAdState(): void {
-    log.verbose('store', 'ad state cleared');
-    _isPlayingAd = false;
-    _currentAdBreak = undefined;
-    _currentAd = undefined;
-    notifySet(_adStateListeners);
-  },
+    if (firstError !== undefined) {
+      setTimeout(() => {
+        throw firstError;
+      }, 0);
+    }
+  }
 
-  // Cast state mutator
-  setCastState(snapshot: CastStateSnapshot): void {
-    log.verbose('store', 'cast state', { state: snapshot.state, isConnected: snapshot.isConnected });
-    _castStateSnapshot = snapshot;
-    notifySet(_castStateListeners);
-  },
+  function notifySet(set: ListenerSet): void {
+    pendingNotificationSets.add(set);
+    if (notificationFlushScheduled) return;
 
+    notificationFlushScheduled = true;
+    scheduleMicrotask(flushNotifications);
+  }
 
-  reset(): void {
-    log.verbose('store', 'store reset');
-    // Reset all snapshot values
-    _isReady = false;
-    _playbackState = 'idle';
-    _mediaPosition = { ...IDLE_POSITION };
-    _currentItem = undefined;
-    _currentItemSource = 'none';
-    _error = undefined;
-    _queueIndex = -1;
+  function notifySetSync(set: ListenerSet): void {
+    set.forEach((cb) => cb());
+  }
 
-    _isPlayingAd = false;
-    _currentAdBreak = undefined;
-    _currentAd = undefined;
+  function subscribe(set: ListenerSet, cb: Listener): () => void {
+    set.add(cb);
+    return () => {
+      set.delete(cb);
+    };
+  }
 
-    _castStateSnapshot = { ...IDLE_CAST };
+  function resetAdState(): void {
+    isPlayingAd = false;
+    currentAdBreak = undefined;
+    currentAd = undefined;
+    notifySet(listeners.adState);
+  }
 
-    _lastCacheEvent = undefined;
-    _lastPlaybackMetric = undefined;
+  function resetSnapshots(): void {
+    isReady = false;
+    playbackState = 'idle';
+    mediaPosition = { ...IDLE_POSITION };
+    currentItem = undefined;
+    currentItemSource = 'none';
+    error = undefined;
+    queueIndex = -1;
+    queueRevision = 0;
 
-    // Notify all subscribers of the reset so hooks re-render to idle.
-    // Use the synchronous variant: reset() clears listener sets immediately
-    // after this block, so notifications must fire before that happens.
-    notifySetSync(_readyListeners);
-    notifySetSync(_stateListeners);
-    notifySetSync(_positionListeners);
-    notifySetSync(_currentItemListeners);
-    notifySetSync(_errorListeners);
-    notifySetSync(_queueListeners);
-    notifySetSync(_adStateListeners);
-    notifySetSync(_cacheEventListeners);
-    notifySetSync(_playbackMetricListeners);
-    notifySetSync(_castStateListeners);
+    isPlayingAd = false;
+    currentAdBreak = undefined;
+    currentAd = undefined;
 
-    // Clear all listener sets
-    _readyListeners.clear();
-    _stateListeners.clear();
-    _positionListeners.clear();
-    _currentItemListeners.clear();
-    _errorListeners.clear();
-    _queueListeners.clear();
-    _adStateListeners.clear();
-    _cacheEventListeners.clear();
-    _playbackMetricListeners.clear();
-    _castStateListeners.clear();
-  },
-};
+    castStateSnapshot = { ...IDLE_CAST };
+
+    lastCacheEvent = undefined;
+    lastPlaybackMetric = undefined;
+  }
+
+  return {
+    get isReady() {
+      return isReady;
+    },
+    get playbackState() {
+      return playbackState;
+    },
+    get mediaPosition() {
+      return mediaPosition;
+    },
+    get currentItem() {
+      return currentItem;
+    },
+    get currentItemSource() {
+      return currentItemSource;
+    },
+    get queueIndex() {
+      return queueIndex;
+    },
+    get queueRevision() {
+      return queueRevision;
+    },
+    get error() {
+      return error;
+    },
+    get isPlayingAd() {
+      return isPlayingAd;
+    },
+    get currentAdBreak() {
+      return currentAdBreak;
+    },
+    get currentAd() {
+      return currentAd;
+    },
+    get lastCacheEvent() {
+      return lastCacheEvent;
+    },
+    get lastPlaybackMetric() {
+      return lastPlaybackMetric;
+    },
+
+    getCastStateSnapshot() {
+      return castStateSnapshot;
+    },
+
+    subscribeReady: (cb) => subscribe(listeners.ready, cb),
+    subscribeState: (cb) => subscribe(listeners.state, cb),
+    subscribePosition: (cb) => subscribe(listeners.position, cb),
+    subscribeCurrentItem: (cb) => subscribe(listeners.currentItem, cb),
+    subscribeError: (cb) => subscribe(listeners.error, cb),
+    subscribeQueue: (cb) => subscribe(listeners.queue, cb),
+    subscribeAdState: (cb) => subscribe(listeners.adState, cb),
+    subscribeCacheEvent: (cb) => subscribe(listeners.cacheEvent, cb),
+    subscribePlaybackMetric: (cb) => subscribe(listeners.playbackMetric, cb),
+    subscribeCastState: (cb) => subscribe(listeners.castState, cb),
+    subscribePlaybackEnded: (cb) => subscribe(listeners.playbackEnded, cb),
+
+    setReady(): void {
+      log.verbose('store', 'player ready');
+      isReady = true;
+      notifySet(listeners.ready);
+    },
+
+    setPlaybackState(state: PlaybackState): void {
+      if (playbackState === state) return;
+      log.verbose('store', 'playback state', { state });
+      playbackState = state;
+      if (state !== 'error') {
+        error = undefined;
+      }
+      notifySet(listeners.state);
+    },
+
+    setMediaPosition(position: MediaPosition): void {
+      const prev = mediaPosition;
+      if (
+        prev.currentMs === position.currentMs &&
+        prev.durationMs === position.durationMs &&
+        prev.isLive === position.isLive &&
+        prev.isAtLiveEdge === position.isAtLiveEdge
+      ) {
+        return;
+      }
+      mediaPosition = position;
+      notifySet(listeners.position);
+    },
+
+    setCurrentItem(item, source, nextQueueIndex): void {
+      log.verbose('store', 'current item', {
+        uri: item?.uri,
+        source,
+        queueIndex: nextQueueIndex,
+      });
+      currentItem = item;
+      currentItemSource = source;
+      queueIndex = nextQueueIndex;
+      notifySet(listeners.currentItem);
+      notifySet(listeners.queue);
+    },
+
+    notifyQueueChanged(): void {
+      log.verbose('store', 'queue changed');
+      queueRevision++;
+      notifySet(listeners.queue);
+    },
+
+    setError(message: string, nativeCode: string): void {
+      log.error('store', 'error set', { message, nativeCode });
+      const code = mapNativeErrorCode(nativeCode);
+      error = new AviationError(code, message, nativeCode);
+      notifySet(listeners.error);
+      notifySet(listeners.state);
+    },
+
+    notifyQueueEnd(): void {
+      log.verbose('store', 'queue end notified');
+      notifySet(listeners.queue);
+    },
+
+    notifyPlaybackEnded(): void {
+      log.verbose('store', 'playback ended');
+      notifySet(listeners.playbackEnded);
+    },
+
+    setPlaybackMetric(event: PlaybackMetricEvent): void {
+      log.verbose('store', 'playback metric', { type: event.type });
+      lastPlaybackMetric = event;
+      notifySet(listeners.playbackMetric);
+
+      if (event.type === 'cacheHit' || event.type === 'cacheMiss') {
+        lastCacheEvent = {
+          uri: event.uri ?? '',
+          hit: event.type === 'cacheHit',
+          bytes: event.bytes ?? 0,
+        };
+        notifySet(listeners.cacheEvent);
+      }
+    },
+
+    setAdPlaying(adBreak): void {
+      log.verbose('store', 'ad break started');
+      isPlayingAd = true;
+      currentAdBreak = adBreak;
+      notifySet(listeners.adState);
+    },
+
+    setAdBreakEnded(): void {
+      log.verbose('store', 'ad break ended');
+      resetAdState();
+    },
+
+    setCurrentAd(ad): void {
+      log.verbose('store', 'current ad updated', { hasAd: !!ad });
+      currentAd = ad;
+      notifySet(listeners.adState);
+    },
+
+    clearAdState(): void {
+      log.verbose('store', 'ad state cleared');
+      resetAdState();
+    },
+
+    setCastState(snapshot): void {
+      log.verbose('store', 'cast state', {
+        state: snapshot.state,
+        isConnected: snapshot.isConnected,
+      });
+      castStateSnapshot = snapshot;
+      notifySet(listeners.castState);
+    },
+
+    reset(): void {
+      log.verbose('store', 'store reset');
+      resetSnapshots();
+      for (const set of snapshotListenerSets) notifySetSync(set);
+    },
+
+    resetSnapshotsForSetupFailure(): void {
+      log.verbose('store', 'store reset after setup failure');
+      resetSnapshots();
+      for (const set of snapshotListenerSets) notifySet(set);
+    },
+  };
+}

@@ -11,12 +11,21 @@ class IMAVideoViewPlugin: NSObject, AviationVideoViewPlugin {
     }
 
     func onVideoViewAttached(
-        with player: AVPlayer,
+        with attachment: AviationVideoViewAttachment,
         container: UIView,
         viewController: UIViewController?
     ) {
         guard let controller else {
             NSLog("[Aviation.IMA] Plugin: no controller, skipping attach")
+            return
+        }
+        if let boundEngineId = controller.boundEngineId,
+           boundEngineId != attachment.engineId
+        {
+            return
+        }
+        guard let player = attachment.player else {
+            NSLog("[Aviation.IMA] Plugin: attachment has no player")
             return
         }
 
@@ -40,17 +49,14 @@ class IMAVideoViewPlugin: NSObject, AviationVideoViewPlugin {
         #endif
 
         controller.attachToEngine(
-            player as AnyObject,
-            contentPlayer: player,
-            contentPauseRequested: { AviationEngineRegistry.contentPauseRequested() },
-            contentResumeRequested: { AviationEngineRegistry.contentResumeRequested() },
+            attachment,
             adContainer: adView,
             viewController: viewController
         )
 
-        // The 'ready' state transition may have fired before we attached;
+        // FIXME: The 'ready' state transition may have fired before we attached;
         // trigger immediately rather than wait for the next load.
-        let tag = AviationEngineRegistry.adTagUrl
+        let tag = attachment.adTagUrl
         if !tag.isEmpty, player.currentItem != nil {
             #if DEBUG
                 NSLog("[Aviation.IMA] Plugin: engine already ready, requesting pre-roll immediately")
@@ -64,6 +70,7 @@ class IMAVideoViewPlugin: NSObject, AviationVideoViewPlugin {
             NSLog("[Aviation.IMA] Plugin: detaching from VideoView")
         #endif
 
+        controller?.detachFromEngine()
         adContainerView?.removeFromSuperview()
         adContainerView = nil
     }

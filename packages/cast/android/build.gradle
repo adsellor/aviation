@@ -6,6 +6,7 @@ buildscript {
 
 apply plugin: 'com.android.library'
 apply plugin: 'org.jetbrains.kotlin.android'
+apply from: '../nitrogen/generated/android/AviationCast+autolinking.gradle'
 
 android {
     namespace "com.margelo.nitro.aviation.cast"

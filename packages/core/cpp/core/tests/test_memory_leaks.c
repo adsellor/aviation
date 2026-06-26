@@ -45,15 +45,15 @@ static void test_coordinator_item_lifecycle(void) {
     strncpy(item2.uri, "test2.mp3", AVIATION_MAX_URI_LEN - 1);
     item2.nativeHandle = (void*)0x5678;
 
+    /* Event-lifetime retains come and go with the flush, so assert the
+       live balance (retains minus releases) rather than absolute counts. */
     aviation_coordinator_load_and_play(coord, &item1, AVIATION_SOURCE_DIRECT, -1);
-    assert(g_retain_count == 1);
+    assert(g_retain_count - g_release_count == 1);
 
     aviation_coordinator_load_and_play(coord, &item2, AVIATION_SOURCE_DIRECT, -1);
-    assert(g_retain_count == 2);
-    assert(g_release_count == 1);
+    assert(g_retain_count - g_release_count == 1);
 
     aviation_coordinator_stop(coord);
-    assert(g_release_count == 2);
     assert(g_retain_count == g_release_count);
 
     aviation_coordinator_destroy(coord);
@@ -75,19 +75,16 @@ static void test_coordinator_queue_lifecycle(void) {
     aviation_coordinator_queue_set(coord, items, 3);
 
     aviation_coordinator_skip_to_index(coord, 0);
-    assert(g_retain_count == 1);
+    assert(g_retain_count - g_release_count == 1);
 
     aviation_coordinator_skip_next(coord);
-    assert(g_retain_count == 2);
-    assert(g_release_count == 1);
+    assert(g_retain_count - g_release_count == 1);
 
     aviation_coordinator_skip_next(coord);
-    assert(g_retain_count == 3);
-    assert(g_release_count == 2);
+    assert(g_retain_count - g_release_count == 1);
 
     aviation_coordinator_queue_clear(coord);
     aviation_coordinator_stop(coord);
-    assert(g_release_count == 3);
     assert(g_retain_count == g_release_count);
 
     aviation_coordinator_destroy(coord);
@@ -96,6 +93,44 @@ static void test_coordinator_queue_lifecycle(void) {
 static void dummy_domain_listener(const AviationDomainEvent *evt, void *userdata) {
     (void)evt;
     (void)userdata;
+}
+
+typedef struct {
+    AviationEventBus *bus;
+    uint32_t self_subscription_id;
+    uint32_t second_subscription_id;
+    int first_calls;
+    int second_calls;
+    int remove_all_calls;
+} UnsubscribeDuringEmitContext;
+
+static void first_unsubscribing_domain_listener(const AviationDomainEvent *evt, void *userdata) {
+    (void)evt;
+    UnsubscribeDuringEmitContext *ctx = (UnsubscribeDuringEmitContext *)userdata;
+    ctx->first_calls++;
+    void *returned = aviation_event_bus_unsubscribe_domain(ctx->bus, ctx->second_subscription_id);
+    assert(returned == ctx);
+}
+
+static void second_domain_listener_should_not_run(const AviationDomainEvent *evt, void *userdata) {
+    (void)evt;
+    UnsubscribeDuringEmitContext *ctx = (UnsubscribeDuringEmitContext *)userdata;
+    ctx->second_calls++;
+}
+
+static void self_unsubscribing_domain_listener(const AviationDomainEvent *evt, void *userdata) {
+    (void)evt;
+    UnsubscribeDuringEmitContext *ctx = (UnsubscribeDuringEmitContext *)userdata;
+    ctx->first_calls++;
+    void *returned = aviation_event_bus_unsubscribe_domain(ctx->bus, ctx->self_subscription_id);
+    assert(returned == ctx);
+}
+
+static void remove_all_domain_listener(const AviationDomainEvent *evt, void *userdata) {
+    (void)evt;
+    UnsubscribeDuringEmitContext *ctx = (UnsubscribeDuringEmitContext *)userdata;
+    ctx->remove_all_calls++;
+    aviation_event_bus_remove_all_listeners(ctx->bus);
 }
 
 static void test_event_bus_lifecycle(void) {
@@ -119,6 +154,125 @@ static void test_event_bus_lifecycle(void) {
     aviation_event_bus_destroy(bus);
 }
 
+static void test_event_bus_unsubscribe_before_snapshot_listener_runs(void) {
+    AviationEventBus *bus = aviation_event_bus_create();
+    assert(bus != NULL);
+
+    UnsubscribeDuringEmitContext ctx = {
+        .bus = bus,
+        .self_subscription_id = 0,
+        .second_subscription_id = 0,
+        .first_calls = 0,
+        .second_calls = 0,
+        .remove_all_calls = 0,
+    };
+
+    uint32_t first_id = aviation_event_bus_subscribe_domain(bus, first_unsubscribing_domain_listener, &ctx);
+    assert(first_id != 0);
+    ctx.second_subscription_id =
+        aviation_event_bus_subscribe_domain(bus, second_domain_listener_should_not_run, &ctx);
+    assert(ctx.second_subscription_id != 0);
+
+    AviationDomainEvent evt = {0};
+    evt.type = AVIATION_EVT_STATE_CHANGED;
+    aviation_event_bus_emit_domain(bus, &evt);
+
+    assert(ctx.first_calls == 1);
+    assert(ctx.second_calls == 0);
+
+    aviation_event_bus_destroy(bus);
+}
+
+static void test_event_bus_listener_can_unsubscribe_itself(void) {
+    AviationEventBus *bus = aviation_event_bus_create();
+    assert(bus != NULL);
+
+    UnsubscribeDuringEmitContext ctx = {
+        .bus = bus,
+        .self_subscription_id = 0,
+        .second_subscription_id = 0,
+        .first_calls = 0,
+        .second_calls = 0,
+        .remove_all_calls = 0,
+    };
+
+    ctx.self_subscription_id = aviation_event_bus_subscribe_domain(bus, self_unsubscribing_domain_listener, &ctx);
+    assert(ctx.self_subscription_id != 0);
+
+    AviationDomainEvent evt = {0};
+    evt.type = AVIATION_EVT_STATE_CHANGED;
+    aviation_event_bus_emit_domain(bus, &evt);
+    aviation_event_bus_emit_domain(bus, &evt);
+
+    assert(ctx.first_calls == 1);
+
+    aviation_event_bus_destroy(bus);
+}
+
+static void test_event_bus_listener_can_remove_all_listeners(void) {
+    AviationEventBus *bus = aviation_event_bus_create();
+    assert(bus != NULL);
+
+    UnsubscribeDuringEmitContext ctx = {
+        .bus = bus,
+        .self_subscription_id = 0,
+        .second_subscription_id = 0,
+        .first_calls = 0,
+        .second_calls = 0,
+        .remove_all_calls = 0,
+    };
+
+    uint32_t first_id = aviation_event_bus_subscribe_domain(bus, remove_all_domain_listener, &ctx);
+    assert(first_id != 0);
+    ctx.second_subscription_id =
+        aviation_event_bus_subscribe_domain(bus, second_domain_listener_should_not_run, &ctx);
+    assert(ctx.second_subscription_id != 0);
+
+    AviationDomainEvent evt = {0};
+    evt.type = AVIATION_EVT_STATE_CHANGED;
+    aviation_event_bus_emit_domain(bus, &evt);
+    aviation_event_bus_emit_domain(bus, &evt);
+
+    assert(ctx.remove_all_calls == 1);
+    assert(ctx.second_calls == 0);
+
+    aviation_event_bus_destroy(bus);
+}
+
+typedef struct {
+    AviationCoordinator *coord;
+    int reentrant_calls;
+} ReentrantListenerContext;
+
+static void reentrant_domain_listener(const AviationDomainEvent *evt, void *userdata) {
+    ReentrantListenerContext *ctx = (ReentrantListenerContext *)userdata;
+    if (evt->type == AVIATION_EVT_CURRENT_ITEM_CHANGED || evt->type == AVIATION_EVT_STATE_CHANGED) {
+        (void)aviation_coordinator_get_state(ctx->coord);
+        ctx->reentrant_calls++;
+    }
+}
+
+static void test_coordinator_events_allow_reentrant_queries(void) {
+    AviationCoordinator *coord = aviation_coordinator_create(test_retain, test_release);
+    assert(coord != NULL);
+
+    ReentrantListenerContext ctx = {
+        .coord = coord,
+        .reentrant_calls = 0,
+    };
+    AviationEventBus *bus = aviation_coordinator_get_event_bus(coord);
+    uint32_t sub_id = aviation_event_bus_subscribe_domain(bus, reentrant_domain_listener, &ctx);
+    assert(sub_id != 0);
+
+    AviationMediaItem item = {0};
+    strncpy(item.uri, "reentrant.mp3", AVIATION_MAX_URI_LEN - 1);
+
+    aviation_coordinator_load(coord, &item, AVIATION_SOURCE_DIRECT, -1);
+    assert(ctx.reentrant_calls > 0);
+
+    aviation_coordinator_destroy(coord);
+}
+
 static void test_queue_manager_lifecycle(void) {
     AviationQueueManager *queue = aviation_queue_create();
     assert(queue != NULL);
@@ -139,6 +293,24 @@ static void test_queue_manager_lifecycle(void) {
     for (int i = 0; i < 10; i++) {
         aviation_queue_remove(queue, i);
     }
+
+    aviation_queue_destroy(queue);
+}
+
+static void test_queue_set_leaves_no_current_item(void) {
+    AviationQueueManager *queue = aviation_queue_create();
+    assert(queue != NULL);
+
+    AviationMediaItem items[2];
+    for (int i = 0; i < 2; i++) {
+        memset(&items[i], 0, sizeof(AviationMediaItem));
+        strncpy(items[i].uri, "queued.mp3", AVIATION_MAX_URI_LEN - 1);
+    }
+
+    assert(aviation_queue_set(queue, items, 2) == 0);
+    assert(aviation_queue_get_index(queue) == -1);
+    assert(aviation_queue_resolve_next(queue) == 0);
+    assert(aviation_queue_resolve_previous(queue) == -1);
 
     aviation_queue_destroy(queue);
 }
@@ -211,6 +383,53 @@ static void test_thread_safety(void) {
     aviation_coordinator_destroy(coord);
 }
 
+/* External transport changes (PiP, fullscreen transport, media
+ * notifications) reach the coordinator as decoder PAUSED/PLAYING events.
+ * The machine must sync to them, stay idempotent for command-driven
+ * duplicates, and still auto-advance when ENDED lands after the pause. */
+static void test_external_transport_sync(void) {
+    reset_counts();
+
+    AviationCoordinator *coord = aviation_coordinator_create(test_retain, test_release);
+    assert(coord != NULL);
+
+    AviationMediaItem item = {0};
+    strncpy(item.uri, "test.mp3", AVIATION_MAX_URI_LEN - 1);
+    item.nativeHandle = (void *)0x1234;
+
+    aviation_coordinator_load_and_play(coord, &item, AVIATION_SOURCE_DIRECT, -1);
+    AviationDecoderEvent ev = {0};
+    ev.type = AVIATION_DECODER_EVT_STATE_CHANGED;
+    ev.decoderState = AVIATION_DECODER_READY;
+    aviation_coordinator_on_decoder_event(coord, &ev);
+    assert(aviation_coordinator_get_state(coord) == AVIATION_STATE_PLAYING);
+
+    /* External pause (e.g. PiP pause button) syncs the machine. */
+    ev.decoderState = AVIATION_DECODER_PAUSED;
+    aviation_coordinator_on_decoder_event(coord, &ev);
+    assert(aviation_coordinator_get_state(coord) == AVIATION_STATE_PAUSED);
+
+    /* Command-confirmation duplicate is a no-op. */
+    aviation_coordinator_on_decoder_event(coord, &ev);
+    assert(aviation_coordinator_get_state(coord) == AVIATION_STATE_PAUSED);
+
+    /* External resume syncs back to playing. */
+    ev.decoderState = AVIATION_DECODER_PLAYING;
+    aviation_coordinator_on_decoder_event(coord, &ev);
+    assert(aviation_coordinator_get_state(coord) == AVIATION_STATE_PLAYING);
+
+    /* Platform may report the end-of-item pause before ENDED; the
+     * machine must still stop (and emit PLAYBACK_ENDED for auto-advance). */
+    ev.decoderState = AVIATION_DECODER_PAUSED;
+    aviation_coordinator_on_decoder_event(coord, &ev);
+    ev.decoderState = AVIATION_DECODER_ENDED;
+    aviation_coordinator_on_decoder_event(coord, &ev);
+    assert(aviation_coordinator_get_state(coord) == AVIATION_STATE_STOPPED);
+
+    aviation_coordinator_destroy(coord);
+    assert(g_retain_count == g_release_count);
+}
+
 int main(void) {
     printf("Running memory leak tests\n");
 
@@ -222,14 +441,26 @@ int main(void) {
     test_coordinator_queue_lifecycle();
     printf("Test 4: Event bus\n");
     test_event_bus_lifecycle();
-    printf("Test 5: Queue manager\n");
+    printf("Test 5: Event bus unsubscribe during emit\n");
+    test_event_bus_unsubscribe_before_snapshot_listener_runs();
+    printf("Test 6: Event bus self unsubscribe\n");
+    test_event_bus_listener_can_unsubscribe_itself();
+    printf("Test 7: Event bus remove all during emit\n");
+    test_event_bus_listener_can_remove_all_listeners();
+    printf("Test 8: Coordinator event re-entry\n");
+    test_coordinator_events_allow_reentrant_queries();
+    printf("Test 9: Queue manager\n");
     test_queue_manager_lifecycle();
-    printf("Test 6: Rapid lifecycle\n");
+    printf("Test 10: Queue set leaves no current item\n");
+    test_queue_set_leaves_no_current_item();
+    printf("Test 11: Rapid lifecycle\n");
     test_rapid_lifecycle();
-    printf("Test 7: Error paths\n");
+    printf("Test 12: Error paths\n");
     test_error_paths();
-    printf("Test 8: Thread safety\n");
+    printf("Test 13: Thread safety\n");
     test_thread_safety();
+    printf("Test 14: External transport sync\n");
+    test_external_transport_sync();
 
     printf("Tests completed\n");
     printf("Run with: valgrind --leak-check=full --show-leak-kinds=all ./test_memory_leaks\n");

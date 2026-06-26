@@ -24,6 +24,15 @@ export interface VideoViewProps extends HybridViewProps {
   /** Enable Picture-in-Picture. Default false. */
   pipEnabled: boolean;
 
+  /**
+   * Keep the video's audio playing when the app is backgrounded. Default false.
+   *
+   * iOS: detaches the AVPlayerLayer while backgrounded so playback continues as
+   * audio-only (requires the `audio` UIBackgroundMode in the host app's
+   * Info.plist), then reattaches on foreground. Ignored while PiP is active.
+   */
+  playInBackground: boolean;
+
   /** Called when PiP starts. */
   onPipStart: () => void;
 

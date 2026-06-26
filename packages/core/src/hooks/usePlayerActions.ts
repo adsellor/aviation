@@ -1,26 +1,10 @@
-import { useRef, useMemo } from 'react';
-import { Aviation } from '../Aviation';
-import { MediaItem } from '../imperative/MediaItem';
+import { useMemo } from 'react';
+import { useAviationPlayer } from '../AviationContext';
+import { MediaItem, isMediaItem } from '../imperative/MediaItem';
 import { devWarn } from '../logger';
 import type { MediaItemConfig } from '../specs/types.nitro';
-import type { PlaybackEngine } from '../specs/PlaybackEngine.nitro';
 import type { MediaItem as MediaItemInstance } from '../specs/MediaItem.nitro';
-
-/**
- * Type guard: checks if a value is a Nitro HybridObject MediaItem instance
- * (as opposed to a plain MediaItemConfig object).
- *
- * HybridObjects created by Nitro have a `dispose()` method from the
- * HybridObject base interface. Plain config objects do not.
- */
-function isMediaItemInstance(value: unknown): value is MediaItemInstance {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    'uri' in value &&
-    typeof (value as Record<string, unknown>).dispose === 'function'
-  );
-}
+import type { AviationPlayer } from '../Aviation';
 
 /**
  * Action methods for controlling media playback.
@@ -66,8 +50,11 @@ export interface PlayerActions {
   /**
    * Skip to a specific index in the queue.
    * @param index - Zero-based queue index.
+   * @param autoPlay - Whether to start playing once loaded. Defaults to
+   *   `true`; pass `false` to position and load the item while leaving it
+   *   paused at its start.
    */
-  skipToIndex: (index: number) => Promise<void>;
+  skipToIndex: (index: number, autoPlay?: boolean) => Promise<void>;
 
   /**
    * Load a MediaItem without starting playback.
@@ -99,15 +86,6 @@ export interface PlayerActions {
 // Returns a rejected promise with a dev warning when the engine isn't ready.
 // A fresh promise is created on each call so there is no module-level
 // unhandled rejection to suppress, and callers get a real stack trace.
-function notInitialized(action: string): Promise<void> {
-  devWarn('actions', `"${action}" called before Aviation.setup() completed.`, {
-    hint: 'Await Aviation.setup() in your app entry point before invoking playback actions.',
-  });
-  return Promise.reject(
-    new Error(`[Aviation] "${action}" called before setup(). Not initialized.`)
-  );
-}
-
 /**
  * React hook that returns ONLY imperative action methods for media playback.
  *
@@ -123,9 +101,7 @@ function notInitialized(action: string): Promise<void> {
  * The returned object has a stable identity (same reference across renders),
  * so it is safe to include in dependency arrays without causing re-renders.
  *
- * Requires {@link Aviation.setup} to have been called before actions are
- * invoked. All actions are safe to call before setup -- they return rejected
- * promises with a descriptive error.
+ * Reads the nearest provider player unless a player is passed explicitly.
  *
  * @example
  * ```tsx
@@ -137,27 +113,23 @@ function notInitialized(action: string): Promise<void> {
  *
  * @see {@link usePlayer} for an all-in-one hook that includes reactive state.
  */
-export function usePlayerActions(): PlayerActions {
-  // Hold engine reference in a ref so action closures always read the latest.
-  // This is updated on every render (cheap, no subscription) so actions work
-  // even if Aviation.setup() is called after the component mounts.
-  const engineRef = useRef<PlaybackEngine | undefined>(undefined);
-  engineRef.current = Aviation.tryGetEngine();
+export function usePlayerActions(playerArg?: AviationPlayer): PlayerActions {
+  const player = useAviationPlayer(playerArg);
 
   // Return a stable actions object that never changes identity.
-  // Each method reads engineRef.current at call time.
   const actions = useMemo<PlayerActions>(
     () => ({
-      play: async (
-        uriOrConfig?: string | MediaItemConfig
-      ): Promise<void> => {
-        const engine = engineRef.current;
-        if (!engine) return notInitialized('play');
+      play: async (uriOrConfig?: string | MediaItemConfig): Promise<void> => {
+        const engine = player.engine;
         if (uriOrConfig === undefined) {
           if (engine.state === 'idle') {
-            devWarn('actions', 'play() called with no arguments but engine is idle.', {
-              hint: 'Call load() first to load a media item, then play() to start playback.',
-            });
+            devWarn(
+              'actions',
+              'play() called with no arguments but engine is idle.',
+              {
+                hint: 'Call load() first to load a media item, then play() to start playback.',
+              }
+            );
           }
           return engine.play();
         }
@@ -170,48 +142,35 @@ export function usePlayerActions(): PlayerActions {
       },
 
       pause: async (): Promise<void> => {
-        const engine = engineRef.current;
-        if (!engine) return notInitialized('pause');
-        return engine.pause();
+        return player.engine.pause();
       },
 
       stop: async (): Promise<void> => {
-        const engine = engineRef.current;
-        if (!engine) return notInitialized('stop');
-        return engine.stop();
+        return player.engine.stop();
       },
 
       seekTo: async (positionMs: number): Promise<void> => {
-        const engine = engineRef.current;
-        if (!engine) return notInitialized('seekTo');
-        return engine.seekTo(positionMs);
+        return player.engine.seekTo(positionMs);
       },
 
       skipToNext: async (): Promise<void> => {
-        const engine = engineRef.current;
-        if (!engine) return notInitialized('skipToNext');
-        return engine.skipToNext();
+        return player.engine.skipToNext();
       },
 
       skipToPrevious: async (): Promise<void> => {
-        const engine = engineRef.current;
-        if (!engine) return notInitialized('skipToPrevious');
-        return engine.skipToPrevious();
+        return player.engine.skipToPrevious();
       },
 
-      skipToIndex: async (index: number): Promise<void> => {
-        const engine = engineRef.current;
-        if (!engine) return notInitialized('skipToIndex');
-        return engine.skipToIndex(index);
+      skipToIndex: async (index: number, autoPlay = true): Promise<void> => {
+        return player.engine.skipToIndex(index, autoPlay);
       },
 
       load: async (
         uriOrConfig: string | MediaItemConfig | MediaItemInstance
       ): Promise<void> => {
-        const engine = engineRef.current;
-        if (!engine) return notInitialized('load');
+        const engine = player.engine;
 
-        if (isMediaItemInstance(uriOrConfig)) {
+        if (isMediaItem(uriOrConfig)) {
           return engine.load(uriOrConfig);
         }
 
@@ -223,13 +182,10 @@ export function usePlayerActions(): PlayerActions {
       },
 
       loadAndPlay: async (item: MediaItemInstance): Promise<void> => {
-        const engine = engineRef.current;
-        if (!engine) return notInitialized('loadAndPlay');
-        return engine.loadAndPlay(item);
+        return player.engine.loadAndPlay(item);
       },
     }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    []
+    [player]
   );
 
   return actions;

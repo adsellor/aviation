@@ -275,14 +275,14 @@ class PreloadAdapter(
             try {
                 pipelineRef.dispatchPreload(uri, context.mediaType, context) { ctx ->
                     // Build MediaSource from prepared context
-                    val dataSourceFactory = ctx.dataSourceFactory
-                    if (dataSourceFactory == null) {
+                    val dataSourceFactory = ctx.dataSourceFactory ?: run {
                         // No data source factory — create a basic one
                         val upstream = OkHttpDataSource.Factory(okHttpClient)
                         mediaItem.headers?.takeIf { it.isNotEmpty() }?.let {
                             upstream.setDefaultRequestProperties(it)
                         }
                         ctx.dataSourceFactory = upstream
+                        upstream
                     }
 
                     val media3ItemBuilder = Media3MediaItem.Builder()
@@ -312,7 +312,7 @@ class PreloadAdapter(
                     }
 
                     val media3Item = media3ItemBuilder.build()
-                    val mediaSourceFactory = DefaultMediaSourceFactory(ctx.dataSourceFactory!!)
+                    val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
                     val mediaSource = mediaSourceFactory.createMediaSource(media3Item)
 
                     warmPool[uri] = mediaSource

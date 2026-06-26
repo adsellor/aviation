@@ -1,10 +1,10 @@
 #ifdef AVIATION_MEMORY_DEBUG
 
 #include "aviation_memory_debug.h"
-#include <stdlib.h>
-#include <stdio.h>
-#include <string.h>
 #include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define MAX_ALLOCATIONS 10000
 
@@ -21,7 +21,7 @@ static struct {
     AllocationEntry entries[MAX_ALLOCATIONS];
     AviationMemoryStats stats;
     bool initialized;
-} g_mem_tracker = { .initialized = false };
+} g_mem_tracker = {.initialized = false};
 
 static void ensure_initialized() {
     if (!g_mem_tracker.initialized) {
@@ -33,11 +33,12 @@ static void ensure_initialized() {
 }
 
 void aviation_mem_track_alloc(void *ptr, size_t size, const char *file, int line) {
-    if (!ptr) return;
-    
+    if (!ptr)
+        return;
+
     ensure_initialized();
     pthread_mutex_lock(&g_mem_tracker.mutex);
-    
+
     for (int i = 0; i < MAX_ALLOCATIONS; i++) {
         if (!g_mem_tracker.entries[i].active) {
             g_mem_tracker.entries[i].ptr = ptr;
@@ -45,7 +46,7 @@ void aviation_mem_track_alloc(void *ptr, size_t size, const char *file, int line
             g_mem_tracker.entries[i].file = file;
             g_mem_tracker.entries[i].line = line;
             g_mem_tracker.entries[i].active = true;
-            
+
             g_mem_tracker.stats.total_allocations++;
             g_mem_tracker.stats.current_bytes += size;
             if (g_mem_tracker.stats.current_bytes > g_mem_tracker.stats.peak_bytes) {
@@ -54,16 +55,17 @@ void aviation_mem_track_alloc(void *ptr, size_t size, const char *file, int line
             break;
         }
     }
-    
+
     pthread_mutex_unlock(&g_mem_tracker.mutex);
 }
 
 void aviation_mem_track_free(void *ptr, const char *file, int line) {
-    if (!ptr) return;
-    
+    if (!ptr)
+        return;
+
     ensure_initialized();
     pthread_mutex_lock(&g_mem_tracker.mutex);
-    
+
     for (int i = 0; i < MAX_ALLOCATIONS; i++) {
         if (g_mem_tracker.entries[i].active && g_mem_tracker.entries[i].ptr == ptr) {
             g_mem_tracker.stats.total_deallocations++;
@@ -72,7 +74,7 @@ void aviation_mem_track_free(void *ptr, const char *file, int line) {
             break;
         }
     }
-    
+
     pthread_mutex_unlock(&g_mem_tracker.mutex);
 }
 
@@ -86,29 +88,26 @@ void aviation_mem_get_stats(AviationMemoryStats *stats) {
 void aviation_mem_dump_leaks() {
     ensure_initialized();
     pthread_mutex_lock(&g_mem_tracker.mutex);
-    
+
     int leak_count = 0;
     size_t leak_bytes = 0;
-    
+
     for (int i = 0; i < MAX_ALLOCATIONS; i++) {
         if (g_mem_tracker.entries[i].active) {
             if (leak_count == 0) {
                 fprintf(stderr, "\n=== Memory Leaks Detected ===\n");
             }
-            fprintf(stderr, "Leak: %zu bytes at %p (%s:%d)\n",
-                   g_mem_tracker.entries[i].size,
-                   g_mem_tracker.entries[i].ptr,
-                   g_mem_tracker.entries[i].file,
-                   g_mem_tracker.entries[i].line);
+            fprintf(stderr, "Leak: %zu bytes at %p (%s:%d)\n", g_mem_tracker.entries[i].size,
+                    g_mem_tracker.entries[i].ptr, g_mem_tracker.entries[i].file, g_mem_tracker.entries[i].line);
             leak_count++;
             leak_bytes += g_mem_tracker.entries[i].size;
         }
     }
-    
+
     if (leak_count > 0) {
         fprintf(stderr, "Total: %d leaks, %zu bytes\n", leak_count, leak_bytes);
     }
-    
+
     pthread_mutex_unlock(&g_mem_tracker.mutex);
 }
 

@@ -1,9 +1,9 @@
 #ifndef AVIATION_MEMORY_DEBUG_H
 #define AVIATION_MEMORY_DEBUG_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {

@@ -118,13 +118,6 @@ interface CommandGuard {
 class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     companion object {
-        /** Weak reference to the most recently created engine.
-         *  Used by plugin packages (e.g., @aviation/ima-ads) to access the
-         *  engine without cross-package HybridObject parameter passing. */
-        @JvmStatic
-        var current: HybridPlaybackEngine? = null
-            internal set
-
         // CommandType ordinals (from aviation_types.h)
         private const val CMD_DECODER_LOAD = 0
         private const val CMD_DECODER_PLAY = 1
@@ -166,6 +159,8 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     private val context = ContextHolder.appContext
         ?: throw IllegalStateException("ContextHolder.appContext is null — ensure AviationInitProvider ran")
 
+    override val engineId: String = java.util.UUID.randomUUID().toString()
+
     // MARK: - C Domain Core (via JNI bridge)
 
     private val coordinator = PlaybackCoordinatorJNI.create()
@@ -174,6 +169,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     private val okHttpClient = OkHttpClient()
     private var decoder: com.margelo.nitro.aviation.ports.DecoderPort? = null
+    private var pendingAudioAttributes: androidx.media3.common.AudioAttributes? = null
     private val sessionAdapter: com.margelo.nitro.aviation.ports.NowPlayingPort = Media3SessionAdapter(context)
     private val cacheAdapter = CacheAdapter(context, okHttpClient)
 
@@ -243,6 +239,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     @Volatile private var released = false
 
+    internal val isReleased: Boolean
+        get() = released
+
     // MARK: - Listener generation
 
     @Volatile private var listenerGeneration: Int = 0
@@ -263,6 +262,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     private val errorCallbacks = ArrayList<(String, String) -> Unit>()
     private val playbackEndedCallbacks = ArrayList<() -> Unit>()
     private val queueEndCallbacks = ArrayList<() -> Unit>()
+    private val queueChangeCallbacks = ArrayList<() -> Unit>()
     private val playbackMetricCallbacks = ArrayList<(PlaybackMetricEvent) -> Unit>()
     private val tracksAvailableCallbacks = ArrayList<(AvailableTracks) -> Unit>()
 
@@ -342,6 +342,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     fun registerDecoder(newDecoder: com.margelo.nitro.aviation.ports.DecoderPort) {
         decoder = newDecoder
         wireDecoderCallbacks()
+        pendingAudioAttributes?.let { newDecoder.setAudioAttributes(it) }
     }
 
     // MARK: - Memory pressure callbacks
@@ -495,9 +496,10 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                     _availableAudioTracks = emptyArray()
 
                     // Check for warm pool MediaSource first
-                    if (ctx.preloadedMediaSource != null) {
+                    val preloadedMediaSource = ctx.preloadedMediaSource
+                    if (preloadedMediaSource != null) {
                         decoder.handleLoadMediaSource(
-                            mediaSource = ctx.preloadedMediaSource!!,
+                            mediaSource = preloadedMediaSource,
                             title = ctx.nativeItem?.title,
                             artist = ctx.nativeItem?.artist,
                             album = ctx.nativeItem?.album,
@@ -690,7 +692,19 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             }
 
             EVT_CURRENT_ITEM_CHANGED -> {
-                // Item is already tracked in Kotlin (set in loadAndPlay/skipToIndex)
+                if (queueIndex >= 0) {
+                    synchronized(_queueItemRefs) {
+                        // A queue mutation can race this event, making the event's index
+                        // stale — fall back to the coordinator's live index, and never
+                        // leave _currentItem = null with source = QUEUE.
+                        val item = _queueItemRefs.getOrNull(queueIndex)
+                            ?: _queueItemRefs.getOrNull(coordinator.queueGetIndex())
+                        if (item != null) {
+                            _currentItem = item
+                            _currentItemSource = ItemSource.QUEUE
+                        }
+                    }
+                }
                 fireCurrentItemChangeCallbacks()
 
                 // Pre-acquire DRM for next item
@@ -710,6 +724,14 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             }
 
             EVT_QUEUE_ITEM_CHANGED -> {
+                val queueChangeSnapshot: List<() -> Unit>
+                synchronized(callbackLock) { queueChangeSnapshot = ArrayList(queueChangeCallbacks) }
+                if (queueChangeSnapshot.isNotEmpty()) {
+                    callbackHandler.post {
+                        for (cb in queueChangeSnapshot) cb()
+                    }
+                }
+
                 // Queue mutation may change the next item — re-check pre-acquisition
                 val nextIdx = queueIndex.toInt() + 1
                 synchronized(_queueItemRefs) {
@@ -874,7 +896,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 return@post
             }
 
-            rejectPendingPromises("Superseded by new load")
+            resolvePendingPromises() // superseded by this newer load
 
             // Update Kotlin-side item tracking
             _currentItem = item
@@ -911,7 +933,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 return@post
             }
 
-            rejectPendingPromises("Superseded by new loadAndPlay")
+            resolvePendingPromises() // superseded by this newer loadAndPlay
 
             // Update Kotlin-side item tracking
             _currentItem = item
@@ -974,7 +996,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 return@post
             }
 
-            playPromise?.safeReject(RuntimeException("Superseded by new play()"))
+            playPromise?.safeResolve() // superseded by this newer play()
             playPromise = promise
 
             // Route through C coordinator — it will emit DECODER_PLAY command
@@ -1044,6 +1066,8 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         released = true
         rejectPendingPromises("Engine released")
         listenerGeneration++
+        commandGuard = null
+        imaItemChangedCallback = null
         clearAllCallbacks()
 
         mainHandler.post {
@@ -1143,86 +1167,54 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     }
 
     override fun skipToNext(): Promise<Unit> {
-        val newIndex = coordinator.skipNext()
-        if (newIndex < 0) {
-            val skipNextSnapshot: List<() -> Unit>
-            synchronized(callbackLock) { skipNextSnapshot = ArrayList(queueEndCallbacks) }
-            callbackHandler.post {
-                for (cb in skipNextSnapshot) cb()
-            }
-            val promise = Promise<Unit>()
-            promise.safeReject(RuntimeException("Queue ended"))
-            return promise
-        }
-
-        // Update Kotlin-side current item tracking
-        synchronized(_queueItemRefs) {
-            if (newIndex < _queueItemRefs.size) {
-                _currentItem = _queueItemRefs[newIndex]
-                _currentItemSource = ItemSource.QUEUE
-            }
-        }
-
         val promise = Promise<Unit>()
         mainHandler.post {
             if (released) {
                 promise.safeReject(RuntimeException("Engine released"))
                 return@post
             }
-            rejectPendingPromises("Superseded by queue navigation")
+            resolvePendingPromises() // superseded by this newer navigation
             loadPromise = promise
+
+            val newIndex = coordinator.skipNext()
+            if (newIndex < 0) {
+                loadPromise = null
+                promise.safeReject(RuntimeException("Queue ended"))
+                return@post
+            }
         }
         return promise
     }
 
     override fun skipToPrevious(): Promise<Unit> {
-        val newIndex = coordinator.skipPrevious()
-        if (newIndex < 0) {
-            val promise = Promise<Unit>()
-            promise.safeReject(RuntimeException("No previous item"))
-            return promise
-        }
-
-        synchronized(_queueItemRefs) {
-            if (newIndex < _queueItemRefs.size) {
-                _currentItem = _queueItemRefs[newIndex]
-                _currentItemSource = ItemSource.QUEUE
-            }
-        }
-
         val promise = Promise<Unit>()
         mainHandler.post {
             if (released) {
                 promise.safeReject(RuntimeException("Engine released"))
                 return@post
             }
-            rejectPendingPromises("Superseded by queue navigation")
+            resolvePendingPromises() // superseded by this newer navigation
             loadPromise = promise
+
+            val newIndex = coordinator.skipPrevious()
+            if (newIndex < 0) {
+                loadPromise = null
+                promise.safeReject(RuntimeException("No previous item"))
+                return@post
+            }
         }
         return promise
     }
 
-    override fun skipToIndex(index: Double): Promise<Unit> {
+    override fun skipToIndex(index: Double, autoPlay: Boolean): Promise<Unit> {
         val idx = index.toInt()
-        val item: HybridMediaItemSpec
         synchronized(_queueItemRefs) {
             if (idx < 0 || idx >= _queueItemRefs.size) {
                 val promise = Promise<Unit>()
                 promise.safeReject(RuntimeException("Index $idx out of range"))
                 return promise
             }
-            item = _queueItemRefs[idx]
         }
-
-        val result = coordinator.skipToIndex(idx)
-        if (result < 0) {
-            val promise = Promise<Unit>()
-            promise.safeReject(RuntimeException("Index $idx out of range"))
-            return promise
-        }
-
-        _currentItemSource = ItemSource.QUEUE
-        _currentItem = item
 
         val promise = Promise<Unit>()
         mainHandler.post {
@@ -1230,8 +1222,15 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 promise.safeReject(RuntimeException("Engine released"))
                 return@post
             }
-            rejectPendingPromises("Superseded by queue navigation")
+            resolvePendingPromises() // superseded by this newer navigation
             loadPromise = promise
+
+            val result = coordinator.skipToIndex(idx, autoPlay)
+            if (result < 0) {
+                loadPromise = null
+                promise.safeReject(RuntimeException("Index $idx out of range"))
+                return@post
+            }
         }
         return promise
     }
@@ -1356,6 +1355,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     override fun setAudioSession(session: HybridAudioSessionSpec) {
         val audioSession = session as? HybridAudioSession ?: return
         audioSession.audioAttributes?.let { attrs ->
+            pendingAudioAttributes = attrs
             decoder?.setAudioAttributes(attrs)
         }
     }
@@ -1367,17 +1367,41 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     // emit an event before main-handler had run the registration post.
     // Now we register under callbackLock immediately so events emitted
     // right after registration always see the new entries.
-    override fun onStateChange(callback: (state: PlaybackState) -> Unit): () -> Unit {
+    /**
+     * Register a state-change listener guarded by the current listener
+     * generation, returning a removal closure. Shared by onStateChange and
+     * subscribeToStateChanges, which differ only in whether they expose the
+     * removal closure.
+     *
+     * The id is allocated under the lock: JS and native sidecars register
+     * concurrently, and a duplicate id would silently overwrite a subscriber.
+     */
+    private fun addStateChangeListener(callback: (PlaybackState) -> Unit): () -> Unit {
         val gen = listenerGeneration
-        val id = nextCallbackId++
         val wrapped: (PlaybackState) -> Unit = { s ->
             if (listenerGeneration == gen) callback(s)
         }
-        synchronized(callbackLock) { stateChangeCallbacks[id] = wrapped }
+        val id: Int
+        synchronized(callbackLock) {
+            id = nextCallbackId++
+            stateChangeCallbacks[id] = wrapped
+        }
         return {
             synchronized(callbackLock) { stateChangeCallbacks.remove(id) }
         }
     }
+
+    override fun onStateChange(callback: (state: PlaybackState) -> Unit) {
+        addStateChangeListener(callback)
+    }
+
+    /**
+     * Internal state-change subscription for native sidecars (e.g. IMA).
+     * Not part of the Nitro spec: unlike onStateChange, it returns a
+     * removal closure so the sidecar can detach without clearCallbacks().
+     */
+    fun subscribeToStateChanges(callback: (state: PlaybackState) -> Unit): () -> Unit =
+        addStateChangeListener(callback)
 
     override fun onMediaPositionChange(callback: (position: MediaPosition) -> Unit) {
         val gen = listenerGeneration
@@ -1425,6 +1449,14 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             if (listenerGeneration == gen) callback()
         }
         synchronized(callbackLock) { queueEndCallbacks.add(wrapped) }
+    }
+
+    override fun onQueueChange(callback: () -> Unit) {
+        val gen = listenerGeneration
+        val wrapped: () -> Unit = {
+            if (listenerGeneration == gen) callback()
+        }
+        synchronized(callbackLock) { queueChangeCallbacks.add(wrapped) }
     }
 
     override fun onPlaybackMetric(callback: (PlaybackMetricEvent) -> Unit) {
@@ -1606,6 +1638,21 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         seekPromise = null
     }
 
+    /**
+     * Settle pending promises when a newer transport command replaces them.
+     *
+     * Supersession is the caller's own newer intent, not a failure — rejecting
+     * here turns every quick next/next into a surfaced error.
+     */
+    private fun resolvePendingPromises() {
+        loadPromise?.safeResolve()
+        loadPromise = null
+        playPromise?.safeResolve()
+        playPromise = null
+        seekPromise?.safeResolve()
+        seekPromise = null
+    }
+
     override fun clearCallbacks() {
         // Increment generation to invalidate all old wrapped closures, then clear arrays.
         // Called from JS wireNativeCallbacks() before the on* calls. Synchronous +
@@ -1626,6 +1673,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             errorCallbacks.clear()
             playbackEndedCallbacks.clear()
             queueEndCallbacks.clear()
+            queueChangeCallbacks.clear()
             playbackMetricCallbacks.clear()
             tracksAvailableCallbacks.clear()
         }

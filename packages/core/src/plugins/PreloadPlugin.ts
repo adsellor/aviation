@@ -1,4 +1,3 @@
-import type { PlaybackEngine } from '../specs/PlaybackEngine.nitro';
 import type { PreloadConfig } from '../specs/types.nitro';
 import type { MediaPlugin } from './MediaPlugin';
 
@@ -10,10 +9,10 @@ import type { MediaPlugin } from './MediaPlugin';
 export function PreloadPlugin(config: PreloadConfig): MediaPlugin {
   return {
     name: 'preload',
-    onSetup(engine: PlaybackEngine): void {
+    setup({ engine }): void {
       engine.setPreloadConfig(config);
       engine.setPreloadEnabled(true);
     },
-    onTeardown(): void {},
+    teardown(): void {},
   };
 }

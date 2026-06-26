@@ -4,7 +4,7 @@
     "access": "public",
     "registry": "https://registry.npmjs.org/"
   },
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Unified React Native Audio/Video Media Library",
   "main": "./lib/module/index.js",
   "source": "./src/index.tsx",
@@ -43,7 +43,8 @@
     "!**/test_memory_leaks*"
   ],
   "scripts": {
-    "prepare": "bob build",
+    "build": "nitrogen && bob build",
+    "prepack": "nitrogen && bob build",
     "nitrogen": "nitrogen",
     "typecheck": "tsc --noEmit",
     "clean": "del-cli lib android/build ios/build"

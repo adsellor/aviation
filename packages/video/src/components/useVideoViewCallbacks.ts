@@ -1,10 +1,22 @@
-import { useMemo, useRef, type RefObject } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  type RefObject,
+} from 'react';
 import { Platform } from 'react-native';
 import { callback } from 'react-native-nitro-modules';
 import type { PlaybackEngineInstance as PlaybackEngineHybrid } from '@react-native-aviation/core';
 import type { FullscreenConfig } from '../types';
 import type { NitroVideoView } from '@react-native-aviation/core';
 import type { VideoViewRef } from './VideoView';
+import {
+  createVideoViewAttachmentState,
+  detachVideoView,
+  syncVideoViewAttachment,
+} from './videoViewAttachment';
 
 const NOOP_CALLBACK = callback(() => {});
 
@@ -40,10 +52,44 @@ export function useVideoViewCallbacks(args: UseVideoViewCallbacksArgs) {
     videoRef,
   } = args;
   const hybridViewRef = useRef<NitroVideoView | null>(null);
-  const attachedEngineRef = useRef<PlaybackEngineHybrid | null>(null);
+  const attachmentRef = useRef(
+    createVideoViewAttachmentState<PlaybackEngineHybrid>()
+  );
 
-  if (videoRef) {
-    (videoRef as React.MutableRefObject<VideoViewRef | null>).current = {
+  const detachAttachedView = useCallback(() => {
+    detachVideoView(attachmentRef.current);
+  }, []);
+
+  const attachCurrentView = useCallback(
+    (engineToAttach: PlaybackEngineHybrid | undefined) => {
+      syncVideoViewAttachment(
+        attachmentRef.current,
+        hybridViewRef.current,
+        engineToAttach
+      );
+    },
+    []
+  );
+
+  useEffect(() => {
+    attachCurrentView(engine);
+  }, [attachCurrentView, engine]);
+
+  useEffect(
+    () => () => {
+      detachAttachedView();
+      hybridViewRef.current = null;
+    },
+    [detachAttachedView]
+  );
+
+  // Expose the imperative API via useImperativeHandle instead of writing
+  // videoRef.current during render. The handle only reads hybridViewRef (a
+  // stable ref) at call time, so it never needs to be rebuilt; React assigns
+  // it on mount and clears it on unmount.
+  useImperativeHandle(
+    videoRef,
+    () => ({
       startPictureInPicture() {
         hybridViewRef.current?.startPictureInPicture();
       },
@@ -67,8 +113,9 @@ export function useVideoViewCallbacks(args: UseVideoViewCallbacksArgs) {
         const ref = hybridViewRef.current;
         return hasPipProbe(ref) ? ref.isPipSupported() : false;
       },
-    };
-  }
+    }),
+    []
+  );
 
   // Memoize callback wrappers; without this every re-render (e.g. useMediaPosition at 10Hz)
   // creates new refs → Fabric updateProps loop.
@@ -91,21 +138,15 @@ export function useVideoViewCallbacks(args: UseVideoViewCallbacksArgs) {
 
   const hybridRefCb = useMemo(
     () =>
-      callback((ref: NitroVideoView) => {
+      callback((ref: NitroVideoView | null) => {
+        if (hybridViewRef.current != null && hybridViewRef.current !== ref) {
+          detachAttachedView();
+        }
+
         hybridViewRef.current = ref;
-
-        const previous = attachedEngineRef.current;
-        if (previous != null && previous !== engine) {
-          ref.detachEngine();
-          attachedEngineRef.current = null;
-        }
-
-        if (engine != null && attachedEngineRef.current !== engine) {
-          ref.attachEngine(engine);
-          attachedEngineRef.current = engine;
-        }
+        attachCurrentView(engine);
       }),
-    [engine]
+    [attachCurrentView, detachAttachedView, engine]
   );
 
   return {

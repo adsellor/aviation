@@ -1,88 +1,128 @@
 /**
- * Ads controller wiring module.
- *
- * Owns the ads controller reference and wires ad event callbacks
- * to the reactive store. Aviation.ts delegates setAdsController
- * and getAdsController here.
+ * Player-scoped ads controller wiring.
  */
-import { store } from '../store';
-import { log } from '../logger';
+import { noopLogger, type AviationLogger } from '../logger';
+import type { AviationStore } from '../store';
 import type { AdsController } from '../specs/AdsController.nitro';
 
-// ─── Internal state ─────────────────────────────────────────────────
-
-let _adsController: AdsController | null = null;
-
-// ─── Public API (delegated from Aviation) ───────────────────────────
-
-/**
- * Register an ads controller (e.g., from @aviation/ima-ads).
- * Wires ad event callbacks to update store state.
- */
-export function setAdsController(controller: AdsController): void {
-  _adsController = controller;
-
-  controller.onAdBreakStarted((info) => {
-    log.debug('ads', 'ad break started', { breakIndex: info.breakIndex });
-    store.setAdPlaying(info);
-  });
-
-  controller.onAdBreakEnded((_info) => {
-    log.debug('ads', 'ad break ended');
-    store.setAdBreakEnded();
-  });
-
-  controller.onAdStarted((info) => {
-    log.debug('ads', 'ad started');
-    store.setCurrentAd(info);
-  });
-
-  controller.onAdCompleted((_info) => {
-    log.debug('ads', 'ad completed');
-    store.setCurrentAd(undefined);
-  });
-
-  controller.onAdProgress((info) => {
-    store.setCurrentAd(info);
-  });
-
-  controller.onAdSkipped((_info) => {
-    store.setCurrentAd(undefined);
-  });
-
-  controller.onAllAdsCompleted(() => {
-    store.clearAdState();
-  });
-
-  controller.onAdError((_adError) => {
-    log.warn('ads', 'ad error');
-    store.clearAdState();
-  });
+interface AdsWiring {
+  setController(controller: AdsController): void;
+  clearController(): void;
+  getController(): AdsController | undefined;
+  releaseController(): void;
+  resetController(): void;
 }
 
-/**
- * Get the registered ads controller, or undefined if none.
- */
-export function getAdsController(): AdsController | undefined {
-  return _adsController ?? undefined;
-}
+export function createAdsWiring(
+  store: AviationStore,
+  log: AviationLogger = noopLogger
+): AdsWiring {
+  let adsController: AdsController | null = null;
+  let adsControllerGeneration = 0;
 
-/**
- * Release the ads controller. Called during teardown().
- */
-export function releaseAdsController(): void {
-  if (_adsController) {
-    try {
-      _adsController.release();
-    } catch (e) {
-      log.warn('teardown', 'ads release failed', { error: e });
+  function nextGeneration(): number {
+    adsControllerGeneration++;
+    return adsControllerGeneration;
+  }
+
+  function isCurrent(controller: AdsController, generation: number): boolean {
+    return (
+      adsController === controller && adsControllerGeneration === generation
+    );
+  }
+
+  function releaseController(): void {
+    const controller = adsController;
+    nextGeneration();
+    adsController = null;
+
+    if (controller) {
+      try {
+        controller.release();
+      } catch (e) {
+        log.warn('teardown', 'ads release failed', { error: e });
+      }
     }
   }
-}
 
-/**
- * Reset ads controller reference. Called during teardown().
- */
-export function resetAdsController(): void {
-  _adsController = null;
+  function resetController(): void {
+    nextGeneration();
+    adsController = null;
+    store.clearAdState();
+  }
+
+  return {
+    setController(controller): void {
+      if (adsController && adsController !== controller) {
+        releaseController();
+      }
+      adsController = controller;
+      const generation = nextGeneration();
+
+      controller.onAdBreakStarted((info) => {
+        if (!isCurrent(controller, generation)) return;
+
+        log.debug('ads', 'ad break started', { breakIndex: info.breakIndex });
+        store.setAdPlaying(info);
+      });
+
+      controller.onAdBreakEnded((_info) => {
+        if (!isCurrent(controller, generation)) return;
+
+        log.debug('ads', 'ad break ended');
+        store.setAdBreakEnded();
+      });
+
+      controller.onAdStarted((info) => {
+        if (!isCurrent(controller, generation)) return;
+
+        log.debug('ads', 'ad started');
+        store.setCurrentAd(info);
+      });
+
+      controller.onAdCompleted((_info) => {
+        if (!isCurrent(controller, generation)) return;
+
+        log.debug('ads', 'ad completed');
+        store.setCurrentAd(undefined);
+      });
+
+      controller.onAdProgress((info) => {
+        if (!isCurrent(controller, generation)) return;
+
+        store.setCurrentAd(info);
+      });
+
+      controller.onAdSkipped((_info) => {
+        if (!isCurrent(controller, generation)) return;
+
+        store.setCurrentAd(undefined);
+      });
+
+      controller.onAllAdsCompleted(() => {
+        if (!isCurrent(controller, generation)) return;
+
+        store.clearAdState();
+      });
+
+      controller.onAdError((_adError) => {
+        if (!isCurrent(controller, generation)) return;
+
+        log.warn('ads', 'ad error');
+        store.clearAdState();
+      });
+    },
+
+    clearController(): void {
+      releaseController();
+      resetController();
+    },
+
+    getController(): AdsController | undefined {
+      return adsController ?? undefined;
+    },
+
+    releaseController,
+    resetController,
+  };
 }

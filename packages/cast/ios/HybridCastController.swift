@@ -1,6 +1,6 @@
+import GoogleCast
 import NitroModules
 import UIKit
-import GoogleCast
 
 /**
  * HybridCastController — Nitro HybridObject implementing the CastController spec
@@ -19,22 +19,22 @@ import GoogleCast
  * by ARC and session callbacks never fire.
  */
 class HybridCastController: HybridCastControllerSpec {
-
     // MARK: - HybridObject
 
     var memorySize: Int { MemoryLayout<HybridCastController>.size + 256 }
 
     // MARK: - Delegate bridge (NSObject required for GCK protocols)
 
-    private lazy var _delegateBridge: CastControllerDelegateBridge = {
-        CastControllerDelegateBridge(controller: self)
-    }()
+    private lazy var _delegateBridge: CastControllerDelegateBridge = .init(controller: self)
+
     private var _listenerRegistered = false
+    fileprivate var isReleased = false
+    fileprivate var listenerGeneration = 0
 
     /// Registers the delegate bridge as a GCKSessionManagerListener.
     /// Guards against double-registration and uninitialized GCKCastContext.
     func registerSessionListener() {
-        guard !_listenerRegistered else { return }
+        guard !isReleased, !_listenerRegistered else { return }
         guard GCKCastContext.isSharedInstanceInitialized() else { return }
         GCKCastContext.sharedInstance().sessionManager.add(_delegateBridge)
         _listenerRegistered = true
@@ -61,13 +61,20 @@ class HybridCastController: HybridCastControllerSpec {
     // MARK: - Session event handler (called by delegate bridge)
 
     fileprivate func handleSessionStarted() {
+        guard !isReleased else { return }
         // Re-register remoteMediaClient listener for the new session
         if _onVolumeChanged != nil || _onMediaStatusUpdated != nil || _onQueueItemChanged != nil {
-            _remoteMediaClientListenerRegistered = false
+            unregisterRemoteMediaClientListener()
             registerRemoteMediaClientListener()
         }
+        dispatchIfActive { $0._onSessionStarted?() }
+    }
+
+    fileprivate func dispatchIfActive(_ block: @escaping (HybridCastController) -> Void) {
+        let generation = listenerGeneration
         DispatchQueue.main.async { [weak self] in
-            self?._onSessionStarted?()
+            guard let self, !isReleased, listenerGeneration == generation else { return }
+            block(self)
         }
     }
 
@@ -142,10 +149,9 @@ class HybridCastController: HybridCastControllerSpec {
     }
 
     func release() throws {
-        if _remoteMediaClientListenerRegistered, GCKCastContext.isSharedInstanceInitialized() {
-            GCKCastContext.sharedInstance().sessionManager.currentCastSession?.remoteMediaClient?.remove(_delegateBridge)
-        }
-        _remoteMediaClientListenerRegistered = false
+        isReleased = true
+        listenerGeneration += 1
+        unregisterRemoteMediaClientListener()
         if _listenerRegistered, GCKCastContext.isSharedInstanceInitialized() {
             GCKCastContext.sharedInstance().sessionManager.remove(_delegateBridge)
         }
@@ -180,6 +186,7 @@ class HybridCastController: HybridCastControllerSpec {
 
     fileprivate var _onVolumeChanged: ((_ volume: Double, _ muted: Bool) -> Void)?
     private var _remoteMediaClientListenerRegistered = false
+    private var registeredRemoteMediaClient: GCKRemoteMediaClient?
 
     var currentVolume: Double {
         guard GCKCastContext.isSharedInstanceInitialized() else { return 0.0 }
@@ -216,11 +223,18 @@ class HybridCastController: HybridCastControllerSpec {
     }
 
     private func registerRemoteMediaClientListener() {
-        guard !_remoteMediaClientListenerRegistered else { return }
+        guard !isReleased, !_remoteMediaClientListenerRegistered else { return }
         guard GCKCastContext.isSharedInstanceInitialized() else { return }
         guard let client = GCKCastContext.sharedInstance().sessionManager.currentCastSession?.remoteMediaClient else { return }
         client.add(_delegateBridge)
+        registeredRemoteMediaClient = client
         _remoteMediaClientListenerRegistered = true
+    }
+
+    private func unregisterRemoteMediaClientListener() {
+        registeredRemoteMediaClient?.remove(_delegateBridge)
+        registeredRemoteMediaClient = nil
+        _remoteMediaClientListenerRegistered = false
     }
 
     // MARK: - Queue Management
@@ -276,14 +290,13 @@ class HybridCastController: HybridCastControllerSpec {
 
     func setRepeatMode(mode: CastRepeatMode) throws {
         guard GCKCastContext.isSharedInstanceInitialized() else { return }
-        let mappedMode: GCKMediaRepeatMode
-        switch mode {
+        let mappedMode: GCKMediaRepeatMode = switch mode {
         case .off:
-            mappedMode = .off
+            .off
         case .one:
-            mappedMode = .single
+            .single
         case .all:
-            mappedMode = .all
+            .all
         }
         GCKCastContext.sharedInstance().sessionManager.currentCastSession?.remoteMediaClient?.queueSetRepeatMode(mappedMode)
     }
@@ -365,6 +378,7 @@ class HybridCastController: HybridCastControllerSpec {
 }
 
 // MARK: - NSObject delegate bridge for GCK protocols
+
 //
 // GCKSessionManagerListener and GCKRemoteMediaClientListener are ObjC protocols
 // requiring NSObject conformance. Nitro HybridObjects are C++ classes and cannot
@@ -381,73 +395,80 @@ class CastControllerDelegateBridge: NSObject, GCKSessionManagerListener, GCKRemo
 
     // MARK: - GCKSessionManagerListener
 
-    func sessionManager(_ sessionManager: GCKSessionManager,
-                        didStart session: GCKCastSession) {
+    func sessionManager(_: GCKSessionManager,
+                        didStart _: GCKCastSession)
+    {
+        guard controller?.isReleased == false else { return }
         controller?.handleSessionStarted()
     }
 
-    func sessionManager(_ sessionManager: GCKSessionManager,
-                        didResume session: GCKCastSession) {
+    func sessionManager(_: GCKSessionManager,
+                        didResume _: GCKCastSession)
+    {
+        guard controller?.isReleased == false else { return }
         controller?.handleSessionStarted()
     }
 
-    func sessionManager(_ sessionManager: GCKSessionManager,
-                        didEnd session: GCKCastSession, withError error: Error?) {
-        DispatchQueue.main.async { [weak self] in
-            self?.controller?._onSessionEnded?()
+    func sessionManager(_: GCKSessionManager,
+                        didEnd _: GCKCastSession, withError _: Error?)
+    {
+        controller?.dispatchIfActive {
+            $0._onSessionEnded?()
         }
     }
 
-    func sessionManager(_ sessionManager: GCKSessionManager,
-                        didFailToStart session: GCKCastSession, withError error: Error) {
-        DispatchQueue.main.async { [weak self] in
-            self?.controller?._onDisconnected?()
+    func sessionManager(_: GCKSessionManager,
+                        didFailToStart _: GCKCastSession, withError _: Error)
+    {
+        controller?.dispatchIfActive {
+            $0._onDisconnected?()
         }
     }
 
-    func sessionManager(_ sessionManager: GCKSessionManager,
-                        didSuspend session: GCKCastSession, with reason: GCKConnectionSuspendReason) {
-        DispatchQueue.main.async { [weak self] in
-            self?.controller?._onDisconnected?()
+    func sessionManager(_: GCKSessionManager,
+                        didSuspend _: GCKCastSession, with _: GCKConnectionSuspendReason)
+    {
+        controller?.dispatchIfActive {
+            $0._onDisconnected?()
         }
     }
 
     // MARK: - GCKRemoteMediaClientListener
 
-    func remoteMediaClient(_ client: GCKRemoteMediaClient, didUpdate mediaStatus: GCKMediaStatus?) {
+    func remoteMediaClient(_: GCKRemoteMediaClient, didUpdate mediaStatus: GCKMediaStatus?) {
         guard let mediaStatus, let controller else { return }
+        guard !controller.isReleased else { return }
 
         // Volume callback
         let volume = Double(mediaStatus.volume)
         let muted = mediaStatus.isMuted
-        DispatchQueue.main.async { [weak controller] in
-            controller?._onVolumeChanged?(volume, muted)
+        controller.dispatchIfActive {
+            $0._onVolumeChanged?(volume, muted)
         }
 
         // Media status callback
-        let mappedStatus: CastMediaStatus
-        switch mediaStatus.playerState {
+        let mappedStatus: CastMediaStatus = switch mediaStatus.playerState {
         case .playing:
-            mappedStatus = .playing
+            .playing
         case .paused:
-            mappedStatus = .paused
+            .paused
         case .buffering:
-            mappedStatus = .buffering
+            .buffering
         case .loading:
-            mappedStatus = .loading
+            .loading
         default:
-            mappedStatus = .idle
+            .idle
         }
-        DispatchQueue.main.async { [weak controller] in
-            controller?._onMediaStatusUpdated?(mappedStatus)
+        controller.dispatchIfActive {
+            $0._onMediaStatusUpdated?(mappedStatus)
         }
 
         // Auto-advance detection
         let currentItemId = mediaStatus.currentItemID
-        if currentItemId != controller._lastCastItemId && currentItemId != kGCKMediaQueueInvalidItemID {
+        if currentItemId != controller._lastCastItemId, currentItemId != kGCKMediaQueueInvalidItemID {
             controller._lastCastItemId = currentItemId
-            DispatchQueue.main.async { [weak controller] in
-                controller?._onQueueItemChanged?(Double(currentItemId))
+            controller.dispatchIfActive {
+                $0._onQueueItemChanged?(Double(currentItemId))
             }
         }
     }

@@ -1,6 +1,6 @@
+import GoogleCast
 import NitroModules
 import UIKit
-import GoogleCast
 
 /**
  * HybridCastButton — Nitro HybridView for the Google Cast device picker button.
@@ -17,7 +17,7 @@ class HybridCastButton: HybridCastButtonSpec, RecyclableView {
             let color = UIColor(hexString: tintColor) ?? .white
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.castButton.tintColor = color
+                castButton.tintColor = color
             }
         }
     }
@@ -32,7 +32,7 @@ class HybridCastButton: HybridCastButtonSpec, RecyclableView {
                 // the button's hidden state based on alwaysVisible — we observe
                 // GCKCastContext.sharedInstance().discoveryManager to know device
                 // availability, and only auto-hide when alwaysVisible is false.
-                self.updateVisibility()
+                updateVisibility()
             }
         }
     }
@@ -80,8 +80,8 @@ class HybridCastButton: HybridCastButtonSpec, RecyclableView {
         alwaysVisible = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.castButton.tintColor = .white
-            self.castButton.isHidden = false
+            castButton.tintColor = .white
+            castButton.isHidden = false
         }
     }
 
@@ -107,10 +107,10 @@ private extension UIColor {
 
         let r, g, b, a: CGFloat
         if hex.count == 8 {
-            r = CGFloat((rgbaValue & 0xFF000000) >> 24) / 255.0
-            g = CGFloat((rgbaValue & 0x00FF0000) >> 16) / 255.0
-            b = CGFloat((rgbaValue & 0x0000FF00) >> 8) / 255.0
-            a = CGFloat(rgbaValue & 0x000000FF) / 255.0
+            r = CGFloat((rgbaValue & 0xFF00_0000) >> 24) / 255.0
+            g = CGFloat((rgbaValue & 0x00FF_0000) >> 16) / 255.0
+            b = CGFloat((rgbaValue & 0x0000_FF00) >> 8) / 255.0
+            a = CGFloat(rgbaValue & 0x0000_00FF) / 255.0
         } else {
             r = CGFloat((rgbaValue & 0xFF0000) >> 16) / 255.0
             g = CGFloat((rgbaValue & 0x00FF00) >> 8) / 255.0

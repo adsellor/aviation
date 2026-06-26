@@ -125,7 +125,7 @@ extension UIColor {
     }
 
     private static func hexVal(_ c: Character) -> Int? {
-        return Int(String(c), radix: 16)
+        Int(String(c), radix: 16)
     }
 
     private static func hexByte(_ h: Character, _ l: Character) -> Int? {

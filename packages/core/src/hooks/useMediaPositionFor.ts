@@ -1,37 +1,17 @@
-import { useSyncExternalStore, useRef } from 'react';
-import { store } from '../store';
+import { useSyncExternalStore, useRef, useCallback } from 'react';
+import { useAviationPlayer } from '../AviationContext';
+import { IDLE_POSITION, samePosition } from '../snapshots';
 import type { MediaPosition } from '../specs/types.nitro';
 import type { PlaybackItemRef } from './usePlaybackFor';
-
-const IDLE_POSITION: MediaPosition = {
-  currentMs: 0,
-  durationMs: 0,
-  seekableStartMs: 0,
-  seekableEndMs: 0,
-  isLive: false,
-  progress: 0,
-  liveEdgeOffsetMs: 0,
-  isAtLiveEdge: false,
-};
-
-function subscribePosition(cb: () => void): () => void {
-  const unsubs = [
-    store.subscribePosition(cb),
-    store.subscribeCurrentItem(cb),
-  ];
-  return () => unsubs.forEach((u) => u());
-}
+import type { AviationPlayer } from '../Aviation';
 
 /**
  * Scoped variant of {@link useMediaPosition} that returns idle (zeroed)
  * position when the given item is not the engine's currently active
  * content.
  *
- * Solves the "singleton engine, no content ownership" problem for
- * positions: when both an audio player and a video player subscribe
- * to the same engine, the global `useMediaPosition` would update the
- * audio's progress bar with the video's playhead. This hook gates
- * position reads on URI ownership.
+ * Gates position reads on URI ownership so a UI for one item does not
+ * render another item's playhead.
  *
  * @param item - The media item to scope to. Accepts a `MediaItem`
  *   HybridObject, a `MediaItemConfig`, or any object with a `uri`
@@ -53,13 +33,28 @@ function subscribePosition(cb: () => void): () => void {
  * {@link usePlaybackFor}.
  */
 export function useMediaPositionFor(
-  item: PlaybackItemRef | undefined
+  item: PlaybackItemRef | undefined,
+  playerArg?: AviationPlayer
 ): MediaPosition {
+  const player = useAviationPlayer(playerArg);
+  const store = player.store;
   const ref = useRef<MediaPosition>(IDLE_POSITION);
+
+  const subscribePosition = useCallback(
+    (cb: () => void): (() => void) => {
+      const unsubs = [
+        store.subscribePosition(cb),
+        store.subscribeCurrentItem(cb),
+      ];
+      return () => unsubs.forEach((u) => u());
+    },
+    [store]
+  );
 
   const getSnapshot = () => {
     const currentItem = store.currentItem;
-    const itemUri = item !== undefined ? (item as { uri?: string }).uri : undefined;
+    const itemUri =
+      item !== undefined ? (item as { uri?: string }).uri : undefined;
     const isOwner =
       item !== undefined &&
       currentItem !== undefined &&
@@ -75,18 +70,7 @@ export function useMediaPositionFor(
 
     const pos = store.mediaPosition;
     const prev = ref.current;
-
-    if (
-      prev.currentMs === pos.currentMs &&
-      prev.durationMs === pos.durationMs &&
-      prev.seekableStartMs === pos.seekableStartMs &&
-      prev.seekableEndMs === pos.seekableEndMs &&
-      prev.isLive === pos.isLive &&
-      prev.isAtLiveEdge === pos.isAtLiveEdge
-    ) {
-      return prev;
-    }
-
+    if (samePosition(prev, pos)) return prev;
     ref.current = pos;
     return ref.current;
   };

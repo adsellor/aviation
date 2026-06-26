@@ -29,7 +29,8 @@
     "!**/.*"
   ],
   "scripts": {
-    "prepare": "nitrogen && bob build",
+    "build": "nitrogen && bob build",
+    "prepack": "nitrogen && bob build",
     "nitrogen": "nitrogen",
     "typecheck": "tsc --noEmit"
   },

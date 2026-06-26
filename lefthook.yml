@@ -3,11 +3,11 @@ pre-commit:
   commands:
     lint:
       glob: '*.{js,ts,jsx,tsx}'
-      run: npx eslint {staged_files} --max-warnings 0
+      run: bun eslint {staged_files} --max-warnings 0
 
     types:
       glob: '*.{js,ts,jsx,tsx}'
-      run: npx tsc
+      run: bun run typecheck
 
     swift-format:
       glob: '*.swift'
@@ -20,4 +20,4 @@ commit-msg:
   parallel: true
   commands:
     commitlint:
-      run: npx commitlint --edit
+      run: bun commitlint --edit

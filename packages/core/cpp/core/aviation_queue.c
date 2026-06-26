@@ -114,7 +114,7 @@ int aviation_queue_set(AviationQueueManager *q, const AviationMediaItem *items, 
         memcpy(q->items, items, (size_t)count * sizeof(AviationMediaItem));
     }
     q->count = count;
-    q->current_index = count > 0 ? 0 : -1;
+    q->current_index = -1;
     rebuild_shuffle_order(q);
     return 0;
 }
@@ -230,6 +230,10 @@ int aviation_queue_resolve_next(const AviationQueueManager *q) {
     if (!q || q->count == 0)
         return -1;
 
+    if (q->current_index < 0) {
+        return 0;
+    }
+
     if (q->shuffle_enabled && q->shuffle_count > 0) {
         int shuffle_pos = find_shuffle_position(q, q->current_index);
         if (shuffle_pos < 0) {
@@ -319,6 +323,10 @@ int aviation_queue_resolve_next_n(const AviationQueueManager *q, int *out_indice
 int aviation_queue_resolve_previous(const AviationQueueManager *q) {
     if (!q || q->count == 0)
         return -1;
+
+    if (q->current_index < 0) {
+        return -1;
+    }
 
     if (q->shuffle_enabled && q->shuffle_count > 0) {
         int shuffle_pos = find_shuffle_position(q, q->current_index);

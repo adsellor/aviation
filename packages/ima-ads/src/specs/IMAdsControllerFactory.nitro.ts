@@ -52,10 +52,13 @@ export interface AdsConfig {
  * methods. The native implementations conform to this spec.
  *
  * At the TS level, `enableIMAds()` casts this to the core `AdsController`
- * type for use with the Aviation singleton and hooks.
+ * type for registration on an AviationPlayer.
  */
 export interface IMAdsController
   extends HybridObject<{ ios: 'swift'; android: 'kotlin' }> {
+  // Engine binding
+  bindToEngine(engineId: string): void;
+
   // Configuration
   configure(config: AdsConfig): void;
   setAdTagUrl(url: string): void;

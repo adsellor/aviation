@@ -2,8 +2,11 @@
   "extends": "../../tsconfig.json",
   "compilerOptions": {
     "stripInternal": true,
-    "rootDir": "src"
+    "rootDir": "src",
+    "paths": {
+      "@react-native-aviation/core": ["../core/lib/typescript/index"]
+    }
   },
   "include": ["src"],
-  "exclude": ["node_modules", "lib", "nitrogen"]
+  "exclude": ["node_modules", "lib", "nitrogen", "src/__tests__"]
 }

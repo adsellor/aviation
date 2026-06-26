@@ -7,7 +7,7 @@ import type { AdsConfig, AdBreakInfo, AdInfo } from './types.nitro';
  * This is the generic contract that any ads adapter (Google IMA, FreeWheel,
  * Amazon TAM, etc.) must implement. It is defined in the core library so
  * that:
- *   - The Aviation singleton can hold an AdsController reference
+ *   - An AviationPlayer can hold an AdsController reference
  *   - The useAdState hook can subscribe to ad events
  *   - App code can interact with ads without knowing the specific SDK
  *
@@ -18,6 +18,19 @@ import type { AdsConfig, AdBreakInfo, AdInfo } from './types.nitro';
  *   When an ad break triggers, it pauses content via the coordinator,
  *   manages ad playback independently, then resumes content when done.
  *   No state machine changes are required.
+ *
+ * Engine-binding lifecycle (intentional divergence):
+ *   Adapters that talk to native playback need to bind to a specific engine
+ *   before use. This binding is deliberately NOT part of this generic
+ *   contract: the mechanism is adapter-specific (the concrete IMA controller
+ *   exposes `bindToEngine(engineId)` on its own `IMAdsController` spec — see
+ *   packages/ima-ads/src/specs/IMAdsControllerFactory.nitro.ts), and core has
+ *   no generic code path that would call it. Core only ever holds an
+ *   `AdsController` reference for event subscription and manual control; the
+ *   adapter's `enable*()` entry point performs the bind using
+ *   `player.engine.engineId`. A future adapter that needs engine binding
+ *   should follow the same pattern (bind in its own enable path against its
+ *   own concrete spec) rather than expecting core to drive it.
  */
 export interface AdsController
   extends HybridObject<{ ios: 'swift'; android: 'kotlin' }> {

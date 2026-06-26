@@ -16,14 +16,22 @@ const compat = new FlatCompat({
 
 export default defineConfig([
   {
+    ignores: [
+      '**/node_modules/**',
+      '**/lib/**',
+      '**/*.d.ts',
+      '**/babel.config.js',
+      'example/index.js',
+      'example/metro.config.js',
+      'example/react-native.config.js',
+    ],
+  },
+  {
     extends: fixupConfigRules(compat.extends('@react-native', 'prettier')),
     plugins: { prettier },
     rules: {
       'react/react-in-jsx-scope': 'off',
       'prettier/prettier': 'error',
     },
-  },
-  {
-    ignores: ['node_modules/', 'lib/', 'example/'],
   },
 ]);

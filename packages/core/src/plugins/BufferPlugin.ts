@@ -1,4 +1,3 @@
-import type { PlaybackEngine } from '../specs/PlaybackEngine.nitro';
 import type { BufferConfig } from '../specs/types.nitro';
 import type { MediaPlugin } from './MediaPlugin';
 
@@ -10,9 +9,9 @@ import type { MediaPlugin } from './MediaPlugin';
 export function BufferPlugin(config: BufferConfig): MediaPlugin {
   return {
     name: 'buffer',
-    onSetup(engine: PlaybackEngine): void {
+    setup({ engine }): void {
       engine.setBufferConfig(config);
     },
-    onTeardown(): void {},
+    teardown(): void {},
   };
 }

@@ -1,21 +1,11 @@
 import { useSyncExternalStore, useRef } from 'react';
-import { store } from '../store';
+import { useAviationPlayer } from '../AviationContext';
+import { IDLE_POSITION, samePosition } from '../snapshots';
+import type { AviationPlayer } from '../Aviation';
 import type { MediaPosition } from '../specs/types.nitro';
 
-const IDLE_POSITION: MediaPosition = {
-  currentMs: 0,
-  durationMs: 0,
-  seekableStartMs: 0,
-  seekableEndMs: 0,
-  isLive: false,
-  progress: 0,
-  liveEdgeOffsetMs: 0,
-  isAtLiveEdge: false,
-};
-
 /**
- * React hook that subscribes to the singleton PlaybackEngine's
- * media position updates.
+ * React hook that subscribes to a player's media position updates.
  *
  * Returns a `MediaPosition` struct with current position, duration,
  * seekable range, live edge info, and progress (0-1).
@@ -31,26 +21,15 @@ const IDLE_POSITION: MediaPosition = {
  * }
  * ```
  */
-export function useMediaPosition(): MediaPosition {
+export function useMediaPosition(playerArg?: AviationPlayer): MediaPosition {
+  const player = useAviationPlayer(playerArg);
+  const store = player.store;
   const ref = useRef<MediaPosition>(IDLE_POSITION);
 
   const getSnapshot = () => {
     const pos = store.mediaPosition;
     const prev = ref.current;
-
-    // MediaPosition is a struct from native — always a new object.
-    // Compare key fields to avoid unnecessary re-renders.
-    if (
-      prev.currentMs === pos.currentMs &&
-      prev.durationMs === pos.durationMs &&
-      prev.seekableStartMs === pos.seekableStartMs &&
-      prev.seekableEndMs === pos.seekableEndMs &&
-      prev.isLive === pos.isLive &&
-      prev.isAtLiveEdge === pos.isAtLiveEdge
-    ) {
-      return prev;
-    }
-
+    if (samePosition(prev, pos)) return prev;
     ref.current = pos;
     return ref.current;
   };

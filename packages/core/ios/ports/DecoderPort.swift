@@ -17,8 +17,7 @@ protocol DecoderPort: AnyObject {
     var callbacks: DecoderEventCallbacks { get set }
 
     /// The underlying AVPlayer instance, or nil if not yet created.
-    /// Used by VideoView to attach the rendering surface (AVPlayerLayer)
-    /// and by AviationEngineRegistry for cross-package access.
+    /// Used by VideoView to attach the rendering surface (AVPlayerLayer).
     var avPlayer: AVPlayer? { get }
 
     /// Maximum forward buffer duration in seconds. 0 = system default.

@@ -1,16 +1,44 @@
+import type { AviationStore } from '../store';
 import type { PlaybackEngine } from '../specs/PlaybackEngine.nitro';
+import type { AdsController } from '../specs/AdsController.nitro';
+import type { CastControllerLike } from '../modules/castWiring';
+import type { RemoteCommand, RemoteCommandEvent } from '../specs/types.nitro';
+
+export interface PluginPlayer {
+  readonly id: string;
+  readonly engine: PlaybackEngine;
+  readonly store: AviationStore;
+  /**
+   * Whether a plugin with the given name is installed on this player.
+   * During setup, reflects the plugins registered so far (in install order).
+   */
+  hasPlugin(name: string): boolean;
+  setAdsController(controller: AdsController): void;
+  clearAdsController(): void;
+  getAdsController(): AdsController | undefined;
+  setCastController(controller: CastControllerLike): void;
+  clearCastController(): void;
+  getCastController(): CastControllerLike | undefined;
+  overrideRemoteCommand(
+    command: RemoteCommand,
+    handler: (event: RemoteCommandEvent) => void
+  ): void;
+}
+
+export interface PluginContext {
+  readonly player: PluginPlayer;
+  readonly engine: PlaybackEngine;
+  readonly store: AviationStore;
+}
 
 /**
- * Plugin interface for `Aviation.setup({ plugins: [...] })`.
+ * Player-scoped plugin contract.
  *
- * Zero-config plugins export a bare object (`AudioPlugin`, `VideoPlugin`);
- * configured plugins export a factory (`CachePlugin({ ... })`).
- * Setup dedupes by `name` and warns on duplicates.
+ * Plugins receive the player they are attached to. They must not discover a
+ * global engine or mutate process-wide Aviation state.
  */
 export interface MediaPlugin {
   readonly name: string;
-  /** Called after the engine is created. Activate decoders, register adapters, wire callbacks. */
-  onSetup(engine: PlaybackEngine): void;
-  /** Called during `Aviation.teardown()`. Release plugin resources. */
-  onTeardown(): void;
+  setup(context: PluginContext): void | Promise<void>;
+  teardown(context: PluginContext): void | Promise<void>;
 }

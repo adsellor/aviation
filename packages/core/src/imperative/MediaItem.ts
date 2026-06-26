@@ -31,3 +31,17 @@ export const MediaItem = {
     return factory.fromUri(uri);
   },
 };
+
+/**
+ * Type guard distinguishing a Nitro MediaItem HybridObject from a plain
+ * {@link MediaItemConfig}. HybridObjects created by Nitro carry a `dispose()`
+ * method from the HybridObject base interface; plain config objects do not.
+ */
+export function isMediaItem(value: unknown): value is MediaItemHybrid {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'uri' in value &&
+    typeof (value as Record<string, unknown>).dispose === 'function'
+  );
+}

@@ -1,9 +1,11 @@
-import { useSyncExternalStore, useRef } from 'react';
-import { store } from '../store';
+import { useSyncExternalStore, useRef, useCallback } from 'react';
+import { useAviationPlayer } from '../AviationContext';
+import { subscribePlaybackChannels, playbackFlags } from './playbackSnapshot';
 import type { AviationError } from '../errors';
 import type { PlaybackState, ItemSource } from '../specs/types.nitro';
 import type { MediaItem } from '../specs/MediaItem.nitro';
 import type { MediaItemConfig } from '../specs/types.nitro';
+import type { AviationPlayer } from '../Aviation';
 
 /**
  * Scoped playback state for a specific media item.
@@ -46,16 +48,6 @@ const IDLE_SCOPED: ScopedPlaybackInfo = {
   error: undefined,
 };
 
-function subscribePlayback(cb: () => void): () => void {
-  const unsubs = [
-    store.subscribeState(cb),
-    store.subscribeCurrentItem(cb),
-    store.subscribeError(cb),
-    store.subscribePosition(cb),
-  ];
-  return () => unsubs.forEach((u) => u());
-}
-
 /**
  * Item identifier accepted by {@link usePlaybackFor}.
  *
@@ -67,13 +59,8 @@ function subscribePlayback(cb: () => void): () => void {
 export type PlaybackItemRef = MediaItem | MediaItemConfig | { uri: string };
 
 /**
- * Scoped variant of {@link usePlayback} that only reflects engine state when
+ * Scoped variant of {@link usePlayback} that only reflects player state when
  * the given item is the currently active one.
- *
- * Solves the "singleton engine, no content ownership" problem: when both an
- * audio player and a video player subscribe to the same engine, each sees
- * the other's playback state changes. `usePlaybackFor` filters those out —
- * your audio UI won't react to a video starting, and vice versa.
  *
  * @param item - The media item to scope to. Accepts a `MediaItem`
  *   HybridObject, a `MediaItemConfig`, or any object with a `uri` field.
@@ -100,13 +87,22 @@ export type PlaybackItemRef = MediaItem | MediaItemConfig | { uri: string };
  * not preserving JS-side reference identity for HybridObjects.
  */
 export function usePlaybackFor(
-  item: PlaybackItemRef | undefined
+  item: PlaybackItemRef | undefined,
+  playerArg?: AviationPlayer
 ): ScopedPlaybackInfo {
+  const player = useAviationPlayer(playerArg);
+  const store = player.store;
   const ref = useRef<ScopedPlaybackInfo>(IDLE_SCOPED);
+
+  const subscribePlayback = useCallback(
+    (cb: () => void) => subscribePlaybackChannels(store, cb),
+    [store]
+  );
 
   const getSnapshot = () => {
     const currentItem = store.currentItem;
-    const itemUri = item !== undefined ? (item as { uri?: string }).uri : undefined;
+    const itemUri =
+      item !== undefined ? (item as { uri?: string }).uri : undefined;
     const currentUri = currentItem !== undefined ? currentItem.uri : undefined;
     const isOwner =
       item !== undefined &&
@@ -141,14 +137,7 @@ export function usePlaybackFor(
     ref.current = {
       isOwner: true,
       state,
-      isPlaying: state === 'playing',
-      isPaused: state === 'paused',
-      isLoaded:
-        state === 'ready' ||
-        state === 'playing' ||
-        state === 'paused' ||
-        state === 'buffering',
-      isBuffering: state === 'buffering',
+      ...playbackFlags(state),
       isLive,
       currentItemSource: source,
       error,

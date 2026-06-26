@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.util.Log
 import androidx.annotation.Keep
+import androidx.annotation.RequiresApi
 import com.facebook.proguard.annotations.DoNotStrip
 import com.margelo.nitro.aviation.AudioSessionCategory
 import com.margelo.nitro.aviation.AudioSessionConfig
@@ -20,7 +21,7 @@ private const val TAG = "Aviation.AudioSession"
 /**
  * HybridAudioSession — Android audio environment manager.
  *
- * Wraps AudioManager + AudioFocusRequest for audio focus management.
+ * Wraps AudioManager audio-focus APIs.
  * Maps iOS AudioSession concepts to Android equivalents:
  *   - AudioSessionCategory -> AudioAttributes (usage + content type)
  *   - activate/deactivate -> requestAudioFocus / abandonAudioFocus
@@ -32,7 +33,9 @@ private const val TAG = "Aviation.AudioSession"
 class HybridAudioSession(private val context: Context) : HybridAudioSessionSpec() {
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    private var focusRequest: AudioFocusRequest? = null
+    private var focusRequest: Any? = null
+    private var focusGain: Int = AudioManager.AUDIOFOCUS_GAIN
+    private var platformAudioAttributes: AudioAttributes = defaultPlatformAudioAttributes()
 
     private var interruptionCallback: ((Boolean, Boolean) -> Unit)? = null
     private var routeChangeCallback: ((RouteChangeReason, String) -> Unit)? = null
@@ -80,6 +83,7 @@ class HybridAudioSession(private val context: Context) : HybridAudioSessionSpec(
                 .setUsage(usage)
                 .setContentType(contentType)
                 .build()
+            platformAudioAttributes = attrs
 
             // Also build Media3 AudioAttributes for ExoPlayer.
             audioAttributes = androidx.media3.common.AudioAttributes.Builder()
@@ -87,7 +91,7 @@ class HybridAudioSession(private val context: Context) : HybridAudioSessionSpec(
                 .setContentType(contentType)
                 .build()
 
-            val focusGain = if (config.duckOthers == true) {
+            focusGain = if (config.duckOthers == true) {
                 AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
             } else if (config.mixWithOthers == true) {
                 AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
@@ -95,10 +99,11 @@ class HybridAudioSession(private val context: Context) : HybridAudioSessionSpec(
                 AudioManager.AUDIOFOCUS_GAIN
             }
 
-            focusRequest = AudioFocusRequest.Builder(focusGain)
-                .setAudioAttributes(attrs)
-                .setOnAudioFocusChangeListener(focusChangeListener)
-                .build()
+            focusRequest = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                buildFocusRequest(focusGain, attrs)
+            } else {
+                null
+            }
 
             promise.resolve(Unit)
         } catch (e: Exception) {
@@ -110,20 +115,20 @@ class HybridAudioSession(private val context: Context) : HybridAudioSessionSpec(
     override fun activate(): Promise<Unit> {
         val promise = Promise<Unit>()
         try {
-            val request = focusRequest
-            if (request == null) {
-                // Create a default focus request if configure() wasn't called.
-                val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-                focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                    .setAudioAttributes(attrs)
-                    .setOnAudioFocusChangeListener(focusChangeListener)
-                    .build()
+            val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val request = (focusRequest as? AudioFocusRequest)
+                    ?: buildFocusRequest(focusGain, platformAudioAttributes).also {
+                        focusRequest = it
+                    }
+                audioManager.requestAudioFocus(request)
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.requestAudioFocus(
+                    focusChangeListener,
+                    AudioManager.STREAM_MUSIC,
+                    focusGain
+                )
             }
-
-            val result = audioManager.requestAudioFocus(focusRequest!!)
             isActive = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             if (isActive) {
                 promise.resolve(Unit)
@@ -143,7 +148,12 @@ class HybridAudioSession(private val context: Context) : HybridAudioSessionSpec(
             // framework doesn't dispatch a final route-change event against a
             // session we're actively tearing down.
             unregisterAudioDeviceCallback()
-            focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                (focusRequest as? AudioFocusRequest)?.let { audioManager.abandonAudioFocusRequest(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.abandonAudioFocus(focusChangeListener)
+            }
             isActive = false
             promise.resolve(Unit)
         } catch (e: Exception) {
@@ -192,6 +202,20 @@ class HybridAudioSession(private val context: Context) : HybridAudioSessionSpec(
     }
 
     // --- Enum mapping ---
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun buildFocusRequest(
+        focusGain: Int,
+        attrs: AudioAttributes
+    ): AudioFocusRequest = AudioFocusRequest.Builder(focusGain)
+        .setAudioAttributes(attrs)
+        .setOnAudioFocusChangeListener(focusChangeListener)
+        .build()
+
+    private fun defaultPlatformAudioAttributes(): AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
 
     private fun mapCategoryToUsage(category: AudioSessionCategory): Int = when (category) {
         AudioSessionCategory.AMBIENT -> AudioAttributes.USAGE_MEDIA

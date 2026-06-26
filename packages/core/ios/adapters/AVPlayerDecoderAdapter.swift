@@ -1,6 +1,6 @@
 import AVFoundation
-import Foundation
 import Combine
+import Foundation
 import NitroModules
 
 // MARK: - DecoderState (mirrors C++ aviation::DecoderState)
@@ -14,6 +14,12 @@ enum DecoderState: Int {
     case buffering = 3
     case ended = 4
     case error = 5
+    /// Transport observed paused/playing at the platform level. Covers
+    /// external actors (PiP controls, fullscreen transport, notifications,
+    /// interruptions); command-driven changes also report these — the
+    /// state machine transitions are idempotent.
+    case paused = 6
+    case playing = 7
 }
 
 // MARK: - DecoderEventCallback
@@ -78,8 +84,8 @@ class AVPlayerDecoderAdapter: NSObject, DecoderPort {
 
     // MARK: - AVPlayer
 
-    /// Created eagerly so that external references (e.g., AviationEngineRegistry,
-    /// VideoView AVPlayerLayer) can hold a non-nil reference from engine creation.
+    /// Created eagerly so VideoView can hold a non-nil AVPlayer reference
+    /// from engine creation.
     /// Items are loaded later via replaceCurrentItem(with:).
     private(set) var avPlayer: AVPlayer? = AVPlayer()
     private var avPlayerItem: AVPlayerItem?
@@ -97,7 +103,7 @@ class AVPlayerDecoderAdapter: NSObject, DecoderPort {
     private var timeObserver: Any?
 
     // MARK: - Async position streaming (replaces timer)
-    
+
     private var positionStreamTask: Task<Void, Never>?
     private var positionPublisher: AnyPublisher<Double, Never>?
     private var lastReportedPosition: Double = -1
@@ -396,7 +402,7 @@ class AVPlayerDecoderAdapter: NSObject, DecoderPort {
                 let label = option.displayName
 
                 // Get channel count from the associated AVAssetTrack's format descriptions
-                var channelCount: Int = 0
+                var channelCount = 0
                 if let asset = avPlayerItem?.asset {
                     let audioAssetTracks = asset.tracks(withMediaType: .audio)
                     if idx < audioAssetTracks.count {
@@ -445,18 +451,29 @@ class AVPlayerDecoderAdapter: NSObject, DecoderPort {
     }
 
     /// Translate AVPlayer.timeControlStatus into DecoderState events.
+    ///
+    /// timeControlStatus is the ground truth for the transport regardless of
+    /// who changed it — the coordinator's own commands, PiP controls, the
+    /// AVPlayerViewController fullscreen transport, Now Playing remote
+    /// commands, or an audio interruption. Both directions are reported and
+    /// the C state machine treats already-known transitions as no-ops, so
+    /// command-driven changes don't loop.
     private func handleTimeControlStatusChange(_ newStatus: AVPlayer.TimeControlStatus) {
         switch newStatus {
         case .playing:
-            // The decoder is actively playing — report READY (decoder is providing frames).
-            // The C++ state machine handles the PLAYING state transition.
-            callbacks.onStateChanged?(.ready)
+            callbacks.onStateChanged?(.playing)
 
         case .paused:
-            // AVPlayer paused. The C++ state machine already knows about pauses
-            // because it issued the DECODER_PAUSE command. We don't report a
-            // state change here — the pause is command-driven, not event-driven.
-            break
+            // Suppress the initial paused status before any item is loaded.
+            guard let player = avPlayer, let item = player.currentItem else { break }
+            // Suppress the transient paused blip at natural end-of-item.
+            // timeControlStatus flips to .paused just before
+            // .AVPlayerItemDidPlayToEndTime delivers .ended; forwarding it
+            // would fire "on paused" consumers at 100%. When the item has
+            // effectively reached its end, drop the paused and let the
+            // end-of-item notification report .ended.
+            if isItemAtEnd(item) { break }
+            callbacks.onStateChanged?(.paused)
 
         case .waitingToPlayAtSpecifiedRate:
             // The decoder is buffering — report BUFFERING.
@@ -465,6 +482,20 @@ class AVPlayerDecoderAdapter: NSObject, DecoderPort {
         @unknown default:
             break
         }
+    }
+
+    /// True when the item has effectively played to its end — used to
+    /// distinguish the natural end-of-item pause from a user/transport pause.
+    /// Live/indefinite-duration items never report at-end here.
+    private func isItemAtEnd(_ item: AVPlayerItem) -> Bool {
+        let duration = item.duration
+        guard duration.isValid, !duration.isIndefinite, duration.seconds.isFinite,
+              duration.seconds > 0 else { return false }
+        let current = item.currentTime()
+        guard current.isValid else { return false }
+        // AVPlayer settles a hair short of exact duration at natural end.
+        let epsilon = 0.25
+        return current.seconds >= duration.seconds - epsilon
     }
 
     private func observeItemStatus(_ item: AVPlayerItem) {
@@ -537,7 +568,7 @@ class AVPlayerDecoderAdapter: NSObject, DecoderPort {
     private func setupTimeObserver() {
         guard let player = avPlayer else { return }
         removeTimeObserver()
-        
+
         // Create async stream for position updates
         positionStreamTask = Task { [weak self] in
             guard let self else { return }
@@ -576,7 +607,7 @@ class AVPlayerDecoderAdapter: NSObject, DecoderPort {
                 let allPublishers = Publishers.Merge(combinedPublisher, playbackTimer)
                     .removeDuplicates { (old: Double, new: Double) in
                         // Skip if position hasn't changed significantly
-                        Swift.abs(old - new) < 50  // 50ms threshold
+                        Swift.abs(old - new) < 50 // 50ms threshold
                     }
 
                 // Subscribe and yield to stream
@@ -589,10 +620,10 @@ class AVPlayerDecoderAdapter: NSObject, DecoderPort {
                     cancellable.cancel()
                 }
             }
-            
+
             // Consume the stream with smart throttling
             for await position in positionStream {
-                await self.handlePositionUpdate(position)
+                await handlePositionUpdate(position)
             }
         }
     }
@@ -600,47 +631,48 @@ class AVPlayerDecoderAdapter: NSObject, DecoderPort {
     private func getCurrentPosition() -> Double {
         guard let player = avPlayer else { return 0 }
         let time = player.currentTime()
-        guard time.isValid && time.isNumeric else { return 0 }
+        guard time.isValid, time.isNumeric else { return 0 }
         return CMTimeGetSeconds(time) * 1000.0
     }
 
     @MainActor
     private func handlePositionUpdate(_ posMs: Double) async {
         guard posMs.isFinite else { return }
-        
+
         // Smart throttling based on activity
         let now = CACurrentMediaTime()
         let player = avPlayer
         let rate = player?.rate ?? 0
-        
+
         // Determine if we're scrubbing
         isScrubbing = Swift.abs(rate) > 1.1 || player?.timeControlStatus == .waitingToPlayAtSpecifiedRate
 
         // Adaptive throttling
-        let minInterval = isScrubbing ? 0.05 : 0.5  // 50ms scrubbing, 500ms normal
+        let minInterval = isScrubbing ? 0.05 : 0.5 // 50ms scrubbing, 500ms normal
         let positionDelta = Swift.abs(posMs - lastReportedPosition)
         let timeSinceLastUpdate = now - lastPositionUpdateTime
-        
+
         // Skip if too soon and position hasn't jumped
-        if timeSinceLastUpdate < minInterval && positionDelta < 100 {
+        if timeSinceLastUpdate < minInterval, positionDelta < 100 {
             return
         }
-        
+
         lastReportedPosition = posMs
         lastPositionUpdateTime = now
-        
+
         // Gather metadata
         let durMs = durationMs
         let seekStart = seekableStartMs
         let seekEnd = seekableEndMs
         let isLive = isLiveStream
-        
+
         // Push update
         callbacks.onTimeUpdate?(posMs, durMs, seekStart, seekEnd, isLive)
-        
+
         // Check bitrate changes
         if let accessLog = avPlayerItem?.accessLog(),
-           let lastEvent = accessLog.events.last {
+           let lastEvent = accessLog.events.last
+        {
             let bitrate = Int64(lastEvent.observedBitrate)
             if bitrate > 0, bitrate != lastReportedBitrate {
                 lastReportedBitrate = bitrate
@@ -653,12 +685,12 @@ class AVPlayerDecoderAdapter: NSObject, DecoderPort {
         // Cancel async stream task
         positionStreamTask?.cancel()
         positionStreamTask = nil
-        
+
         // Reset state
         lastReportedPosition = -1
         lastPositionUpdateTime = 0
         isScrubbing = false
-        
+
         // Remove old timer observer if it exists (for cleanup of old code)
         if let observer = timeObserver {
             avPlayer?.removeTimeObserver(observer)

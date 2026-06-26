@@ -1,33 +1,33 @@
 # react-native-aviation
 
-Unified React Native audio/video media library. A pluggable media engine that replaces both `react-native-video` and `react-native-track-player` — compose only the capabilities you need.
+Unified React Native audio/video playback built around explicit player instances.
+
+Aviation has no global playback singleton. You create an `Aviation` instance, create one or more players from it, and pass those players to views, hooks, and plugins. Each player owns its playback engine, store, plugin wiring, ads/cast controllers, and native callback lifecycle.
 
 ## Packages
 
 | Package | Purpose |
 |---------|---------|
-| `@react-native-aviation/core` | Engine, hooks, AudioSession, plugin system |
-| `@react-native-aviation/video` | `VideoView`, `AirPlayButton`, video types |
-| `@react-native-aviation/audio` | Thin facade — re-exports core for audio-only apps |
-| `@react-native-aviation/cast` | Chromecast plugin |
-| `@react-native-aviation/ima-ads` | Google IMA ads plugin |
+| `@react-native-aviation/core` | `Aviation`, players, hooks, audio session, plugins |
+| `@react-native-aviation/video` | `VideoView`, `AirPlayButton`, video plugin |
+| `@react-native-aviation/cast` | Chromecast controller and plugin |
+| `@react-native-aviation/ima-ads` | Google IMA ads controller and plugin |
 
 ## Installation
 
 ```sh
-# Video app
-yarn add @react-native-aviation/core @react-native-aviation/video react-native-nitro-modules
-
-# Audio-only app
-yarn add @react-native-aviation/audio react-native-nitro-modules
-
-# Both + ads
-yarn add @react-native-aviation/core @react-native-aviation/video @react-native-aviation/ima-ads react-native-nitro-modules
+yarn add @react-native-aviation/core react-native-nitro-modules
+yarn add @react-native-aviation/video
 ```
 
-[`react-native-nitro-modules`](https://nitro.margelo.com/) is a required peer dependency.
+Optional packages:
 
-For iOS, install pods:
+```sh
+yarn add @react-native-aviation/cast
+yarn add @react-native-aviation/ima-ads
+```
+
+For iOS:
 
 ```sh
 cd ios && pod install
@@ -35,206 +35,325 @@ cd ios && pod install
 
 ## Quick Start
 
-### Bootstrapping
+```tsx
+import {
+  createAviation,
+  AviationProvider,
+  AudioPlugin,
+  usePlayerActions,
+} from '@react-native-aviation/core';
+import { VideoPlugin, VideoView } from '@react-native-aviation/video';
 
-Setup is global and one-time. Call `Aviation.setup()` once at module load (your entry `index.js`) — *not* inside a component effect. Hooks return safe idle state until setup resolves and update reactively afterwards, so consumer components don't gate on readiness.
+const aviation = createAviation();
 
-```js
-// index.js
-import { AppRegistry } from 'react-native';
-import { Aviation } from '@react-native-aviation/core';
-import { AudioPlugin } from '@react-native-aviation/audio';
-import App from './src/App';
-import { name as appName } from './app.json';
-
-Aviation.setup({
-  plugins: [AudioPlugin],
+const player = await aviation.createPlayer({
+  id: 'main',
   audio: { category: 'playback' },
-  queue: {
-    items: [
-      { uri: 'https://example.com/track-1.mp3', mediaType: 'audioOnDemand', title: 'One' },
-      { uri: 'https://example.com/track-2.mp3', mediaType: 'audioOnDemand', title: 'Two' },
-    ],
-    startIndex: 0,
-    // autoPlay defaults to false — Aviation never grabs audio focus at boot
-    // unless you explicitly ask for it.
-  },
-}).catch((e) => console.error('[Aviation] setup failed:', e));
+  plugins: [AudioPlugin, VideoPlugin],
+});
 
-AppRegistry.registerComponent(appName, () => App);
-```
+function App() {
+  return (
+    <AviationProvider player={player}>
+      <PlayerScreen />
+    </AviationProvider>
+  );
+}
 
-### Audio Playback
+function PlayerScreen() {
+  const actions = usePlayerActions();
 
-```ts
-import { usePlayerActions } from '@react-native-aviation/core';
-
-function PlayButton() {
-  const { play } = usePlayerActions();
-  return <Button title="Play" onPress={() => play()} />;
+  return (
+    <>
+      <VideoView
+        source={{
+          uri: 'https://example.com/video.m3u8',
+          mediaType: 'videoOnDemand',
+        }}
+        style={{ width: '100%', aspectRatio: 16 / 9 }}
+      />
+      <Button title="Play" onPress={() => actions.play()} />
+    </>
+  );
 }
 ```
 
-### Video Playback
+You can also avoid React context and pass the player explicitly:
 
 ```tsx
-import { VideoView } from '@react-native-aviation/video';
-
-<VideoView
-  source={{ uri: 'https://example.com/video.m3u8', mediaType: 'videoOnDemand' }}
-  style={{ width: '100%', aspectRatio: 16 / 9 }}
-/>;
+<VideoView player={player} source={source} />
 ```
 
-`VideoView` resolves the engine from the singleton configured in your `index.js`. The `source` prop triggers loading automatically (`autoPlay` defaults to `true`). Make sure `VideoPlugin` is in your `Aviation.setup({ plugins: [...] })` list.
-
-### Queue at Runtime
-
-`Aviation.setQueue` accepts the same shape as the setup option, so swapping the queue later doesn't require touching the engine directly:
+Hooks support both forms:
 
 ```ts
-import { Aviation } from '@react-native-aviation/core';
+const playback = usePlayback();        // nearest AviationProvider
+const playback = usePlayback(player);  // explicit player
 
-await Aviation.setQueue({
-  items: nextEpisodes,                  // MediaItemConfig[]
+const actions = usePlayerActions();
+const actions = usePlayerActions(player);
+```
+
+## Example App
+
+The repository includes a runnable Spotify-style React Native example in `example/`. It ships with Android and iOS native shells and exercises mixed audio/video playback, queue controls, video presentation, audio session behavior, Cast, AirPlay, IMA ads, cache, preload, buffering, remote commands, now playing metadata, and playback metrics.
+
+See [example/README.md](example/README.md) for install, run, and native validation commands.
+
+## Core Model
+
+```text
+Aviation
+  -> creates AviationPlayer instances
+  -> owns process-wide policy such as audio focus
+  -> disposes all live players
+
+AviationPlayer
+  -> owns one PlaybackEngine
+  -> owns one AudioSession
+  -> owns one reactive store
+  -> owns plugins, ads, cast, cache, preload, remote commands
+```
+
+Audio focus is coordinated by the `Aviation` instance. The internal audio focus handle is not part of the public API.
+
+## Creating Aviation
+
+```ts
+const aviation = createAviation({
+  audioFocusPolicy: 'exclusive',
+  logLevel: 'none',
+});
+```
+
+Options:
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `audioFocusPolicy` | `'exclusive'` | `'exclusive'` deactivates the previous active player when another player requests audio focus. `'mixWithOthers'` allows multiple active sessions. |
+| `logLevel` | `'none'` | One of `'none'`, `'info'`, `'debug'`, or `'verbose'`. |
+| `logger` | console logger | Custom logger implementation used when `logLevel` is not `'none'`. |
+
+## Creating Players
+
+```ts
+const player = await aviation.createPlayer({
+  id: 'main',
+  plugins: [AudioPlugin, VideoPlugin],
+  audio: { category: 'playback' },
+  deferActivation: true,
+  autoDeactivateOnQueueEnd: true,
+});
+```
+
+Player options:
+
+| Option | Description |
+|--------|-------------|
+| `id` | Optional stable id. Generated when omitted. Duplicate live ids are rejected. |
+| `plugins` | Player-scoped plugins to set up. |
+| `audio` | Native audio session configuration. |
+| `deferActivation` | Defaults to `true`; waits to activate audio until playback starts. |
+| `enabledCommands` | Remote commands enabled for lock screen / media notification. |
+| `compactCommands` | Android compact notification commands. |
+| `skipIntervalMs` | Skip-forward/backward interval. Defaults to `15000`. |
+| `autoDeactivateOnQueueEnd` | Defaults to `true`; releases audio focus when the queue ends. |
+| `queue` | Initial queue applied during player setup. |
+
+Dispose one player or the whole `Aviation` instance:
+
+```ts
+await aviation.disposePlayer('main');
+await aviation.dispose();
+```
+
+## Queue
+
+Set the initial queue during player creation:
+
+```ts
+const player = await aviation.createPlayer({
+  plugins: [AudioPlugin],
+  queue: {
+    items: [
+      {
+        uri: 'https://example.com/track.mp3',
+        mediaType: 'audioOnDemand',
+        title: 'Track',
+      },
+    ],
+    startIndex: 0,
+    autoPlay: false,
+  },
+});
+```
+
+Replace it later through the player:
+
+```ts
+await player.setQueue({
+  items: nextItems,
   startIndex: 0,
   autoPlay: true,
 });
 ```
 
-For mid-session navigation, use the imperative hook actions:
+Queue options:
+
+- `autoPlay: true` starts playback at `startIndex`, or at the first item when `startIndex` is omitted.
+- `autoPlay: false` (default) with a `startIndex` positions the queue at that item without starting playback; the item loads and settles in `ready`.
+- With neither option, the queue contents are replaced and nothing is loaded.
+
+## Hooks
+
+| Hook | Description |
+|------|-------------|
+| `usePlayer()` | Combined player state, position, engine, and actions |
+| `usePlayerActions()` | Imperative actions: load, play, pause, stop, seek, skip |
+| `usePlayback()` | Playback state, current item, item source, error |
+| `usePlaybackFor(item)` | Playback state scoped to one item |
+| `useMediaPosition()` | Position, duration, progress, live-edge data |
+| `useQueueState()` | Queue items, index, revision |
+| `useAdState()` | Ad break info, current ad, ad playback state |
+| `useCastState()` | Cast session state and device |
+| `useAviationReady()` | Readiness for the resolved player |
+
+## Player API
 
 ```ts
-const { skipToNext, skipToPrevious, skipToIndex } = usePlayerActions();
-await skipToNext();
-await skipToIndex(3);
+export interface Aviation {
+  createPlayer(options?: CreatePlayerOptions): Promise<AviationPlayer>;
+  getPlayer(id: string): AviationPlayer | undefined;
+  disposePlayer(id: string): Promise<void>;
+  dispose(): Promise<void>;
+}
+
+export interface AviationPlayer {
+  readonly id: string;
+  readonly engine: PlaybackEngineInstance;
+  readonly session: AudioSessionInstance;
+  readonly store: AviationStore;
+  readonly state: PlayerLifecycleState;
+
+  onReady(): Promise<void>;
+  hasPlugin(name: string): boolean;
+  setQueue(options: SetQueueOptions): Promise<void>;
+  activateSession(): Promise<void>;
+  deactivateSession(): Promise<void>;
+  dispose(): Promise<void>;
+
+  clearCache(): Promise<void>;
+  getCacheSize(): number;
+  isCached(uri: string): boolean;
+  setCacheEnabled(enabled: boolean): void;
+  preload(items: MediaItemInstance[]): void;
+  setPreloadEnabled(enabled: boolean): void;
+  setBufferConfig(config: BufferConfig): void;
+}
 ```
 
-## Features
+Ads, cast, and remote-command APIs are also player-scoped. Advanced native access remains available through `player.engine`.
 
-| Feature                                     | Platform     |
-| ------------------------------------------- | ------------ |
-| Audio playback (HLS, DASH, MP3, MP4, etc.)  | iOS, Android |
-| Video playback with `VideoView`             | iOS, Android |
-| Queue management (shuffle, repeat)          | iOS, Android |
-| Lock screen / notification controls         | iOS, Android |
-| DRM (FairPlay)                              | iOS          |
-| DRM (Widevine)                              | Android      |
-| Disk caching with LRU eviction              | iOS, Android |
-| Preloading (cache pre-download + warm pool) | iOS, Android |
-| IMA ads (via `@react-native-aviation/ima-ads`) | iOS, Android |
-| Chromecast (via `@react-native-aviation/cast`) | iOS, Android |
-| Buffer configuration                        | iOS, Android |
-| Picture-in-Picture                          | iOS, Android |
-| Live streaming                              | iOS, Android |
+## Plugins
 
-## API Overview
+Plugins are scoped to the player that installs them:
 
-### Hooks (from `@react-native-aviation/core`)
+```ts
+export interface MediaPlugin {
+  readonly name: string;
+  setup(context: PluginContext): void | Promise<void>;
+  teardown(context: PluginContext): void | Promise<void>;
+}
 
-| Hook                 | Description                                     |
-| -------------------- | ----------------------------------------------- |
-| `usePlayer()`        | Combined state + actions                        |
-| `usePlayerActions()` | Imperative actions (load, play, pause, seek…)   |
-| `usePlayback()`      | Playback state, current item, error             |
-| `usePlaybackFor(item)` | Scoped playback state for a specific item     |
-| `useMediaPosition()` | Current position, duration, progress, live edge |
-| `useQueueState()`    | Queue index, current item source                |
-| `useAdState()`       | Ad break info, current ad, `isPlayingAd`        |
-| `useCastState()`     | Cast session, available devices                 |
+export interface PluginContext {
+  readonly player: PluginPlayer;
+  readonly engine: PlaybackEngineInstance;
+  readonly store: AviationStore;
+}
+```
 
-### Aviation Singleton
+Core plugins:
 
-| Method                                    | Description                                              |
-| ----------------------------------------- | -------------------------------------------------------- |
-| `setup(options?)`                         | Initialize audio/video system. Call once at app startup. |
-| `teardown()`                              | Tear down the engine and plugins.                        |
-| `onReady()`                               | Resolves once `setup()` is complete.                     |
-| `setQueue({ items, startIndex?, autoPlay? })` | Replace the playback queue. Same shape as `setup({ queue })`. |
-| `getEngine()`                             | Get the `PlaybackEngine` instance                        |
-| `tryGetEngine()`                          | Get the engine, or `undefined` before setup / after teardown — atomic, no throw |
-| `getSession()`                            | Get the `AudioSession` instance                          |
-| `activateSession()` / `deactivateSession()` | Manual audio focus control                             |
-| `overrideRemoteCommand(command, handler)` | Override a lock screen command with custom JS handler    |
-| `clearRemoteCommandOverride(command)`     | Restore native default for a command                     |
-| `onRemoteCommand(command, callback)`      | Subscribe to remote command events (returns unsubscribe) |
-| `clearCache()`                            | Clear the entire disk cache                              |
-| `getCacheSize()`                          | Get current cache size in bytes                          |
-| `isCached(uri)`                           | Check if a URI is cached                                 |
-| `setCacheEnabled(enabled)`                | Enable/disable caching at runtime                        |
-| `onCacheEvent(callback)`                  | Subscribe to cache hit/miss events                       |
-| `onPlaybackMetric(callback)`              | Subscribe to playback metric events                      |
-| `preload(items)`                          | Preload items (cache pre-download + warm pool)           |
-| `setPreloadConfig(config)`                | Update preload config at runtime                         |
-| `setPreloadEnabled(enabled)`              | Enable/disable preloading                                |
-| `setBufferConfig(config)`                 | Update buffer config at runtime                          |
-| `setAdsController(controller)`            | Register an ads controller                               |
-| `getAdsController()`                      | Get the registered ads controller                        |
-| `setCastController(controller)`           | Register a cast controller                               |
-| `getCastController()`                     | Get the registered cast controller                       |
+| Plugin | Package | Purpose |
+|--------|---------|---------|
+| `AudioPlugin` | `@react-native-aviation/core` | Headless audio playback (no rendering surface) |
+| `VideoPlugin` | `@react-native-aviation/video` | Declares the player video-capable; `VideoView` warns in dev without it |
+| `CachePlugin(config)` | `@react-native-aviation/core` | Disk cache |
+| `PreloadPlugin(config)` | `@react-native-aviation/core` | Preload/warm pool |
+| `BufferPlugin(config)` | `@react-native-aviation/core` | Buffer tuning |
+| `CastPlugin(config)` | `@react-native-aviation/cast` | Chromecast |
+| `IMAdsPlugin(config)` | `@react-native-aviation/ima-ads` | Google IMA ads |
 
-### Engine Methods
+## Video
 
-Available via `Aviation.getEngine()`:
+```tsx
+<VideoView
+  player={player}
+  source={{
+    uri: 'https://example.com/video.m3u8',
+    mediaType: 'videoOnDemand',
+  }}
+  autoPlay
+  resizeMode="contain"
+  pipEnabled
+/>
+```
 
-| Method               | Description                           |
-| -------------------- | ------------------------------------- |
-| `loadAndPlay(item)`  | Load a `MediaItem` and start playback |
-| `play()`             | Resume playback                       |
-| `pause()`            | Pause playback                        |
-| `stop()`             | Stop playback                         |
-| `seekTo(positionMs)` | Seek to position in milliseconds      |
-| `setQueue(items)`    | Set the playback queue                |
-| `skipToNext()`       | Skip to next item in queue            |
-| `skipToPrevious()`   | Skip to previous item in queue        |
-| `skipToIndex(index)` | Skip to specific queue index          |
-| `setRepeatMode(mode)` | `'off' \| 'one' \| 'all'`            |
-| `setNowPlayingInfo(info)` | Update lock screen metadata      |
+If `player` is omitted, `VideoView` uses the nearest `AviationProvider`. Unmounting a `VideoView` detaches the surface; it does not dispose the player.
 
-### Components (from `@react-native-aviation/video`)
+## Cast
 
-**`VideoView`** — Native video surface.
+```ts
+import { CastPlugin } from '@react-native-aviation/cast';
 
-| Prop          | Type                      | Description                                      |
-| ------------- | ------------------------- | ------------------------------------------------ |
-| `source`      | `VideoSource`             | Media to load. Auto-plays unless `autoPlay={false}`. |
-| `autoPlay`    | `boolean`                 | Default `true`.                                  |
-| `engine`      | `PlaybackEngineInstance`  | Optional. Defaults to the singleton engine.      |
-| `resizeMode`  | `ResizeMode`              | `'contain'`, `'cover'`, `'fill'`, etc.           |
-| `pipEnabled`  | `boolean`                 | Enable Picture-in-Picture                        |
-| `onPipStart`  | `() => void`              | Called when PiP starts                           |
-| `onPipStop`   | `() => void`              | Called when PiP stops                            |
-| `onFullscreenEnter` / `onFullscreenExit` | `() => void` | Fullscreen lifecycle callbacks       |
-| `surfaceType` | `SurfaceType`             | Android only: `'surfaceView'` or `'textureView'` |
-| `selectedVideoTrack` / `selectedSubtitleTrack` / `selectedAudioTrack` | — | Track selection |
-| `adTagUrl`    | `string`                  | VAST/VMAP ad tag (requires IMA plugin)           |
-| `fullscreenControls` | `React.ReactNode`  | Overlay rendered during `enterFullscreen()`      |
-| `videoRef`    | `RefObject<VideoViewRef>` | Ref for imperative control (PiP, fullscreen)     |
+const player = await aviation.createPlayer({
+  plugins: [
+    AudioPlugin,
+    VideoPlugin,
+    CastPlugin({ appId: 'YOUR_CAST_APP_ID' }),
+  ],
+});
+```
 
-Accepts all standard `ViewProps`.
+## IMA Ads
 
-### Plugins
+```ts
+import { IMAdsPlugin } from '@react-native-aviation/ima-ads';
 
-Compose capabilities via `Aviation.setup({ plugins: [...] })`:
+const player = await aviation.createPlayer({
+  plugins: [
+    AudioPlugin,
+    VideoPlugin,
+    IMAdsPlugin({
+      adTagUrl: 'https://example.com/vast.xml',
+    }),
+  ],
+});
+```
 
-| Plugin                           | From                                   | Description                                 |
-| -------------------------------- | -------------------------------------- | ------------------------------------------- |
-| `AudioPlugin`                    | `@react-native-aviation/audio`         | Audio decoder pipeline                      |
-| `VideoPlugin`                    | `@react-native-aviation/video`         | Video decoder pipeline                      |
-| `CachePlugin(config)`            | `@react-native-aviation/core`          | Disk cache with LRU eviction                |
-| `PreloadPlugin(config)`          | `@react-native-aviation/core`          | Warm-pool preloading                        |
-| `BufferPlugin(config)`           | `@react-native-aviation/core`          | Tune min/max buffer durations               |
+For pre-roll on a video surface:
 
-See [MIGRATING.md](./MIGRATING.md) for migration guides from `react-native-video` and `react-native-track-player`.
+```tsx
+<VideoView player={player} source={source} adTagUrl="https://example.com/vast.xml" />
+```
+
+## Design Notes
+
+- No global `Aviation.setup()`.
+- No implicit default player.
+- No module-level playback store.
+- Hooks, views, plugins, ads, and cast receive or resolve a specific player.
+- Native callbacks are scoped to the owning player and ignored after disposal.
+- Process-wide audio focus is coordinated by the `Aviation` instance, while playback state remains player-owned.
 
 ## Platform Requirements
 
-| Requirement   | Version               |
-| ------------- | --------------------- |
-| iOS           | 16.0+                 |
-| Android       | API 24+ (Android 7.0) |
-| React Native  | >= 0.76.0             |
-| Nitro Modules | ^0.33.9               |
+| Requirement | Version |
+|-------------|---------|
+| iOS | 16.0+ |
+| Android | API 24+ |
+| React Native | >= 0.76.0 |
+| Nitro Modules | ^0.33.9 |
 
 ## License
 

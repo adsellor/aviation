@@ -1,12 +1,13 @@
-import { useSyncExternalStore, useRef } from 'react';
-import { store } from '../store';
+import { useSyncExternalStore, useRef, useCallback } from 'react';
+import { useAviationPlayer } from '../AviationContext';
+import { subscribePlaybackChannels, playbackFlags } from './playbackSnapshot';
+import type { AviationPlayer } from '../Aviation';
 import type { AviationError } from '../errors';
 import type { PlaybackState, ItemSource } from '../specs/types.nitro';
 import type { MediaItem } from '../specs/MediaItem.nitro';
 
 /**
- * Snapshot of the current playback state, derived from the
- * singleton PlaybackEngine via the internal store.
+ * Snapshot of the current playback state for an AviationPlayer.
  */
 export interface PlaybackInfo {
   /** Current playback state (idle, loading, ready, playing, paused, buffering, stopped, error). */
@@ -60,24 +61,14 @@ const IDLE_INFO: PlaybackInfo = {
 // `store.mediaPosition.isLive`. Without the position subscription, an
 // on-demand → live transition wouldn't trigger a re-evaluation until the
 // next state/item/error change.
-function subscribePlayback(cb: () => void): () => void {
-  const unsubs = [
-    store.subscribeState(cb),
-    store.subscribeCurrentItem(cb),
-    store.subscribeError(cb),
-    store.subscribePosition(cb),
-  ];
-  return () => unsubs.forEach((u) => u());
-}
-
 /**
- * React hook that subscribes to the singleton PlaybackEngine's state.
+ * React hook that subscribes to a player's playback state.
  *
  * Uses `useSyncExternalStore` for tear-free reads. Re-renders only when
  * state, current item, or error actually changes.
  *
- * Requires `Aviation.setup()` to have been called. Returns idle state
- * if the engine is not yet initialized.
+ * Reads the nearest {@link AviationProvider} by default. Pass a player
+ * explicitly to observe a specific player outside provider scope.
  *
  * @example
  * ```tsx
@@ -89,58 +80,16 @@ function subscribePlayback(cb: () => void): () => void {
  *
  * ---
  *
- * ### ⚠️ Context provider anti-pattern
- *
- * Avoid calling `usePlayback()` inside a context provider that feeds a large
- * component tree (e.g. a top-level `AppContext`). Because Aviation uses a
- * singleton engine, **all** state changes — including those from unrelated
- * media (e.g. video starting while audio is idle) — will trigger this hook.
- * If the hook causes a new context value to be created, every consumer of
- * that context will re-render.
- *
- * **Anti-pattern:**
- * ```tsx
- * // ❌ AppContext re-renders the entire app on every engine state change
- * function AppProvider({ children }) {
- *   const playback = usePlayback(); // subscribed to ALL engine state
- *   return <AppContext.Provider value={{ ...other, playback }}>
- *     {children}
- *   </AppContext.Provider>;
- * }
- * ```
- *
- * **Recommended patterns:**
- *
- * 1. **Scope subscriptions close to where they're used.** Place `usePlayback()`
- *    in the component that renders the player controls, not in a parent that
- *    wraps unrelated screens.
- *
- * 2. **Use `usePlaybackFor(item)` when you have both audio and video.**
- *    It only re-renders when *your* item is the active one, preventing
- *    cross-contamination between audio and video state.
- *
- * 3. **Guard reducer state updates with reference equality.** If you must
- *    sync Aviation state into a reducer, compare fields before spreading:
- *    ```ts
- *    // Return same reference if nothing changed → no re-render cascade
- *    function applyIfChanged(state, updates) {
- *      for (const key of Object.keys(updates)) {
- *        if (state[key] !== updates[key]) return { ...state, ...updates };
- *      }
- *      return state;
- *    }
- *    ```
- *
- * 4. **Guard on `currentItem` identity** before syncing into shared state:
- *    ```ts
- *    const { state, currentItem } = usePlayback();
- *    useEffect(() => {
- *      if (currentItem === myAudioItem) dispatch({ type: 'SYNC', state });
- *    }, [state, currentItem]);
- *    ```
  */
-export function usePlayback(): PlaybackInfo {
+export function usePlayback(playerArg?: AviationPlayer): PlaybackInfo {
+  const player = useAviationPlayer(playerArg);
+  const store = player.store;
   const ref = useRef<PlaybackInfo>(IDLE_INFO);
+
+  const subscribePlayback = useCallback(
+    (cb: () => void) => subscribePlaybackChannels(store, cb),
+    [store]
+  );
 
   const getSnapshot = () => {
     const state = store.playbackState;
@@ -162,14 +111,7 @@ export function usePlayback(): PlaybackInfo {
 
     ref.current = {
       state,
-      isPlaying: state === 'playing',
-      isPaused: state === 'paused',
-      isLoaded:
-        state === 'ready' ||
-        state === 'playing' ||
-        state === 'paused' ||
-        state === 'buffering',
-      isBuffering: state === 'buffering',
+      ...playbackFlags(state),
       isLive,
       currentItem: item,
       currentItemSource: source,

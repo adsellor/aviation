@@ -19,7 +19,8 @@ import com.margelo.nitro.aviation.bridge.CommandGuard
 import com.margelo.nitro.aviation.ima.adapters.IMAAdAdapter
 import com.margelo.nitro.aviation.ima.adapters.IMACommandInterceptor
 import com.margelo.nitro.aviation.ima.adapters.IMAVideoViewPlugin
-import com.margelo.nitro.NitroModules.Promise
+import com.margelo.nitro.core.Promise
+import java.lang.ref.WeakReference
 
 private const val TAG = "Aviation.IMA.Controller"
 
@@ -27,16 +28,9 @@ private const val TAG = "Aviation.IMA.Controller"
 @Keep
 @OptIn(UnstableApi::class)
 class HybridIMAdsController(private val context: Context) : HybridIMAdsControllerSpec() {
-
-    companion object {
-        // Most-recently-created controller, looked up by HybridIMAdsVideoView.attachEngine()
-        // to avoid cross-package HybridObject passing.
-        @JvmStatic
-        var current: HybridIMAdsController? = null
-            internal set
-    }
-
     override val memorySize: Long get() = 256L
+    var boundEngineId: String? = null
+        private set
 
     // MARK: - Adapter
 
@@ -44,11 +38,19 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
 
     var videoViewPlugin: IMAVideoViewPlugin? = null
     private var commandInterceptor: IMACommandInterceptor? = null
+    private var attachedPlaybackEngine: WeakReference<HybridPlaybackEngine>? = null
+    private var installedCommandGuard: CommandGuard? = null
+    private var installedItemChangedCallback: (() -> Unit)? = null
+    private var attachedAdTagUrl: String = ""
     private var adStateUnsub: (() -> Unit)? = null
 
     // MARK: - Promise tracking for async ad requests
 
     private var adRequestPromise: Promise<Unit>? = null
+
+    override fun bindToEngine(engineId: String) {
+        boundEngineId = engineId
+    }
 
     // MARK: - State
 
@@ -255,11 +257,17 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
 
     // MARK: - Lifecycle
 
+    /** Detach on VideoView unmount so the pre-roll subscription doesn't outlive the view. */
+    fun detachFromEngine() {
+        adStateUnsub?.invoke()
+        adStateUnsub = null
+        clearInstalledEngineHooks()
+    }
+
     override fun release() {
         adStateUnsub?.invoke()
         adStateUnsub = null
-        HybridPlaybackEngine.current?.commandGuard = null
-        HybridPlaybackEngine.current?.imaItemChangedCallback = null
+        clearInstalledEngineHooks()
         commandInterceptor = null
         adapter.release()
         videoViewPlugin?.let { AviationVideoViewPluginRegistry.unregister(it) }
@@ -269,40 +277,71 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
     // MARK: - Internal: Engine attachment
 
     fun attachToEngine(
+        engine: HybridPlaybackEngine,
         coordinator: PlaybackCoordinatorJNI,
         decoderAdapter: ExoPlayerDecoderAdapter,
-        adViewProvider: AdViewProvider
+        adViewProvider: AdViewProvider,
+        adTagUrl: String
     ) {
         adStateUnsub?.invoke()
         adStateUnsub = null
+        clearInstalledEngineHooks()
 
         adapter.configure(coordinator, decoderAdapter, adViewProvider)
+        attachedAdTagUrl = adTagUrl
+        adapter.setAdTagUrl(adTagUrl)
 
         val interceptor = IMACommandInterceptor(adapter)
-        val engine = HybridPlaybackEngine.current
-        engine?.commandGuard = object : CommandGuard {
+        val commandGuard = object : CommandGuard {
             override fun shouldSuppressCommand(commandType: Int): Boolean {
                 return interceptor.shouldSuppressCommand(commandType)
             }
         }
+        val itemChangedCallback = { adapter.onCurrentItemChanged() }
+        engine.commandGuard = commandGuard
         this.commandInterceptor = interceptor
-        engine?.imaItemChangedCallback = { adapter.onCurrentItemChanged() }
+        engine.imaItemChangedCallback = itemChangedCallback
+        attachedPlaybackEngine = WeakReference(engine)
+        installedCommandGuard = commandGuard
+        installedItemChangedCallback = itemChangedCallback
 
         // Pre-roll sequence: when engine reaches 'ready' and a tag is set,
         // run the ad request. CONTENT_RESUME_REQUESTED fires engine.play() after.
-        if (engine != null) {
-            val unsub = engine.onStateChange { state ->
-                if (state != com.margelo.nitro.aviation.PlaybackState.READY) return@onStateChange
-                val tag = AviationVideoViewPluginRegistry.adTagUrl
-                if (tag.isEmpty()) {
-                    engine.play()
-                    return@onStateChange
-                }
-                Log.d(TAG, "Pre-roll sequence triggered for tag: $tag")
-                adapter.setAdTagUrl(tag)
-                adapter.requestAd(tag)
+        val unsub = engine.subscribeToStateChanges { state ->
+            if (state != com.margelo.nitro.aviation.PlaybackState.READY) return@subscribeToStateChanges
+            val tag = attachedAdTagUrl
+            if (tag.isEmpty()) {
+                engine.play()
+                return@subscribeToStateChanges
             }
-            adStateUnsub = unsub
+            Log.d(TAG, "Pre-roll sequence triggered")
+            adapter.setAdTagUrl(tag)
+            adapter.requestAd(tag)
         }
+        adStateUnsub = unsub
+    }
+
+    fun updateAttachedAdTagUrl(engine: HybridPlaybackEngine, adTagUrl: String) {
+        if (attachedPlaybackEngine?.get() !== engine) return
+        attachedAdTagUrl = adTagUrl
+        adapter.setAdTagUrl(adTagUrl)
+    }
+
+    private fun clearInstalledEngineHooks() {
+        val engine = attachedPlaybackEngine?.get()
+        val commandGuard = installedCommandGuard
+        val itemChangedCallback = installedItemChangedCallback
+
+        if (engine != null && commandGuard != null && engine.commandGuard === commandGuard) {
+            engine.commandGuard = null
+        }
+        if (engine != null && itemChangedCallback != null && engine.imaItemChangedCallback === itemChangedCallback) {
+            engine.imaItemChangedCallback = null
+        }
+
+        attachedPlaybackEngine = null
+        installedCommandGuard = null
+        installedItemChangedCallback = null
+        attachedAdTagUrl = ""
     }
 }

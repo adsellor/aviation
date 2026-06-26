@@ -1,11 +1,11 @@
-import { useSyncExternalStore, useRef } from 'react';
-import { Aviation } from '../Aviation';
-import { store } from '../store';
+import { useSyncExternalStore, useRef, useCallback } from 'react';
+import { useAviationPlayer } from '../AviationContext';
 import type { MediaItem } from '../specs/MediaItem.nitro';
 import type { RepeatMode } from '../specs/types.nitro';
+import type { AviationPlayer } from '../Aviation';
 
 /**
- * Snapshot of the queue state from the singleton PlaybackEngine.
+ * Snapshot of the queue state from an AviationPlayer.
  */
 export interface QueueStateInfo {
   /** Ordered list of items in the queue. */
@@ -20,32 +20,26 @@ export interface QueueStateInfo {
   shuffleEnabled: boolean;
 }
 
-const IDLE_QUEUE: QueueStateInfo = {
+type QueueStateSnapshot = QueueStateInfo & {
+  queueRevision: number;
+};
+
+const IDLE_QUEUE: QueueStateSnapshot = {
   items: [],
   currentIndex: -1,
   count: 0,
   repeatMode: 'off',
   shuffleEnabled: false,
+  queueRevision: 0,
 };
 
-// Stable subscribe function — must NOT be recreated on every render.
-function subscribeQueue(cb: () => void): () => void {
-  const unsubs = [
-    store.subscribeQueue(cb),
-    store.subscribeCurrentItem(cb),
-    store.subscribeCastState(cb),
-  ];
-  return () => unsubs.forEach((u) => u());
-}
-
 /**
- * React hook that subscribes to queue state changes from the
- * singleton PlaybackEngine.
+ * React hook that subscribes to queue state changes from an AviationPlayer.
  *
  * Re-renders when the queue index, items, or configuration changes.
  * Uses `useSyncExternalStore` for tear-free reads.
  *
- * Requires `Aviation.setup()` to have been called.
+ * Reads the nearest provider player unless a player is passed explicitly.
  *
  * @example
  * ```tsx
@@ -64,11 +58,25 @@ function subscribeQueue(cb: () => void): () => void {
  * }
  * ```
  */
-export function useQueueState(): QueueStateInfo {
-  const ref = useRef<QueueStateInfo>(IDLE_QUEUE);
+export function useQueueState(playerArg?: AviationPlayer): QueueStateInfo {
+  const player = useAviationPlayer(playerArg);
+  const store = player.store;
+  const ref = useRef<QueueStateSnapshot>(IDLE_QUEUE);
+
+  const subscribeQueue = useCallback(
+    (cb: () => void): (() => void) => {
+      const unsubs = [
+        store.subscribeQueue(cb),
+        store.subscribeCurrentItem(cb),
+        store.subscribeCastState(cb),
+      ];
+      return () => unsubs.forEach((u) => u());
+    },
+    [store]
+  );
 
   const getSnapshot = () => {
-    const engine = Aviation.tryGetEngine();
+    const engine = player.tryGetEngine();
     if (!engine) return IDLE_QUEUE;
 
     // Read currentIndex from the store, not from engine.queueIndex.
@@ -85,16 +93,18 @@ export function useQueueState(): QueueStateInfo {
     const count = engine.queueCount;
     const repeatMode = engine.repeatMode;
     const shuffleEnabled = engine.shuffleEnabled;
+    const queueRevision = store.queueRevision;
     const prev = ref.current;
 
-    // Compare scalar fields only — avoid calling engine.queueItems
-    // (which returns a new array from native every time) unless
-    // count actually changed.
+    // Compare scalar fields and store.queueRevision first. Avoid calling
+    // engine.queueItems (which returns a new array from native every time)
+    // unless the queue actually changed.
     if (
       prev.currentIndex === currentIndex &&
       prev.count === count &&
       prev.repeatMode === repeatMode &&
-      prev.shuffleEnabled === shuffleEnabled
+      prev.shuffleEnabled === shuffleEnabled &&
+      prev.queueRevision === queueRevision
     ) {
       return prev;
     }
@@ -105,6 +115,7 @@ export function useQueueState(): QueueStateInfo {
       count,
       repeatMode,
       shuffleEnabled,
+      queueRevision,
     };
     return ref.current;
   };
