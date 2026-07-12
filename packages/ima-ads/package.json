@@ -1,6 +1,6 @@
 {
   "name": "@react-native-aviation/ima-ads",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Google IMA ads plugin for react-native-aviation",
   "main": "./lib/module/index.js",
   "source": "./src/index.ts",
