@@ -394,8 +394,6 @@ export interface PreloadConfig {
  * CacheConfig — Configuration for the disk cache system.
  */
 export interface CacheConfig {
-  /** Whether caching is enabled. */
-  enabled: boolean;
   /** Maximum cache size in bytes. Enforced during LRU eviction. */
   maxSizeBytes?: number;
 }

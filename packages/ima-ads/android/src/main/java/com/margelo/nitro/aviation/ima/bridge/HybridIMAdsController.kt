@@ -39,8 +39,11 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
     var videoViewPlugin: IMAVideoViewPlugin? = null
     private var commandInterceptor: IMACommandInterceptor? = null
     private var attachedPlaybackEngine: WeakReference<HybridPlaybackEngine>? = null
+
+    /** Identity token for the engine's owner-keyed command guard. */
+    private val guardToken = Any()
     private var installedCommandGuard: CommandGuard? = null
-    private var installedItemChangedCallback: (() -> Unit)? = null
+    private var itemChangeUnsub: (() -> Unit)? = null
     private var attachedAdTagUrl: String = ""
     private var adStateUnsub: (() -> Unit)? = null
 
@@ -298,12 +301,11 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
             }
         }
         val itemChangedCallback = { adapter.onCurrentItemChanged() }
-        engine.commandGuard = commandGuard
+        engine.installCommandGuard(guardToken, commandGuard)
         this.commandInterceptor = interceptor
-        engine.imaItemChangedCallback = itemChangedCallback
         attachedPlaybackEngine = WeakReference(engine)
         installedCommandGuard = commandGuard
-        installedItemChangedCallback = itemChangedCallback
+        itemChangeUnsub = engine.subscribeToItemChanges(itemChangedCallback)
 
         // Pre-roll sequence: when engine reaches 'ready' and a tag is set,
         // run the ad request. CONTENT_RESUME_REQUESTED fires engine.play() after.
@@ -329,19 +331,13 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
 
     private fun clearInstalledEngineHooks() {
         val engine = attachedPlaybackEngine?.get()
-        val commandGuard = installedCommandGuard
-        val itemChangedCallback = installedItemChangedCallback
 
-        if (engine != null && commandGuard != null && engine.commandGuard === commandGuard) {
-            engine.commandGuard = null
-        }
-        if (engine != null && itemChangedCallback != null && engine.imaItemChangedCallback === itemChangedCallback) {
-            engine.imaItemChangedCallback = null
-        }
+        engine?.clearCommandGuard(guardToken)
+        itemChangeUnsub?.invoke()
 
         attachedPlaybackEngine = null
         installedCommandGuard = null
-        installedItemChangedCallback = null
+        itemChangeUnsub = null
         attachedAdTagUrl = ""
     }
 }

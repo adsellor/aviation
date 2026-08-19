@@ -1075,7 +1075,14 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
             return
         }
         val params = buildPipParams()
-        activity.setPictureInPictureParams(params)
+        try {
+            activity.setPictureInPictureParams(params)
+        } catch (error: IllegalStateException) {
+            // The host activity has not declared android:supportsPictureInPicture.
+            // That is the app's choice to make — a media library must not take
+            // the process down over it.
+            Log.w(TAG, "updatePipParams: activity does not support picture-in-picture", error)
+        }
     }
 
     private fun buildPipParams(): PictureInPictureParams {

@@ -1,0 +1,31 @@
+{
+  "name": "@react-native-aviation/example",
+  "private": true,
+  "version": "0.0.0",
+  "scripts": {
+    "android": "react-native run-android",
+    "ios": "react-native run-ios",
+    "start": "react-native start",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@react-native-aviation/cast": "workspace:*",
+    "@react-native-aviation/core": "workspace:*",
+    "@react-native-aviation/ima-ads": "workspace:*",
+    "@react-native-aviation/recorder": "workspace:*",
+    "@react-native-aviation/video": "workspace:*",
+    "react": "19.2.3",
+    "react-native": "0.84.0",
+    "react-native-nitro-modules": "0.33.9",
+    "react-native-safe-area-context": "^5.9.1"
+  },
+  "devDependencies": {
+    "@react-native-community/cli": "^20.0.2",
+    "@react-native-community/cli-platform-android": "^20.0.2",
+    "@react-native-community/cli-platform-ios": "^20.0.2",
+    "@react-native/codegen": "0.84.0",
+    "@react-native/gradle-plugin": "0.84.0",
+    "@react-native/metro-config": "0.84.0",
+    "typescript": "^5.9.2"
+  }
+}

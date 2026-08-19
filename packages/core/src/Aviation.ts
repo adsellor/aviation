@@ -1,7 +1,11 @@
 import { AudioSession } from './imperative/AudioSession';
 import { PlaybackEngine } from './imperative/PlaybackEngine';
 import { MediaItem, isMediaItem } from './imperative/MediaItem';
-import { createAviationStore, type AviationStore } from './store';
+import {
+  createAviationStore,
+  type AviationCacheEvent,
+  type AviationStore,
+} from './store';
 import type { AudioSession as AudioSessionHybrid } from './specs/AudioSession.nitro';
 import type { PlaybackEngine as PlaybackEngineHybrid } from './specs/PlaybackEngine.nitro';
 import type { MediaItem as MediaItemHybrid } from './specs/MediaItem.nitro';
@@ -14,15 +18,23 @@ import type {
   MediaItemConfig,
 } from './specs/types.nitro';
 import type { AdsController } from './specs/AdsController.nitro';
-import type { MediaPlugin, PluginContext } from './plugins/MediaPlugin';
+import type {
+  MediaPlugin,
+  PluginContext,
+  PluginStatus,
+} from './plugins/MediaPlugin';
+import {
+  createPluginRegistry,
+  type PluginRegistry,
+} from './plugins/pluginRegistry';
 import {
   createRemoteCommandHub,
   type RemoteCommandHandler,
 } from './modules/remoteCommands';
-import {
-  createCastWiring,
-  type CastControllerLike,
-} from './modules/castWiring';
+import { createOutputWiring } from './modules/outputWiring';
+import { createOutputPresence } from './modules/outputPresence';
+import type { PlaybackOutputHandle } from './ports/PlaybackOutput';
+import { createRouteWiring } from './modules/routeWiring';
 import { createAdsWiring } from './modules/adsWiring';
 import {
   createAudioFocusArbiter,
@@ -35,8 +47,9 @@ import {
   type AviationLogger,
   type LogLevel,
 } from './logger';
+import { AviationError } from './errors';
 
-export type { CastControllerLike, RemoteCommandHandler };
+export type { RemoteCommandHandler };
 export type { AudioFocusPolicy };
 
 /** Options for {@link createAviation}. */
@@ -98,8 +111,9 @@ export interface AviationPlayer {
 
   onReady(): Promise<void>;
   tryGetEngine(): PlaybackEngineHybrid | undefined;
-  /** Whether a plugin with the given name is installed on this player. */
+  /** Whether a plugin with the given name is registered (setup may still be running). */
   hasPlugin(name: string): boolean;
+  getPluginStatus(name: string): PluginStatus;
   setQueue(options: SetQueueOptions): Promise<void>;
   activateSession(): Promise<void>;
   deactivateSession(): Promise<void>;
@@ -119,9 +133,7 @@ export interface AviationPlayer {
   getCacheSize(): number;
   isCached(uri: string): boolean;
   setCacheEnabled(enabled: boolean): void;
-  onCacheEvent(
-    callback: (event: { uri: string; hit: boolean; bytes: number }) => void
-  ): () => void;
+  onCacheEvent(callback: (event: AviationCacheEvent) => void): () => void;
   onPlaybackMetric(callback: (event: PlaybackMetricEvent) => void): () => void;
   /**
    * Fires when the current item finishes playing naturally (not on stop()
@@ -137,9 +149,27 @@ export interface AviationPlayer {
   clearAdsController(): void;
   getAdsController(): AdsController | undefined;
 
-  setCastController(controller: CastControllerLike): void;
-  clearCastController(): void;
-  getCastController(): CastControllerLike | undefined;
+  /**
+   * Registers an alternate playback output — a Cast receiver, say — that can
+   * take playback over from the local engine and hand it back. Core knows
+   * nothing about what the output is; it installs itself on the engine
+   * natively, so commands are redirected there and its position and state
+   * come back through the coordinator like the local decoder's.
+   */
+  registerOutput(name: string): PlaybackOutputHandle;
+
+  /**
+   * Transport for whichever output is actually playing. These always go to
+   * the engine; while an output owns playback the engine redirects its
+   * decoder commands natively, so app buttons, notification and lock screen
+   * all take one path.
+   */
+  play(): Promise<void>;
+  pause(): Promise<void>;
+  stop(): Promise<void>;
+  seekTo(positionMs: number): Promise<void>;
+  skipToNext(): Promise<void>;
+  skipToPrevious(): Promise<void>;
 }
 
 type ReadyWaiter = {
@@ -165,11 +195,13 @@ class AviationPlayerImpl implements AviationPlayer {
   private readyWaiters: ReadyWaiter[] = [];
   private lastSetupError: Error | null = null;
   private autoDeactivateOnQueueEnd = true;
-  private registeredPlugins: MediaPlugin[] = [];
+  private plugins: PluginRegistry;
   private nativeCallbackGeneration = 0;
 
   private readonly remoteCommands: ReturnType<typeof createRemoteCommandHub>;
-  private readonly cast: ReturnType<typeof createCastWiring>;
+  private readonly presence: ReturnType<typeof createOutputPresence>;
+  private readonly routes: ReturnType<typeof createRouteWiring>;
+  private readonly outputs: ReturnType<typeof createOutputWiring>;
   private readonly ads: ReturnType<typeof createAdsWiring>;
 
   constructor(
@@ -179,8 +211,11 @@ class AviationPlayerImpl implements AviationPlayer {
     private readonly onDisposed?: (player: AviationPlayerImpl) => void
   ) {
     this.store = createAviationStore(services.log);
+    this.plugins = createPluginRegistry(services.log);
     this.remoteCommands = createRemoteCommandHub(services.log);
-    this.cast = createCastWiring(this.store, services.log);
+    this.presence = createOutputPresence(this.store);
+    this.routes = createRouteWiring(this.presence);
+    this.outputs = createOutputWiring(this.store, this.presence, services.log);
     this.ads = createAdsWiring(this.store, services.log);
   }
 
@@ -194,7 +229,10 @@ class AviationPlayerImpl implements AviationPlayer {
 
   get session(): AudioSessionHybrid {
     if (!this.sessionRef) {
-      throw new Error(`[Aviation:${this.id}] Player has no audio session.`);
+      throw new AviationError(
+        'INVALID_STATE',
+        `[Aviation:${this.id}] Player has no audio session.`
+      );
     }
     return this.sessionRef;
   }
@@ -207,7 +245,8 @@ class AviationPlayerImpl implements AviationPlayer {
     if (this.lifecycleState === 'ready') return;
     if (this.setupPromise) return this.setupPromise;
     if (this.lifecycleState !== 'idle' && this.lifecycleState !== 'failed') {
-      throw new Error(
+      throw new AviationError(
+        'INVALID_STATE',
         `[Aviation:${this.id}] setup() is not valid from ${this.lifecycleState}.`
       );
     }
@@ -240,7 +279,6 @@ class AviationPlayerImpl implements AviationPlayer {
     const deferActivation = options.deferActivation ?? true;
 
     this.autoDeactivateOnQueueEnd = options.autoDeactivateOnQueueEnd ?? true;
-    const registered: MediaPlugin[] = [];
 
     try {
       this.sessionRef = AudioSession.create(audioConfig);
@@ -275,23 +313,14 @@ class AviationPlayerImpl implements AviationPlayer {
       );
       this.remoteCommands.applyPendingOverrides(engine);
 
-      this.cast.wireAirPlayDetection(session, () =>
+      this.routes.wireAirPlayDetection(session, () =>
         this.isCurrentNativeCallback(engine, generation)
       );
 
-      // Share the array reference so hasPlugin() sees plugins as they are
-      // registered, including from a later plugin's setup().
-      this.registeredPlugins = registered;
-      const seen = new Set<string>();
+      // Plugins register before their own setup() runs, so a plugin observes
+      // itself and every earlier sibling via hasPlugin().
       for (const plugin of options.plugins ?? []) {
-        if (seen.has(plugin.name)) {
-          this.log.warn('setup', `duplicate plugin '${plugin.name}' ignored`);
-          continue;
-        }
-        seen.add(plugin.name);
-        registered.push(plugin);
-        const context = this.createPluginContext(engine);
-        await plugin.setup(context);
+        await this.plugins.install(plugin, this.createPluginContext(engine));
       }
 
       if (options.queue) {
@@ -303,31 +332,21 @@ class AviationPlayerImpl implements AviationPlayer {
       this.resolveReadyWaiters();
       this.log.info('setup', 'Aviation player initialized', {
         playerId: this.id,
-        plugins: registered.map((p) => p.name),
+        plugins: this.plugins.installed.map((p) => p.name),
       });
     } catch (e) {
-      await this.cleanupFailedSetup(registered, e);
+      await this.cleanupFailedSetup(e);
       throw e;
     }
   }
 
-  private async cleanupFailedSetup(
-    registered: MediaPlugin[],
-    setupError: unknown
-  ): Promise<void> {
+  private async cleanupFailedSetup(setupError: unknown): Promise<void> {
     this.nextNativeCallbackGeneration();
 
-    for (const plugin of [...registered].reverse()) {
-      try {
-        await plugin.teardown(this.createPluginContext(this.engineRef));
-      } catch (teardownError) {
-        this.log.warn(
-          'setup',
-          `plugin ${plugin.name} teardown after setup failure failed`,
-          { error: teardownError }
-        );
-      }
-    }
+    await this.plugins.teardownAll(() =>
+      this.createPluginContext(this.engineRef)
+    );
+    this.plugins.reset();
 
     if (this.engineRef) {
       try {
@@ -361,10 +380,8 @@ class AviationPlayerImpl implements AviationPlayer {
     this.audioFocusHandle = null;
     this.sessionActivated = false;
     this.autoDeactivateOnQueueEnd = true;
-    this.registeredPlugins = [];
-    this.cast.releaseController();
     this.ads.releaseController();
-    this.cast.resetState();
+    this.outputs.resetState();
     this.ads.resetController();
     this.store.resetSnapshotsForSetupFailure();
     this.rejectReadyWaiters(this.lastSetupError);
@@ -391,20 +408,10 @@ class AviationPlayerImpl implements AviationPlayer {
   private async runDispose(): Promise<void> {
     this.nextNativeCallbackGeneration();
 
-    const pluginErrors: Array<{ name: string; error: unknown }> = [];
-    for (const plugin of [...this.registeredPlugins].reverse()) {
-      try {
-        await plugin.teardown(this.createPluginContext(this.engineRef));
-      } catch (e) {
-        this.log.warn('teardown', `plugin ${plugin.name} teardown failed`, {
-          error: e,
-        });
-        pluginErrors.push({ name: plugin.name, error: e });
-      }
-    }
-
-    this.registeredPlugins = [];
-    this.cast.releaseController();
+    const pluginErrors = await this.plugins.teardownAll(() =>
+      this.createPluginContext(this.engineRef)
+    );
+    this.plugins.reset();
     this.ads.releaseController();
 
     if (this.engineRef) {
@@ -430,7 +437,7 @@ class AviationPlayerImpl implements AviationPlayer {
     this.sessionActivated = false;
     this.autoDeactivateOnQueueEnd = true;
     this.remoteCommands.reset();
-    this.cast.resetState();
+    this.outputs.resetState();
     this.ads.resetController();
     this.store.reset();
     this.rejectReadyWaiters(
@@ -471,7 +478,11 @@ class AviationPlayerImpl implements AviationPlayer {
   }
 
   hasPlugin(name: string): boolean {
-    return this.registeredPlugins.some((plugin) => plugin.name === name);
+    return this.plugins.installed.some((plugin) => plugin.name === name);
+  }
+
+  getPluginStatus(name: string): PluginStatus {
+    return this.plugins.status(name);
   }
 
   async setQueue(options: SetQueueOptions): Promise<void> {
@@ -480,14 +491,20 @@ class AviationPlayerImpl implements AviationPlayer {
 
   async activateSession(): Promise<void> {
     if (!this.audioFocusHandle) {
-      throw new Error(`[Aviation:${this.id}] Player has no audio session.`);
+      throw new AviationError(
+        'INVALID_STATE',
+        `[Aviation:${this.id}] Player has no audio session.`
+      );
     }
     await this.audioFocusHandle.request();
   }
 
   async deactivateSession(): Promise<void> {
     if (!this.audioFocusHandle) {
-      throw new Error(`[Aviation:${this.id}] Player has no audio session.`);
+      throw new AviationError(
+        'INVALID_STATE',
+        `[Aviation:${this.id}] Player has no audio session.`
+      );
     }
     await this.audioFocusHandle.release();
   }
@@ -547,20 +564,12 @@ class AviationPlayerImpl implements AviationPlayer {
     this.getEngineOrThrow().setCacheEnabled(enabled);
   }
 
-  onCacheEvent(
-    callback: (event: { uri: string; hit: boolean; bytes: number }) => void
-  ): () => void {
-    return this.store.subscribeCacheEvent(() => {
-      const evt = this.store.lastCacheEvent;
-      if (evt) callback(evt);
-    });
+  onCacheEvent(callback: (event: AviationCacheEvent) => void): () => void {
+    return this.store.subscribeCacheEvent(callback);
   }
 
   onPlaybackMetric(callback: (event: PlaybackMetricEvent) => void): () => void {
-    return this.store.subscribePlaybackMetric(() => {
-      const evt = this.store.lastPlaybackMetric;
-      if (evt) callback(evt);
-    });
+    return this.store.subscribePlaybackMetric(callback);
   }
 
   onPlaybackEnded(callback: () => void): () => void {
@@ -597,16 +606,32 @@ class AviationPlayerImpl implements AviationPlayer {
     return this.ads.getController();
   }
 
-  setCastController(controller: CastControllerLike): void {
-    this.cast.setController(controller, this.engineRef);
+  registerOutput(name: string): PlaybackOutputHandle {
+    return this.outputs.registerOutput(name, this.engineRef);
   }
 
-  clearCastController(): void {
-    this.cast.clearController();
+  async play(): Promise<void> {
+    await this.getEngineOrThrow().play();
   }
 
-  getCastController(): CastControllerLike | undefined {
-    return this.cast.getController();
+  async pause(): Promise<void> {
+    await this.getEngineOrThrow().pause();
+  }
+
+  async stop(): Promise<void> {
+    await this.getEngineOrThrow().stop();
+  }
+
+  async seekTo(positionMs: number): Promise<void> {
+    await this.getEngineOrThrow().seekTo(positionMs);
+  }
+
+  async skipToNext(): Promise<void> {
+    await this.getEngineOrThrow().skipToNext();
+  }
+
+  async skipToPrevious(): Promise<void> {
+    await this.getEngineOrThrow().skipToPrevious();
   }
 
   private async applyQueue(options: SetQueueOptions): Promise<void> {
@@ -616,7 +641,6 @@ class AviationPlayerImpl implements AviationPlayer {
     );
     engine.setQueue(hybrids);
 
-    // autoPlay without startIndex starts from the beginning.
     const autoPlay = options.autoPlay ?? false;
     const index = options.startIndex ?? (autoPlay ? 0 : undefined);
     if (index === undefined) return;
@@ -628,10 +652,8 @@ class AviationPlayerImpl implements AviationPlayer {
       return;
     }
 
-    // The native skipToIndex primitive positions and loads the item, only
-    // auto-playing when asked. The promise resolves on the loading -> ready
-    // transition either way, so a non-autoplay queue settles in 'ready'
-    // without the old pause-during-LOADING dance.
+    // The native primitive positions and loads the item, playing only when
+    // asked; either way the promise settles on the loading -> ready transition.
     await engine.skipToIndex(index, autoPlay);
   }
 
@@ -756,7 +778,10 @@ class AviationPlayerImpl implements AviationPlayer {
 
   private getEngineOrThrow(): PlaybackEngineHybrid {
     if (!this.engineRef) {
-      throw new Error(`[Aviation:${this.id}] Player is not ready.`);
+      throw new AviationError(
+        'NOT_READY',
+        `[Aviation:${this.id}] Player is not ready.`
+      );
     }
     return this.engineRef;
   }
@@ -783,7 +808,10 @@ class AviationImpl implements Aviation {
   ): Promise<AviationPlayer> {
     const id = options.id ?? `player-${this.nextPlayerId++}`;
     if (this.players.has(id)) {
-      throw new Error(`[Aviation] Player '${id}' already exists.`);
+      throw new AviationError(
+        'PLAYER_EXISTS',
+        `[Aviation] Player '${id}' already exists.`
+      );
     }
 
     const player = new AviationPlayerImpl(

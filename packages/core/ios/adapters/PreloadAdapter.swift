@@ -343,6 +343,9 @@ class PreloadAdapter: NSObject, CommandInterceptor {
         guard !isVideo else { return }
 
         guard let url = URL(string: uri) else { return }
+
+        // Nothing to pre-download for a file already on disk.
+        guard !url.isFileURL else { return }
         let ext = url.pathExtension.lowercased()
         guard ext != "m3u8", ext != "mpd" else { return }
 

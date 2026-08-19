@@ -505,20 +505,5 @@ class MPNowPlayingAdapter: NowPlayingPort {
     }
 }
 
-// MARK: - RemoteCommand string conversion
-
-private extension RemoteCommand {
-    var rawStringValue: String {
-        switch self {
-        case .play: "play"
-        case .pause: "pause"
-        case .stop: "stop"
-        case .nexttrack: "nextTrack"
-        case .previoustrack: "previousTrack"
-        case .skipforward: "skipForward"
-        case .skipbackward: "skipBackward"
-        case .seekto: "seekTo"
-        case .toggleplaypause: "togglePlayPause"
-        }
-    }
-}
+// `RemoteCommand.rawStringValue` is defined once (internal) in
+// HybridPlaybackEngine.swift and shared across the module.

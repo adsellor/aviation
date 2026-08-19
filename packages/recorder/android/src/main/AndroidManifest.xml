@@ -1,0 +1,13 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+  <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+  <application>
+    <provider
+      android:name="com.margelo.nitro.aviation.recorder.AviationRecorderInitProvider"
+      android:authorities="${applicationId}.aviation-recorder-init"
+      android:exported="false"
+      android:initOrder="98" />
+  </application>
+
+</manifest>

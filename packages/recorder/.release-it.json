@@ -1,0 +1,30 @@
+{
+  "git": false,
+  "github": {
+    "release": false
+  },
+  "npm": {
+    "publish": true,
+    "publishPath": ".",
+    "tag": "latest",
+    "otp": false,
+    "ignoreVersion": false,
+    "skipChecks": false,
+    "timeout": 10
+  },
+  "hooks": {
+    "before:init": [
+      "npm run typecheck",
+      "npm run nitrogen"
+    ],
+    "after:bump": "npm run prepack",
+    "after:release": "echo Successfully released @react-native-aviation/recorder v${version} to npm."
+  },
+  "plugins": {
+    "@release-it/conventional-changelog": {
+      "preset": "angular",
+      "infile": "CHANGELOG.md",
+      "header": "# Changelog\n\nAll notable changes to @react-native-aviation/recorder will be documented in this file.\n"
+    }
+  }
+}

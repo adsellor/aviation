@@ -96,8 +96,6 @@ const actions = usePlayerActions(player);
 
 ## Example App
 
-The repository includes a runnable Spotify-style React Native example in `example/`. It ships with Android and iOS native shells and exercises mixed audio/video playback, queue controls, video presentation, audio session behavior, Cast, AirPlay, IMA ads, cache, preload, buffering, remote commands, now playing metadata, and playback metrics.
-
 See [example/README.md](example/README.md) for install, run, and native validation commands.
 
 ## Core Model
@@ -283,6 +281,12 @@ Core plugins:
 | `BufferPlugin(config)` | `@react-native-aviation/core` | Buffer tuning |
 | `CastPlugin(config)` | `@react-native-aviation/cast` | Chromecast |
 | `IMAdsPlugin(config)` | `@react-native-aviation/ima-ads` | Google IMA ads |
+
+Plugins install in array order and tear down in reverse. A `setup()` throw is
+contained to that plugin unless it sets `critical: true`; inspect outcomes with
+`player.getPluginStatus(name)` (`'active' | 'failed' | 'absent'`). See
+[docs/plugins.md](docs/plugins.md) for the full contract and a native-sidecar
+guide.
 
 ## Video
 

@@ -26,6 +26,12 @@ Pod::Spec.new do |s|
   # Dependencies
   s.dependency 'React-jsi'
   s.dependency 'React-callinvoker'
+  # Import AviationEngineRegistry from the Aviation pod into this module's
+  # umbrella header, so Swift can bind to an engine without `import Aviation`.
+  s.public_header_files = [
+    "ios/AviationCastImports.h",
+  ]
+
   s.dependency 'Aviation'
   s.dependency 'google-cast-sdk', '~> 4.8'
 

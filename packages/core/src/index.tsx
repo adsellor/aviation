@@ -9,12 +9,19 @@ export type {
   SetQueueOptions,
   RemoteCommandHandler,
 } from './Aviation';
+export type {
+  AviationStore,
+  AviationCacheEvent,
+  CastStateSnapshot,
+} from './store';
 export { AviationProvider, useAviationPlayer } from './AviationContext';
 export type {
   MediaPlugin,
   PluginContext,
   PluginPlayer,
+  PluginStatus,
 } from './plugins/MediaPlugin';
+export type { PlaybackOutputHandle } from './ports/PlaybackOutput';
 export { AudioPlugin } from './plugins/AudioPlugin';
 export { CachePlugin } from './plugins/CachePlugin';
 export { PreloadPlugin } from './plugins/PreloadPlugin';

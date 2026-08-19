@@ -1,0 +1,15 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@react-native-aviation/core": ["../packages/core/src/index.tsx"],
+      "@react-native-aviation/video": ["../packages/video/src/index.ts"],
+      "@react-native-aviation/cast": ["../packages/cast/src/index.ts"],
+      "@react-native-aviation/ima-ads": ["../packages/ima-ads/src/index.ts"]
+    },
+    "types": ["react", "react-native"]
+  },
+  "include": ["src/**/*", "index.js"],
+  "exclude": ["node_modules"]
+}

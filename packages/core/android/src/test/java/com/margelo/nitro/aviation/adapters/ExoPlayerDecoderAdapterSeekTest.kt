@@ -1,0 +1,96 @@
+package com.margelo.nitro.aviation.adapters
+
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.test.utils.FakeMediaSource
+import androidx.media3.test.utils.FakeTimeline
+import androidx.media3.test.utils.robolectric.RobolectricUtil
+import androidx.test.core.app.ApplicationProvider
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import android.os.Looper
+
+/**
+ * Seeking while paused must still report the landed position.
+ *
+ * The position-streaming job only runs during playback, so a seek that lands
+ * while paused has no collector to carry it. Without an immediate emit the
+ * engine keeps reporting the pre-seek position: progress UI freezes, and a
+ * relative seek ("+30s") recomputes from a stale base and appears to work only
+ * once.
+ */
+@RunWith(RobolectricTestRunner::class)
+// The module targets SDK 36; Robolectric ships sandboxes up to 35. Nothing here
+// is version-sensitive, so pin rather than chase the target.
+@Config(sdk = [35])
+class ExoPlayerDecoderAdapterSeekTest {
+
+    private lateinit var adapter: ExoPlayerDecoderAdapter
+    private val reportedPositions = mutableListOf<Double>()
+
+    private fun idle() = shadowOf(Looper.getMainLooper()).idle()
+
+    /**
+     * Position reports are posted to the adapter's own callback HandlerThread,
+     * not the main looper, so idling main proves nothing about whether one has
+     * landed. Wait for the report itself.
+     */
+    private fun awaitPositionReport(): Double {
+        val before = reportedPositions.size
+        RobolectricUtil.runMainLooperUntil { reportedPositions.size > before }
+        return reportedPositions.last()
+    }
+
+    @Before
+    fun setUp() {
+        adapter = ExoPlayerDecoderAdapter(ApplicationProvider.getApplicationContext())
+        adapter.callbacks.onTimeUpdate = { currentMs, _, _, _, _ ->
+            reportedPositions.add(currentMs)
+        }
+
+        val source: MediaSource = FakeMediaSource(FakeTimeline(1))
+        adapter.handleLoadMediaSource(source, null, null, null, null, null, null)
+        idle()
+
+        RobolectricUtil.runMainLooperUntil {
+            adapter.exoPlayer?.playbackState == androidx.media3.common.Player.STATE_READY
+        }
+        reportedPositions.clear()
+    }
+
+    @After
+    fun tearDown() {
+        adapter.handleDestroy()
+        idle()
+    }
+
+    @Test
+    fun `seek while paused reports the landed position`() {
+        // Never played, so the position job was never started.
+        adapter.handleSeek(3_000.0)
+        idle()
+
+        assertEquals(3_000.0, awaitPositionReport(), 250.0)
+    }
+
+    @Test
+    fun `successive relative seeks while paused compound`() {
+        // The symptom the immediate emit exists to prevent: each seek must move
+        // the reported position, or the next relative seek reuses a stale base.
+        adapter.handleSeek(3_000.0)
+        idle()
+        val afterFirst = awaitPositionReport()
+
+        adapter.handleSeek(afterFirst + 3_000.0)
+        idle()
+        val afterSecond = awaitPositionReport()
+
+        assertEquals(3_000.0, afterFirst, 250.0)
+        assertEquals(6_000.0, afterSecond, 250.0)
+    }
+}

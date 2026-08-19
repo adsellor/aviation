@@ -1,10 +1,10 @@
 /// <reference types="bun-types" />
 import { beforeEach, describe, expect, it, mock } from 'bun:test';
 
-let currentPlayerController: any;
 let startDiscoveryImpl: (controller: any) => void;
-let setCastControllerImpl: (controller: any) => void;
+let bindToEngineImpl: (controller: any) => void;
 let createdControllers: any[] = [];
+let createdHandles: any[] = [];
 
 function createCastController() {
   const controller = {
@@ -12,9 +12,29 @@ function createCastController() {
     stopDiscovery: mock(() => {}),
     disconnect: mock(() => {}),
     release: mock(() => {}),
+    bindToEngine: mock(() => bindToEngineImpl(controller)),
+    unbindFromEngine: mock(() => {}),
+    deviceName: 'Living Room',
+    currentPositionMs: 0,
+    loadQueue: mock(async () => {}),
+    onSessionStarted: mock(() => {}),
+    onSessionEnded: mock(() => {}),
+    onDisconnected: mock(() => {}),
+    onQueueItemChanged: mock(() => {}),
   };
   createdControllers.push(controller);
   return controller;
+}
+
+function createOutputHandle() {
+  const handle = {
+    claim: mock(() => {}),
+    release: mock(() => {}),
+    publishQueueIndex: mock(() => {}),
+    dispose: mock(() => {}),
+  };
+  createdHandles.push(handle);
+  return handle;
 }
 
 const castFactory = {
@@ -22,15 +42,8 @@ const castFactory = {
 };
 
 const player = {
-  setCastController: mock((controller: any) => {
-    setCastControllerImpl(controller);
-    currentPlayerController = controller;
-  }),
-  clearCastController: mock(() => {
-    currentPlayerController?.release?.();
-    currentPlayerController = undefined;
-  }),
-  getCastController: mock(() => currentPlayerController),
+  engine: { engineId: 'engine-1' },
+  registerOutput: mock(() => createOutputHandle()),
 };
 
 mock.module('react-native-nitro-modules', () => ({
@@ -48,14 +61,12 @@ beforeEach(() => {
     // Best effort reset if a previous test intentionally injected a failure.
   }
 
-  currentPlayerController = undefined;
   startDiscoveryImpl = () => {};
-  setCastControllerImpl = () => {};
+  bindToEngineImpl = () => {};
   createdControllers = [];
+  createdHandles = [];
   castFactory.createCastController.mockClear();
-  player.setCastController.mockClear();
-  player.clearCastController.mockClear();
-  player.getCastController.mockClear();
+  player.registerOutput.mockClear();
 });
 
 describe('Cast lifecycle', () => {
@@ -64,18 +75,28 @@ describe('Cast lifecycle', () => {
     const second = enableCast(player as any, { appId: 'second' });
 
     expect(createdControllers).toEqual([first, second]);
+    expect(first.unbindFromEngine).toHaveBeenCalledTimes(1);
     expect(first.stopDiscovery).toHaveBeenCalledTimes(1);
     expect(first.disconnect).toHaveBeenCalledTimes(1);
     expect(first.release).toHaveBeenCalledTimes(1);
-    expect(player.clearCastController).toHaveBeenCalledTimes(1);
-    expect(player.setCastController).toHaveBeenCalledTimes(2);
+    // The superseded output must be disposed, or it would keep publishing
+    // ownership over its replacement.
+    expect(createdHandles[0].dispose).toHaveBeenCalledTimes(1);
     expect(getCastController(player as any)).toBe(second);
   });
 
-  it('releases a controller when discovery startup fails before registration', () => {
-    const setupError = new Error('discovery failed');
+  it('binds the controller to the player engine', () => {
+    const controller = enableCast(player as any, { appId: 'bound' });
+
+    // Without this the engine cannot redirect decoder commands, so notification
+    // and lock-screen transport would keep driving local playback.
+    expect(controller.bindToEngine).toHaveBeenCalledWith('engine-1');
+    expect(player.registerOutput).toHaveBeenCalledWith('cast');
+  });
+
+  it('releases the controller and the output when discovery startup fails', () => {
     startDiscoveryImpl = () => {
-      throw setupError;
+      throw new Error('discovery failed');
     };
 
     expect(() => enableCast(player as any, { appId: 'broken' })).toThrow(
@@ -86,25 +107,34 @@ describe('Cast lifecycle', () => {
     expect(controller.stopDiscovery).toHaveBeenCalledTimes(1);
     expect(controller.disconnect).toHaveBeenCalledTimes(1);
     expect(controller.release).toHaveBeenCalledTimes(1);
-    expect(player.setCastController).toHaveBeenCalledTimes(0);
+    expect(createdHandles[0].dispose).toHaveBeenCalledTimes(1);
     expect(getCastController(player as any)).toBeUndefined();
   });
 
-  it('clears the player when controller registration partially succeeds then fails', () => {
-    setCastControllerImpl = (controller) => {
-      currentPlayerController = controller;
-      throw new Error('registration failed');
+  it('releases the output when engine binding fails after discovery', () => {
+    bindToEngineImpl = () => {
+      throw new Error('binding failed');
     };
 
     expect(() => enableCast(player as any, { appId: 'partial' })).toThrow(
-      'registration failed'
+      'binding failed'
     );
 
     const controller = createdControllers[0];
     expect(controller.stopDiscovery).toHaveBeenCalledTimes(1);
-    expect(controller.disconnect).toHaveBeenCalledTimes(1);
     expect(controller.release).toHaveBeenCalledTimes(1);
-    expect(player.clearCastController).toHaveBeenCalledTimes(1);
+    // A half-registered output left claimed would report casting forever.
+    expect(createdHandles[0].dispose).toHaveBeenCalledTimes(1);
+    expect(getCastController(player as any)).toBeUndefined();
+  });
+
+  it('tears down controller and output on disable', () => {
+    const controller = enableCast(player as any, { appId: 'teardown' });
+    disableCast(player as any);
+
+    expect(controller.unbindFromEngine).toHaveBeenCalledTimes(1);
+    expect(controller.release).toHaveBeenCalledTimes(1);
+    expect(createdHandles[0].dispose).toHaveBeenCalledTimes(1);
     expect(getCastController(player as any)).toBeUndefined();
   });
 });

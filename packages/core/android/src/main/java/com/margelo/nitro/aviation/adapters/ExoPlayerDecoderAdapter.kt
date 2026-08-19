@@ -197,7 +197,6 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
 
     // MARK: - Position streaming using Flow (replaces timer)
     
-    private val positionFlow = MutableSharedFlow<Long>()
     private var positionJob: Job? = null
     private var lastReportedPosition = -1L
     private var lastPositionUpdateTime = 0L
@@ -279,8 +278,14 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
         ) {
             syncCachedPositions()
             isScrubbing = reason == Player.DISCONTINUITY_REASON_SEEK
-            // Emit immediate position update for seeks
-            positionFlow.tryEmit(newPosition.positionMs)
+
+            // startTimeUpdates only runs during playback, so while paused there
+            // is no collector and a seek would never reach the engine: the
+            // reported position would stay at the pre-seek value, freezing the
+            // UI and making the next relative seek recompute from a stale base.
+            if (positionJob == null) {
+                emitPositionNow(newPosition.positionMs)
+            }
         }
 
         override fun onEvents(player: Player, events: Player.Events) {
@@ -679,6 +684,11 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
                         }
                     }
                     exoPlayer?.addListener(listener)
+                    // combine() produces nothing until every source has emitted
+                    // once. This flow is created from onIsPlayingChanged, so the
+                    // next listener callback may be far off or never arrive during
+                    // steady playback — seed it so position starts flowing now.
+                    trySend(exoPlayer?.currentPosition ?: 0L)
                     awaitClose { exoPlayer?.removeListener(listener) }
                 },
                 
@@ -703,6 +713,33 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
             .collect { position ->
                 handlePositionUpdate(position)
             }
+        }
+    }
+
+    /**
+     * Pushes a position straight to the callbacks, bypassing the streaming
+     * throttle. For discontinuities that land while the position job is not
+     * running — a seek while paused, most obviously.
+     */
+    private fun emitPositionNow(posMs: Long) {
+        val player = exoPlayer ?: return
+        // Every player read happens here, on the application thread. ExoPlayer
+        // asserts its access thread, and callbackHandler is a different one —
+        // reading inside the post below throws.
+        val durMs = player.duration.takeIf { it > 0 } ?: 0L
+        val isLive = isLiveStream
+
+        lastReportedPosition = posMs
+        lastPositionUpdateTime = System.currentTimeMillis()
+
+        callbackHandler.post {
+            callbacks.onTimeUpdate?.invoke(
+                posMs.toDouble(),
+                durMs.toDouble(),
+                0.0,
+                durMs.toDouble(),
+                isLive
+            )
         }
     }
 

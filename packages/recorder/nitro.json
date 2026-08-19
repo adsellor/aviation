@@ -1,0 +1,17 @@
+{
+  "cxxNamespace": ["aviation", "recorder"],
+  "ios": {
+    "iosModuleName": "AviationRecorder"
+  },
+  "android": {
+    "androidNamespace": ["aviation", "recorder"],
+    "androidCxxLibName": "AviationRecorder"
+  },
+  "autolinking": {
+    "RecorderFactory": {
+      "swift": "HybridRecorderFactory",
+      "kotlin": "HybridRecorderFactory"
+    }
+  },
+  "ignorePaths": ["node_modules"]
+}

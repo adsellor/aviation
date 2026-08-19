@@ -1,4 +1,5 @@
 import type { AudioSession as AudioSessionHybrid } from '../specs/AudioSession.nitro';
+import { AviationError } from '../errors';
 
 export type AudioFocusPolicy = 'exclusive' | 'mixWithOthers';
 
@@ -42,7 +43,8 @@ class DefaultAudioFocusArbiter implements AudioFocusArbiter {
 
   createHandle(owner: AudioFocusOwner): AudioFocusHandle {
     if (this.disposed) {
-      throw new Error(
+      throw new AviationError(
+        'DISPOSED',
         '[Aviation] Cannot create an audio focus handle after dispose.'
       );
     }
@@ -143,7 +145,10 @@ class DefaultAudioFocusArbiter implements AudioFocusArbiter {
 
   private assertLive(handle: AudioFocusHandleImpl): void {
     if (this.disposed || !this.handles.has(handle)) {
-      throw new Error('[Aviation] Audio focus handle is no longer active.');
+      throw new AviationError(
+        'DISPOSED',
+        '[Aviation] Audio focus handle is no longer active.'
+      );
     }
   }
 }
@@ -174,7 +179,8 @@ class AudioFocusHandleImpl implements AudioFocusHandle {
 
   request(): Promise<void> {
     if (this.disposed) {
-      throw new Error(
+      throw new AviationError(
+        'DISPOSED',
         `[Aviation:${this.owner.playerId}] Audio focus handle is disposed.`
       );
     }

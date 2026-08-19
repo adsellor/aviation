@@ -1,6 +1,7 @@
 /// <reference types="bun-types" />
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test';
 import React from 'react';
+import type { AviationError as AviationErrorType } from '../errors';
 
 (globalThis as any).__DEV__ = false;
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -63,6 +64,7 @@ type TestSession = {
   activate: ReturnType<typeof mock>;
   deactivate: ReturnType<typeof mock>;
   onRouteChange: ReturnType<typeof mock>;
+  routeChange?: (reason: string, previousRoute: string) => void;
 };
 
 let createdEngines: TestEngine[] = [];
@@ -165,7 +167,11 @@ function createSession(): TestSession {
   const session = {
     activate: mock(() => activateImpl(session)),
     deactivate: mock(() => deactivateImpl(session)),
-    onRouteChange: mock(() => {}),
+    onRouteChange: mock(
+      (cb: (reason: string, previousRoute: string) => void) => {
+        session.routeChange = cb;
+      }
+    ),
   } as TestSession;
 
   createdSessions.push(session);
@@ -207,29 +213,6 @@ function createAdsController() {
   };
 }
 
-function createCastController() {
-  const callbacks: {
-    sessionStarted?: () => void;
-  } = {};
-
-  return {
-    callbacks,
-    isConnected: false,
-    deviceName: 'Living Room',
-    currentPositionMs: 0,
-    loadMedia: mock(async () => {}),
-    loadQueue: mock(async () => {}),
-    seekTo: mock(() => {}),
-    onSessionStarted: mock((callback: () => void) => {
-      callbacks.sessionStarted = callback;
-    }),
-    onSessionEnded: mock(() => {}),
-    onDisconnected: mock(() => {}),
-    onQueueItemChanged: mock(() => {}),
-    release: mock(() => {}),
-  };
-}
-
 mock.module('react-native-nitro-modules', () => ({
   NitroModules: {
     createHybridObject: (name: string) => {
@@ -262,6 +245,7 @@ mock.module('react-native-nitro-modules', () => ({
 }));
 
 const { createAviation } = await import('../Aviation');
+const { AviationError } = await import('../errors');
 const { AviationProvider } = await import('../AviationContext');
 const { useAviationReady } = await import('../hooks/useAviationReady');
 const { useAdState } = await import('../hooks/useAdState');
@@ -330,12 +314,18 @@ describe('Aviation', () => {
     expect(secondListener).toHaveBeenCalledTimes(0);
   });
 
-  it('rejects duplicate live player ids', async () => {
+  it('rejects duplicate live player ids with a typed AviationError', async () => {
     const aviation = createTestAviation();
 
     await aviation.createPlayer({ id: 'main' });
 
-    await expect(aviation.createPlayer({ id: 'main' })).rejects.toThrow(
+    const err = await aviation.createPlayer({ id: 'main' }).then(
+      () => null,
+      (e) => e
+    );
+    expect(err).toBeInstanceOf(AviationError);
+    expect((err as AviationErrorType).code).toBe('PLAYER_EXISTS');
+    expect((err as AviationErrorType).message).toContain(
       "Player 'main' already exists"
     );
   });
@@ -373,7 +363,7 @@ describe('Aviation', () => {
     expect(sessionAt(0).deactivate).toHaveBeenCalledTimes(0);
   });
 
-  it('tears down a plugin that throws during setup', async () => {
+  it('isolates a non-critical plugin whose setup throws', async () => {
     const aviation = createTestAviation();
     const setupError = new Error('plugin failed');
     const plugin = {
@@ -384,15 +374,89 @@ describe('Aviation', () => {
       teardown: mock(() => {}),
     };
 
-    await expect(
-      aviation.createPlayer({ id: 'main', plugins: [plugin] })
-    ).rejects.toThrow('plugin failed');
+    const player = await aviation.createPlayer({
+      id: 'main',
+      plugins: [plugin],
+    });
 
     expect(plugin.setup).toHaveBeenCalledTimes(1);
     const setupCalls = plugin.setup.mock.calls as unknown as Array<[any]>;
     expect(setupCalls[0]?.[0].player.id).toBe('main');
     expect(plugin.teardown).toHaveBeenCalledTimes(1);
+
+    expect(player.state).toBe('ready');
+    expect(player.hasPlugin('failing-plugin')).toBe(false);
+    expect(player.getPluginStatus('failing-plugin')).toBe('failed');
+    expect(engineAt(0).release).toHaveBeenCalledTimes(0);
+  });
+
+  it('aborts setup when a critical plugin throws', async () => {
+    const aviation = createTestAviation();
+    const setupError = new Error('critical plugin failed');
+    const plugin = {
+      name: 'critical-plugin',
+      critical: true,
+      setup: mock(() => {
+        throw setupError;
+      }),
+      teardown: mock(() => {}),
+    };
+
+    await expect(
+      aviation.createPlayer({ id: 'main', plugins: [plugin] })
+    ).rejects.toThrow('critical plugin failed');
+
+    expect(plugin.setup).toHaveBeenCalledTimes(1);
+    expect(plugin.teardown).toHaveBeenCalledTimes(1);
     expect(engineAt(0).release).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps earlier plugins when a later non-critical plugin fails', async () => {
+    const aviation = createTestAviation();
+    const events: string[] = [];
+    const first = {
+      name: 'first',
+      setup: mock(() => {}),
+      teardown: mock(() => {
+        events.push('first');
+      }),
+    };
+    const failing = {
+      name: 'failing',
+      setup: mock(() => {
+        throw new Error('nope');
+      }),
+      teardown: mock(() => {
+        events.push('failing');
+      }),
+    };
+    const last = {
+      name: 'last',
+      setup: mock(
+        ({ player }: { player: { hasPlugin(n: string): boolean } }) => {
+          if (!player.hasPlugin('first')) events.push('lost-first');
+        }
+      ),
+      teardown: mock(() => {
+        events.push('last');
+      }),
+    };
+
+    const player = await aviation.createPlayer({
+      id: 'main',
+      plugins: [first, failing, last],
+    });
+
+    expect(player.hasPlugin('first')).toBe(true);
+    expect(player.hasPlugin('last')).toBe(true);
+    expect(events).toEqual(['failing']);
+
+    await player.dispose();
+
+    // Reverse install order; the failed plugin was torn down at failure time.
+    expect(events).toEqual(['failing', 'last', 'first']);
+    expect(player.getPluginStatus('first')).toBe('absent');
+    expect(player.getPluginStatus('failing')).toBe('absent');
   });
 
   it('disposes all registered players', async () => {
@@ -684,7 +748,86 @@ describe('player-scoped controller registries', () => {
     });
   });
 
-  it('clears cast state and ignores stale cast callbacks after clearing the controller', async () => {
+  it('keeps an AirPlay route and a Cast session from clobbering each other', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    const session = sessionAt(0);
+    let latest: any;
+    let renderer: any;
+
+    function Probe() {
+      latest = useCastState(player);
+      return null;
+    }
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Probe));
+    });
+
+    // A route change puts audio on AirPlay. The local engine still plays.
+    await act(async () => {
+      session.routeChange!('newDeviceAvailable', 'Speakers');
+      await Promise.resolve();
+    });
+
+    expect(latest.isConnected).toBe(true);
+    expect(latest.device?.type).toBe('airplay');
+
+    // An output claims playback on top: it owns transport, so it wins.
+    const output = player.registerOutput('cast');
+    await act(async () => {
+      output.claim({ name: 'Living Room', type: 'chromecast' });
+      await Promise.resolve();
+    });
+
+    expect(latest.device?.type).toBe('chromecast');
+
+    // The AirPlay route drops. This used to write the shared state pair and
+    // report disconnected mid-session; the session must survive it.
+    await act(async () => {
+      session.routeChange!('oldDeviceUnavailable', 'AirPlay Speakers');
+      await Promise.resolve();
+    });
+
+    expect(latest.isConnected).toBe(true);
+    expect(latest.device?.type).toBe('chromecast');
+
+    // Only the output releasing disconnects.
+    await act(async () => {
+      output.release();
+      await Promise.resolve();
+    });
+
+    expect(latest.isConnected).toBe(false);
+
+    await act(async () => {
+      renderer?.unmount();
+    });
+  });
+
+  it('sends transport to the engine even when an output owns playback', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    const engine = engineAt(0);
+
+    const output = player.registerOutput('cast');
+    output.claim({ name: 'Living Room', type: 'chromecast' });
+
+    const pausesBefore = engine.pause.mock.calls.length;
+    await player.pause();
+    await player.stop();
+    await player.seekTo(5_000);
+
+    // Routing happens in the engine's command dispatch, which redirects to the
+    // installed playback output natively. Short-circuiting in JS would bypass
+    // the coordinator, and the state machine would stop being authoritative for
+    // app-driven commands while staying authoritative for notification ones.
+    expect(engine.pause.mock.calls.length).toBe(pausesBefore + 1);
+    expect(engine.stop).toHaveBeenCalledTimes(1);
+    expect(engine.seekTo).toHaveBeenCalledWith(5_000);
+  });
+
+  it('ignores a disposed output that keeps publishing', async () => {
     const aviation = createTestAviation();
     const player = await aviation.createPlayer({ id: 'main' });
     let latestIsConnected: boolean | undefined;
@@ -699,26 +842,26 @@ describe('player-scoped controller registries', () => {
       renderer = TestRenderer.create(React.createElement(Probe));
     });
 
-    const controller = createCastController();
-    player.setCastController(controller as any);
-    const staleSessionStartedCallback = controller.callbacks.sessionStarted!;
-
+    const output = player.registerOutput('cast');
     await act(async () => {
-      staleSessionStartedCallback();
+      output.claim({ name: 'Living Room', type: 'chromecast' });
       await Promise.resolve();
     });
 
     expect(latestIsConnected).toBe(true);
 
+    // Disposing releases the claim on the way out.
     await act(async () => {
-      player.clearCastController();
+      output.dispose();
       await Promise.resolve();
     });
 
     expect(latestIsConnected).toBe(false);
 
+    // A native callback can outlive teardown and fire against a dead handle.
+    // It must not resurrect a session that is over.
     await act(async () => {
-      staleSessionStartedCallback();
+      output.claim({ name: 'Living Room', type: 'chromecast' });
       await Promise.resolve();
     });
 
@@ -727,6 +870,22 @@ describe('player-scoped controller registries', () => {
     await act(async () => {
       renderer?.unmount();
     });
+  });
+
+  it('keeps a replaced output from publishing over its successor', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+
+    const first = player.registerOutput('cast');
+    const second = player.registerOutput('cast');
+    second.claim({ name: 'Kitchen', type: 'chromecast' });
+
+    // The superseded handle must be inert, not merely last-writer-wins.
+    first.release();
+    expect(player.store.getCastStateSnapshot().device?.name).toBe('Kitchen');
+
+    first.claim({ name: 'Bedroom', type: 'chromecast' });
+    expect(player.store.getCastStateSnapshot().device?.name).toBe('Kitchen');
   });
 });
 

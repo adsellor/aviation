@@ -39,10 +39,10 @@ private const val TAG = "Aviation.Cache"
  *   the terminal closure to pass to the decoder.
  */
 @OptIn(UnstableApi::class)
-class CacheAdapter(context: Context, private val okHttpClient: OkHttpClient) : CommandInterceptor {
+class CacheAdapter(private val appContext: Context, private val okHttpClient: OkHttpClient) : CommandInterceptor {
 
     @Volatile
-    var cacheEnabled: Boolean = true
+    var cacheEnabled: Boolean = false
 
     /** Callback for emitting cache events through C event bus. Set by bridge. */
     var cacheEventEmitter: ((type: Int, uri: String, bytes: Long) -> Unit)? = null
@@ -80,7 +80,7 @@ class CacheAdapter(context: Context, private val okHttpClient: OkHttpClient) : C
     }
 
     // Instance cache reference — initialized from singleton
-    val cache: SimpleCache = getCache(context)
+    val cache: SimpleCache = getCache(appContext)
 
     // MARK: - CommandInterceptor
 
@@ -91,8 +91,21 @@ class CacheAdapter(context: Context, private val okHttpClient: OkHttpClient) : C
         // Skip DRM and live content — by-design exclusions, not misses
         if (context.hasDrm || context.isLive) { next(); return }
 
-        // Check if content is cached
+        // Local files are already on disk, and the OkHttp upstream below cannot
+        // open a file:// URI. Recordings played back from disk hit this path.
         val contentUri = context.uri
+        val scheme = android.net.Uri.parse(contentUri).scheme
+        if (scheme == null || scheme == "file") {
+            // Skipping the cache is right — the bytes are already on disk — but
+            // the engine still needs a factory that can open them. The OkHttp
+            // upstream below cannot. Recordings played back from disk land here.
+            context.dataSourceFactory =
+                androidx.media3.datasource.DefaultDataSource.Factory(appContext)
+            next()
+            return
+        }
+
+        // Check if content is cached
         val isCached = try {
             cache.isCached(contentUri, 0, 1)
         } catch (_: Exception) { false }

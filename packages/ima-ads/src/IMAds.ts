@@ -1,5 +1,5 @@
 import { NitroModules } from 'react-native-nitro-modules';
-import { devWarn } from '@react-native-aviation/core';
+import { devWarn, AviationError } from '@react-native-aviation/core';
 import type {
   AdsConfig,
   AdsController,
@@ -87,7 +87,10 @@ function bindControllerToPlayer(
 ): void {
   const engineId = player.engine.engineId;
   if (!engineId) {
-    throw new Error('Cannot enable IMA ads before the player engine is ready.');
+    throw new AviationError(
+      'NOT_READY',
+      'Cannot enable IMA ads before the player engine is ready.'
+    );
   }
   controller.bindToEngine(engineId);
 }

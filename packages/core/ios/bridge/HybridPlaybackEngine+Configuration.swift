@@ -1,0 +1,81 @@
+import AVFoundation
+import NitroModules
+
+// Imperative preload, preload/buffer/cache config, cache management, audio session.
+// Split out of HybridPlaybackEngine.swift; shared state and helpers
+// remain on the main type.
+extension HybridPlaybackEngine {
+    // MARK: - Imperative Preload
+
+    func preload(items: [any HybridMediaItemSpec]) throws {
+        preloadAdapter?.preloadItems(items)
+    }
+
+    // MARK: - Preload Configuration
+
+    func setPreloadConfig(config: PreloadConfig) throws {
+        if let count = config.itemCount {
+            let clamped = max(1, min(5, Int(count)))
+            preloadAdapter?.itemCount = clamped
+        }
+        if let ttl = config.ttlSeconds {
+            preloadAdapter?.ttlSeconds = TimeInterval(max(30, ttl))
+        }
+    }
+
+    // MARK: - Buffer Configuration
+
+    func setBufferConfig(config: BufferConfig) throws {
+        // maxBufferMs applies to iOS (preferredForwardBufferDuration)
+        if let maxMs = config.maxBufferMs {
+            decoder?.maxBufferDuration = maxMs / 1000.0
+        }
+        // minBufferMs and playBufferMs are Android-only, no-op on iOS
+    }
+
+    // MARK: - Cache Max Size
+
+    func setCacheMaxSize(sizeBytes: Double) throws {
+        cacheAdapter.setMaxSizeBytes(Int64(sizeBytes))
+    }
+
+    // MARK: - Preload Enable/Disable
+
+    func setPreloadEnabled(enabled: Bool) throws {
+        preloadAdapter?.enabled = enabled
+    }
+
+    // MARK: - Cache Management
+
+    func clearCache() throws -> Promise<Void> {
+        let promise = Promise<Void>()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.cacheAdapter.clearCache()
+            // Evict preloaded items — they may hold cache-aware assets
+            // referencing files that were just deleted.
+            self?.preloadAdapter?.clearWarmPool()
+            DispatchQueue.main.async { [weak self] in
+                self?.safeResolve(promise)
+            }
+        }
+        return promise
+    }
+
+    func getCacheSize() throws -> Double {
+        Double(cacheAdapter.getCacheSizeBytes())
+    }
+
+    func isCached(uri: String) throws -> Bool {
+        cacheAdapter.isCached(uri: uri)
+    }
+
+    func setCacheEnabled(enabled: Bool) throws {
+        cacheAdapter.setCacheEnabled(enabled)
+    }
+
+    // MARK: - Audio Session
+
+    func setAudioSession(session _: any HybridAudioSessionSpec) throws {
+        // iOS: AVAudioSession is a global singleton. Nothing to bind per-engine.
+    }
+}

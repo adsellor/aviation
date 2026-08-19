@@ -1,0 +1,18 @@
+pluginManagement { includeBuild("../../node_modules/@react-native/gradle-plugin") }
+plugins { id("com.facebook.react.settings") }
+extensions.configure(com.facebook.react.ReactSettingsExtension){ ex -> ex.autolinkLibrariesFromCommand() }
+rootProject.name = 'AviationExample'
+include ':app'
+includeBuild('../../node_modules/@react-native/gradle-plugin')
+
+include ':react-native-aviation'
+project(':react-native-aviation').projectDir = new File(rootProject.projectDir, '../../packages/core/android')
+
+include ':react-native-aviation-cast'
+project(':react-native-aviation-cast').projectDir = new File(rootProject.projectDir, '../../packages/cast/android')
+
+include ':react-native-aviation-recorder'
+project(':react-native-aviation-recorder').projectDir = new File(rootProject.projectDir, '../../packages/recorder/android')
+
+include ':react-native-aviation-ima-ads'
+project(':react-native-aviation-ima-ads').projectDir = new File(rootProject.projectDir, '../../packages/ima-ads/android')

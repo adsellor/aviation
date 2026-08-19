@@ -4,7 +4,7 @@ import type { MediaPlugin } from './MediaPlugin';
 /**
  * Preload upcoming queue items to reduce inter-track gap.
  *
- * @example `PreloadPlugin({ preloadCount: 2, preloadBytes: 1024 * 1024 })`
+ * @example `PreloadPlugin({ itemCount: 2, ttlSeconds: 300 })`
  */
 export function PreloadPlugin(config: PreloadConfig): MediaPlugin {
   return {

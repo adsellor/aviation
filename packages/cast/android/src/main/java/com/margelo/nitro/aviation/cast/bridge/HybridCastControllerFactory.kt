@@ -35,14 +35,19 @@ class HybridCastControllerFactory : HybridCastControllerFactorySpec() {
             Log.e(TAG, "[Aviation.Cast] ERROR: ContextHolder not initialized")
             return
         }
-        CastContext.getSharedInstance(context, CastContextExecutor.executor)
-            .addOnSuccessListener { castContext ->
-                _castContext = castContext
-                Log.d(TAG, "[Aviation.Cast] CastContext initialized successfully")
-            }
-            .addOnFailureListener { e ->
-                Log.e(TAG, "[Aviation.Cast] CastContext initialization failed: ${e.message}")
-            }
+        // getSharedInstance asserts the main thread even in this async form —
+        // the executor argument only says where the returned Task runs. Nitro
+        // invokes factories on the JS thread, so hop first.
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            CastContext.getSharedInstance(context, CastContextExecutor.executor)
+                .addOnSuccessListener { castContext ->
+                    _castContext = castContext
+                    Log.d(TAG, "[Aviation.Cast] CastContext initialized successfully")
+                }
+                .addOnFailureListener { e ->
+                    Log.e(TAG, "[Aviation.Cast] CastContext initialization failed: ${e.message}")
+                }
+        }
     }
 
     override fun createCastController(config: CastConfig): HybridCastControllerSpec {

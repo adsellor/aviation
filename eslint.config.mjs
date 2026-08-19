@@ -21,6 +21,8 @@ export default defineConfig([
       '**/lib/**',
       '**/*.d.ts',
       '**/babel.config.js',
+      '**/android/build/**',
+      '**/ios/Pods/**',
       'example/index.js',
       'example/metro.config.js',
       'example/react-native.config.js',

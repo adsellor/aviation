@@ -1,0 +1,49 @@
+# Resolve react_native_pods.rb with node to allow for hoisting
+require Pod::Executable.execute_command('node', ['-p',
+  'require.resolve(
+    "react-native/scripts/react_native_pods.rb",
+    {paths: [process.argv[1]]},
+  )', __dir__]).strip
+
+platform :ios, min_ios_version_supported
+prepare_react_native_project!
+
+# Build React Native fully from source (both core and its C++ dependencies).
+#
+# RN 0.84 defaults both React core (RCT_USE_PREBUILT_RNCORE) and its native
+# dependencies/folly (RCT_USE_RN_DEP) to prebuilt frameworks. Two problems with
+# prebuilt here:
+#   1. The prebuilt React.framework already contains the RCTSwiftUI classes,
+#      which are ALSO compiled from the RCTSwiftUI/RCTSwiftUIWrapper source pods
+#      and linked into the app -> duplicate ObjC classes -> launch crash.
+#   2. Mixing source core with prebuilt deps causes folly symbol mismatches
+#      (e.g. "Undefined symbol: folly::detail::annotate_object_leaked_impl").
+# Building everything from source keeps folly/JSI/Hermes flags consistent and
+# avoids the prebuilt React.framework entirely. First build is slower.
+ENV['RCT_USE_PREBUILT_RNCORE'] = '0'
+ENV['RCT_USE_RN_DEP'] = '0'
+
+linkage = ENV['USE_FRAMEWORKS']
+if linkage != nil
+  Pod::UI.puts "Configuring Pod with #{linkage}ally linked Frameworks".green
+  use_frameworks! :linkage => linkage.to_sym
+end
+
+target 'AviationExample' do
+  config = use_native_modules!
+
+  use_react_native!(
+    :path => config[:reactNativePath],
+    # An absolute path to your application root.
+    :app_path => "#{Pod::Config.instance.installation_root}/.."
+  )
+
+  post_install do |installer|
+    react_native_post_install(
+      installer,
+      config[:reactNativePath],
+      :mac_catalyst_enabled => false,
+      # :ccache_enabled => true
+    )
+  end
+end

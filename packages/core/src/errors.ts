@@ -1,15 +1,22 @@
 /**
  * Typed error codes emitted by the Aviation playback system.
  *
- * These map to the error codes flowing from native:
+ * There are two families:
+ *
+ * **Playback codes** flow asynchronously from native and are produced by
+ * {@link mapNativeErrorCode}:
  * - C state machine: LOAD_ERROR, PLAYBACK_ERROR, BUFFER_ERROR
  * - iOS DRM adapter: DRM_CERTIFICATE_FAILED, DRM_LICENSE_FAILED, DRM_KEY_EXPIRED
  * - Android ExoPlayer: PLAYER_ERROR_* (mapped to DECODE_ERROR)
  * - Network layer: NETWORK_ERROR
+ * - Unrecognized native codes: UNKNOWN
  *
- * Unrecognized native codes are mapped to UNKNOWN.
+ * **Usage codes** are thrown synchronously by the JS API surface when it is
+ * called incorrectly (wrong lifecycle state, missing setup, disposed handle,
+ * etc.). These never carry a `nativeCode` and are never retryable.
  */
 export type AviationErrorCode =
+  // Playback codes (from native, via mapNativeErrorCode)
   | 'LOAD_ERROR'
   | 'PLAYBACK_ERROR'
   | 'BUFFER_ERROR'
@@ -18,7 +25,13 @@ export type AviationErrorCode =
   | 'DRM_LICENSE_FAILED'
   | 'DRM_CERTIFICATE_FAILED'
   | 'DRM_KEY_EXPIRED'
-  | 'UNKNOWN';
+  | 'UNKNOWN'
+  // Usage codes (thrown synchronously by the JS API surface)
+  | 'NOT_READY'
+  | 'INVALID_STATE'
+  | 'DISPOSED'
+  | 'PLAYER_EXISTS'
+  | 'NO_PLAYER';
 
 /**
  * Set of error codes that are typically transient and worth retrying.
@@ -63,6 +76,7 @@ export class AviationError extends Error {
   /**
    * The raw error code string from the native layer before mapping.
    * Useful for debugging platform-specific issues (e.g. `"PLAYER_ERROR_1001"`).
+   * Empty for usage errors thrown by the JS API surface.
    */
   readonly nativeCode: string;
 
@@ -72,7 +86,7 @@ export class AviationError extends Error {
    */
   readonly isRetryable: boolean;
 
-  constructor(code: AviationErrorCode, message: string, nativeCode: string) {
+  constructor(code: AviationErrorCode, message: string, nativeCode = '') {
     super(message);
     this.name = 'AviationError';
     this.code = code;

@@ -131,9 +131,12 @@ export function usePlayerActions(playerArg?: AviationPlayer): PlayerActions {
               }
             );
           }
-          return engine.play();
+          // Player-level: routes to the receiver while casting.
+          return player.play();
         }
 
+        // No cast special-case here: a load goes to the engine, and the engine
+        // redirects it to whichever output owns playback.
         const item =
           typeof uriOrConfig === 'string'
             ? MediaItem.fromUri(uriOrConfig)
@@ -142,23 +145,23 @@ export function usePlayerActions(playerArg?: AviationPlayer): PlayerActions {
       },
 
       pause: async (): Promise<void> => {
-        return player.engine.pause();
+        return player.pause();
       },
 
       stop: async (): Promise<void> => {
-        return player.engine.stop();
+        return player.stop();
       },
 
       seekTo: async (positionMs: number): Promise<void> => {
-        return player.engine.seekTo(positionMs);
+        return player.seekTo(positionMs);
       },
 
       skipToNext: async (): Promise<void> => {
-        return player.engine.skipToNext();
+        return player.skipToNext();
       },
 
       skipToPrevious: async (): Promise<void> => {
-        return player.engine.skipToPrevious();
+        return player.skipToPrevious();
       },
 
       skipToIndex: async (index: number, autoPlay = true): Promise<void> => {

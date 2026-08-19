@@ -166,10 +166,36 @@ export interface CastController
   /** Set playback rate on Cast receiver (0.5 to 2.0). */
   setPlaybackRate(rate: number): void;
 
+  // ─── Engine binding ────────────────────────────────────────────
+
+  /**
+   * Binds to a playback engine by id, so the receiver can take over playback
+   * natively: while a session is live the engine redirects its decoder commands
+   * here instead of to the local decoder, and this controller reports the
+   * receiver's position and state back.
+   *
+   * Native binding is what makes notification and lock-screen controls work
+   * while casting — those never reach JS.
+   */
+  bindToEngine(engineId: string): void;
+  unbindFromEngine(): void;
+
   // ─── Position (for session transfer) ───────────────────────────
 
   /** Last known playback position on Cast device in milliseconds. */
   readonly currentPositionMs: number;
+
+  /**
+   * Called about once a second while media is loaded on the receiver, with the
+   * receiver's playback position and the item's total duration in milliseconds.
+   * `durationMs` is 0 for live streams and before the receiver reports one.
+   *
+   * Backed by RemoteMediaClient.addProgressListener on Android and by a
+   * main-thread timer on iOS, whose Cast SDK has no progress callback.
+   */
+  onProgressUpdated(
+    callback: (positionMs: number, durationMs: number) => void
+  ): void;
 }
 
 // ─── Factory ────────────────────────────────────────────────────────

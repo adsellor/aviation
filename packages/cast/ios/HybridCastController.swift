@@ -19,6 +19,128 @@ import UIKit
  * by ARC and session callbacks never fire.
  */
 class HybridCastController: HybridCastControllerSpec {
+    // MARK: - Engine binding
+
+    /// Identity token for the engine's owner-keyed playback output.
+    private let outputToken = NSObject()
+    private var boundAttachment: AviationEngineAttachment?
+    private lazy var outputBridge = CastPlaybackOutput(controller: self)
+
+    func bindToEngine(engineId: String) throws {
+        releaseBinding()
+        guard let attachment = AviationEngineRegistry.attachment(engineId: engineId) else { return }
+        boundAttachment = attachment
+        // Records the engine only. The output is installed when a session
+        // actually owns playback and removed the moment it does not: an
+        // installed output REPLACES the local decoder, so leaving one in place
+        // while disconnected swallows every command — the engine would never
+        // load, never play, and sit in loading forever.
+        if GCKCastContext.isSharedInstanceInitialized(),
+           GCKCastContext.sharedInstance().sessionManager.currentCastSession != nil
+        {
+            installOutput()
+        }
+    }
+
+    func unbindFromEngine() throws {
+        releaseBinding()
+    }
+
+    fileprivate func installOutput() {
+        boundAttachment?.installPlaybackOutput(withOwner: outputToken, output: outputBridge)
+    }
+
+    fileprivate func clearOutput() {
+        boundAttachment?.clearPlaybackOutput(withOwner: outputToken)
+    }
+
+    private func releaseBinding() {
+        clearOutput()
+        boundAttachment = nil
+    }
+
+    // MARK: - Output command handling
+    //
+    // Each is a no-op without a session, so an installed-but-idle output cannot
+    // swallow local playback.
+
+    func outputLoad(uri: String, metadata: [String: String], startPositionMs: Double) {
+        guard GCKCastContext.isSharedInstanceInitialized() else { return }
+        guard let client = GCKCastContext.sharedInstance().sessionManager.currentCastSession?.remoteMediaClient
+        else { return }
+
+        // The receiver already holds the queue from the session-start transfer,
+        // so a load for an item it knows is a jump, not a replacement — loading
+        // it fresh would discard the rest of the queue.
+        // GCKMediaStatus exposes the queue by index rather than as an array.
+        if let status = client.mediaStatus {
+            for index in 0 ..< status.queueItemCount {
+                guard let item = status.queueItem(at: index) else { continue }
+                if item.mediaInformation.contentID == uri {
+                    client.queueJumpToItem(withID: item.itemID)
+                    return
+                }
+            }
+        }
+
+        let gckMetadata = GCKMediaMetadata(metadataType: .generic)
+        if let title = metadata["title"] { gckMetadata.setString(title, forKey: kGCKMetadataKeyTitle) }
+        if let artist = metadata["artist"] { gckMetadata.setString(artist, forKey: kGCKMetadataKeyArtist) }
+        if let artwork = metadata["artworkUri"], let url = URL(string: artwork) {
+            gckMetadata.addImage(GCKImage(url: url, width: 0, height: 0))
+        }
+
+        let builder = GCKMediaInformationBuilder(contentURL: URL(string: uri)!)
+        builder.contentType = metadata["mimeType"] ?? "video/mp4"
+        builder.streamType = .buffered
+        builder.metadata = gckMetadata
+
+        let options = GCKMediaLoadOptions()
+        options.autoplay = true
+        options.playPosition = startPositionMs / 1000.0
+        client.loadMedia(builder.build(), with: options)
+    }
+
+    func outputCommand(_ body: (GCKRemoteMediaClient) -> Void) {
+        guard GCKCastContext.isSharedInstanceInitialized() else { return }
+        guard let client = GCKCastContext.sharedInstance().sessionManager.currentCastSession?.remoteMediaClient
+        else { return }
+        body(client)
+    }
+
+    /// Reports receiver progress to the engine as a decoder time update, so the
+    /// coordinator — and everything downstream of it — stays right while the
+    /// receiver owns playback.
+    func reportProgress(positionMs: Double, durationMs: Double) {
+        let isLive = durationMs <= 0
+        boundAttachment?.reportOutputTime(
+            currentMs: positionMs,
+            durationMs: durationMs,
+            seekableStartMs: 0,
+            seekableEndMs: isLive ? positionMs : durationMs,
+            isLive: isLive
+        )
+    }
+
+    /// Receiver playback state, as a decoder state change.
+    ///
+    /// `idle` is deliberately unmapped: a receiver reports it both before a load
+    /// and after one finishes, so honouring it would drop the engine to idle on
+    /// every transfer.
+    func reportPlayerState(_ playerState: GCKMediaPlayerState) {
+        let state: AviationOutputState?
+        switch playerState {
+        case .playing: state = .playing
+        case .paused: state = .paused
+        case .buffering: state = .buffering
+        case .loading: state = .loading
+        default: state = nil
+        }
+        if let state {
+            boundAttachment?.reportOutputState(state.rawValue)
+        }
+    }
+
     // MARK: - HybridObject
 
     var memorySize: Int { MemoryLayout<HybridCastController>.size + 256 }
@@ -30,6 +152,9 @@ class HybridCastController: HybridCastControllerSpec {
     private var _listenerRegistered = false
     fileprivate var isReleased = false
     fileprivate var listenerGeneration = 0
+
+    /// Receiver progress tick. Matches Android's addProgressListener period.
+    private static let progressInterval: TimeInterval = 1.0
 
     /// Registers the delegate bridge as a GCKSessionManagerListener.
     /// Guards against double-registration and uninitialized GCKCastContext.
@@ -61,6 +186,7 @@ class HybridCastController: HybridCastControllerSpec {
     // MARK: - Session event handler (called by delegate bridge)
 
     fileprivate func handleSessionStarted() {
+        installOutput()
         guard !isReleased else { return }
         // Re-register remoteMediaClient listener for the new session
         if _onVolumeChanged != nil || _onMediaStatusUpdated != nil || _onQueueItemChanged != nil {
@@ -151,6 +277,7 @@ class HybridCastController: HybridCastControllerSpec {
     func release() throws {
         isReleased = true
         listenerGeneration += 1
+        releaseBinding()
         unregisterRemoteMediaClientListener()
         if _listenerRegistered, GCKCastContext.isSharedInstanceInitialized() {
             GCKCastContext.sharedInstance().sessionManager.remove(_delegateBridge)
@@ -162,6 +289,7 @@ class HybridCastController: HybridCastControllerSpec {
         _onVolumeChanged = nil
         _onMediaStatusUpdated = nil
         _onQueueItemChanged = nil
+        _onProgressUpdated = nil
         _lastCastItemId = 0
     }
 
@@ -229,12 +357,69 @@ class HybridCastController: HybridCastControllerSpec {
         client.add(_delegateBridge)
         registeredRemoteMediaClient = client
         _remoteMediaClientListenerRegistered = true
+        startProgressTimer()
     }
 
     private func unregisterRemoteMediaClientListener() {
         registeredRemoteMediaClient?.remove(_delegateBridge)
         registeredRemoteMediaClient = nil
         _remoteMediaClientListenerRegistered = false
+        stopProgressTimer()
+    }
+
+    // MARK: - Progress
+
+    fileprivate var _onProgressUpdated: ((_ positionMs: Double, _ durationMs: Double) -> Void)?
+    private var progressTimer: Timer?
+
+    func onProgressUpdated(callback: @escaping (_ positionMs: Double, _ durationMs: Double) -> Void) throws {
+        _onProgressUpdated = callback
+        registerRemoteMediaClientListener()
+    }
+
+    /// GCKRemoteMediaClient exposes approximateStreamPosition but no progress
+    /// callback, so parity with Android's addProgressListener means driving the
+    /// tick ourselves. Scheduled in .common mode so it survives scroll tracking.
+    private func startProgressTimer() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !isReleased, progressTimer == nil else { return }
+            let timer = Timer(timeInterval: Self.progressInterval, repeats: true) { [weak self] _ in
+                self?.emitProgress()
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            progressTimer = timer
+        }
+    }
+
+    private func stopProgressTimer() {
+        DispatchQueue.main.async { [weak self] in
+            self?.progressTimer?.invalidate()
+            self?.progressTimer = nil
+        }
+    }
+
+    /// release() stops the timer, but a controller dropped without it would
+    /// leave a repeating timer on the run loop. Timers must be invalidated on
+    /// the thread that scheduled them, so capture it rather than touching self.
+    deinit {
+        let timer = progressTimer
+        DispatchQueue.main.async { timer?.invalidate() }
+    }
+
+    private func emitProgress() {
+        guard !isReleased, _onProgressUpdated != nil else { return }
+        guard GCKCastContext.isSharedInstanceInitialized() else { return }
+        guard let client = GCKCastContext.sharedInstance().sessionManager.currentCastSession?.remoteMediaClient,
+              let mediaStatus = client.mediaStatus
+        else { return }
+
+        let positionMs = Double(client.approximateStreamPosition()) * 1000.0
+        // Live streams report a non-finite duration; normalise to 0 like Android.
+        let duration = mediaStatus.mediaInformation?.streamDuration ?? 0
+        let durationMs = duration.isFinite && duration > 0 ? duration * 1000.0 : 0
+
+        reportProgress(positionMs: positionMs, durationMs: durationMs)
+        dispatchIfActive { $0._onProgressUpdated?(positionMs, durationMs) }
     }
 
     // MARK: - Queue Management
@@ -412,6 +597,7 @@ class CastControllerDelegateBridge: NSObject, GCKSessionManagerListener, GCKRemo
     func sessionManager(_: GCKSessionManager,
                         didEnd _: GCKCastSession, withError _: Error?)
     {
+        controller?.clearOutput()
         controller?.dispatchIfActive {
             $0._onSessionEnded?()
         }
@@ -420,6 +606,7 @@ class CastControllerDelegateBridge: NSObject, GCKSessionManagerListener, GCKRemo
     func sessionManager(_: GCKSessionManager,
                         didFailToStart _: GCKCastSession, withError _: Error)
     {
+        controller?.clearOutput()
         controller?.dispatchIfActive {
             $0._onDisconnected?()
         }
@@ -428,6 +615,7 @@ class CastControllerDelegateBridge: NSObject, GCKSessionManagerListener, GCKRemo
     func sessionManager(_: GCKSessionManager,
                         didSuspend _: GCKCastSession, with _: GCKConnectionSuspendReason)
     {
+        controller?.clearOutput()
         controller?.dispatchIfActive {
             $0._onDisconnected?()
         }
@@ -438,6 +626,8 @@ class CastControllerDelegateBridge: NSObject, GCKSessionManagerListener, GCKRemo
     func remoteMediaClient(_: GCKRemoteMediaClient, didUpdate mediaStatus: GCKMediaStatus?) {
         guard let mediaStatus, let controller else { return }
         guard !controller.isReleased else { return }
+
+        controller.reportPlayerState(mediaStatus.playerState)
 
         // Volume callback
         let volume = Double(mediaStatus.volume)
@@ -471,5 +661,48 @@ class CastControllerDelegateBridge: NSObject, GCKSessionManagerListener, GCKRemo
                 $0._onQueueItemChanged?(Double(currentItemId))
             }
         }
+    }
+}
+
+// MARK: - ObjC bridge for the engine's playback output
+
+/// Crosses the ObjC boundary on the controller's behalf.
+///
+/// `HybridCastController` cannot conform to `AviationPlaybackOutput` directly:
+/// it is a Nitro spec subclass, and the engine holds its output strongly, which
+/// would retain the controller past `release()`. This holds the controller
+/// weakly instead.
+final class CastPlaybackOutput: NSObject, AviationPlaybackOutput {
+    private weak var controller: HybridCastController?
+
+    init(controller: HybridCastController) {
+        self.controller = controller
+    }
+
+    func outputLoad(withUri uri: String, metadata: [String: String], startPositionMs: Double) {
+        controller?.outputLoad(uri: uri, metadata: metadata, startPositionMs: startPositionMs)
+    }
+
+    func outputPlay() { controller?.outputCommand { $0.play() } }
+    func outputPause() { controller?.outputCommand { $0.pause() } }
+    func outputSeek(to positionMs: Double) {
+        controller?.outputCommand { client in
+            let options = GCKMediaSeekOptions()
+            options.interval = positionMs / 1000.0
+            client.seek(with: options)
+        }
+    }
+
+    func outputStop() { controller?.outputCommand { $0.stop() } }
+    func outputSetRate(_ rate: Double) {
+        controller?.outputCommand { $0.setPlaybackRate(Float(max(0.5, min(2.0, rate)))) }
+    }
+
+    func outputSetVolume(_ volume: Double) {
+        controller?.outputCommand { $0.setStreamVolume(Float(max(0.0, min(1.0, volume)))) }
+    }
+
+    func outputSetMuted(_ muted: Bool) {
+        controller?.outputCommand { $0.setStreamMuted(muted) }
     }
 }

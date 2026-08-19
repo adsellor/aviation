@@ -41,6 +41,14 @@ apply plugin: "com.facebook.react"
 android {
   namespace "com.margelo.nitro.aviation"
 
+  testOptions {
+    unitTests {
+      // Robolectric needs the merged resources/manifest to build its sandbox.
+      includeAndroidResources = true
+      returnDefaultValues = true
+    }
+  }
+
   ndkVersion getExtOrDefault("ndkVersion")
   compileSdkVersion getExtOrDefault("compileSdkVersion")
 
@@ -133,4 +141,15 @@ dependencies {
 
   // Guava (ListenableFuture for MediaSession callbacks)
   implementation "com.google.guava:guava:33.4.0-android"
+
+  // JVM unit tests. ExoPlayerDecoderAdapter is a plain class implementing the
+  // DecoderPort interface — no Nitro HybridObject base, so no JNI init — which
+  // is why it is testable on the host JVM where the engine is not. Robolectric
+  // supplies the Context/Looper and media3's test-utils supply a FakeMediaSource
+  // so nothing has to decode real media. See UNIT_TESTING.md.
+  testImplementation "junit:junit:4.13.2"
+  testImplementation "org.robolectric:robolectric:4.14.1"
+  testImplementation "androidx.test:core:1.6.1"
+  testImplementation "androidx.media3:media3-test-utils:$media3Version"
+  testImplementation "androidx.media3:media3-test-utils-robolectric:$media3Version"
 }

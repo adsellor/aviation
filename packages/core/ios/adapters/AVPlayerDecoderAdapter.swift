@@ -208,9 +208,15 @@ class AVPlayerDecoderAdapter: NSObject, DecoderPort {
 
         avPlayer?.replaceCurrentItem(with: playerItem)
 
+        // A file already on disk has nothing to stall on. Leaving stall
+        // minimisation on makes AVPlayer withhold playback while it decides
+        // it has buffered enough, which measures as ~1s before the first
+        // frame of a local recording. Set per load — it has to follow the
+        // item, not the player's lifetime.
+        avPlayer?.automaticallyWaitsToMinimizeStalling = !asset.url.isFileURL
+
         // Set up time-control-status KVO on first load
         if timeControlStatusObservation == nil {
-            avPlayer?.automaticallyWaitsToMinimizeStalling = true
             observePlayerTimeControlStatus()
         }
 

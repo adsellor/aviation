@@ -118,16 +118,10 @@ interface CommandGuard {
 class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     companion object {
-        // CommandType ordinals (from aviation_types.h)
-        private const val CMD_DECODER_LOAD = 0
-        private const val CMD_DECODER_PLAY = 1
-        private const val CMD_DECODER_PAUSE = 2
-        private const val CMD_DECODER_SEEK = 3
-        private const val CMD_DECODER_STOP = 4
-        private const val CMD_DECODER_DESTROY = 5
-        private const val CMD_DECODER_SET_RATE = 6
-        private const val CMD_DECODER_SET_VOLUME = 7
-        private const val CMD_DECODER_SET_MUTED = 8
+        // Decoder command ordinals live in DecoderCommandRouting, next to the
+        // policy that routes them.
+
+        // Remaining CommandType ordinals (from aviation_types.h)
         private const val CMD_AUDIO_SESSION_ACTIVATE = 9
         private const val CMD_AUDIO_SESSION_DEACTIVATE = 10
         private const val CMD_VIDEO_SURFACE_ATTACH = 14
@@ -179,10 +173,57 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     private val drmAdapter = DRMAdapter()
     private lateinit var preloadAdapter: PreloadAdapter
 
-    // MARK: - IMA integration (set by HybridIMAdsController.attachToEngine)
+    // MARK: - Plugin hooks
 
-    var commandGuard: CommandGuard? = null
-    var imaItemChangedCallback: (() -> Unit)? = null
+    /**
+     * Owner-keyed so two plugin packages — IMA and the recorder, say — cannot
+     * strip each other's guard. A bare slot would let whichever unbinds last
+     * clear a guard it never installed, silently un-suppressing play and seek
+     * mid-ad-break. Mirrors the iOS installCommandGuard(owner:)/
+     * clearCommandGuard(owner:) contract.
+     */
+    @Volatile private var commandGuardOwner: Any? = null
+    @Volatile private var commandGuard: CommandGuard? = null
+
+    fun installCommandGuard(owner: Any, guard: CommandGuard) {
+        commandGuardOwner = owner
+        commandGuard = guard
+    }
+
+    /** No-op unless [owner] still holds the guard. */
+    fun clearCommandGuard(owner: Any) {
+        if (commandGuardOwner !== owner) return
+        commandGuardOwner = null
+        commandGuard = null
+    }
+
+    private fun shouldSuppressCommand(commandType: Int): Boolean =
+        commandGuard?.shouldSuppressCommand(commandType) == true
+
+    /**
+     * The output that currently owns playback, if any. Owner-keyed on the same
+     * reasoning as the command guard: whichever package installed it is the only
+     * one that may take it away.
+     */
+    @Volatile private var outputOwner: Any? = null
+    @Volatile private var output: com.margelo.nitro.aviation.ports.PlaybackOutputPort? = null
+
+    fun installPlaybackOutput(
+        owner: Any,
+        port: com.margelo.nitro.aviation.ports.PlaybackOutputPort
+    ) {
+        outputOwner = owner
+        output = port
+        wireOutputCallbacks(port)
+    }
+
+    /** No-op unless [owner] still holds the output. */
+    fun clearPlaybackOutput(owner: Any) {
+        if (outputOwner !== owner) return
+        output?.let { detachCallbacks(it.callbacks) }
+        outputOwner = null
+        output = null
+    }
 
     // MARK: - Threading
 
@@ -265,6 +306,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     private val queueChangeCallbacks = ArrayList<() -> Unit>()
     private val playbackMetricCallbacks = ArrayList<(PlaybackMetricEvent) -> Unit>()
     private val tracksAvailableCallbacks = ArrayList<(AvailableTracks) -> Unit>()
+    private val itemChangeCallbacks = ArrayList<() -> Unit>()
 
     // MARK: - Track state (cached for sync property reads)
 
@@ -360,6 +402,41 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     init {
         // Register for memory pressure events (must be after memoryCallbacks is initialized)
         context.registerComponentCallbacks(memoryCallbacks)
+
+        // Last init block on purpose: the registry is global, so `this` must be
+        // fully constructed before anything can look it up.
+        com.margelo.nitro.aviation.AviationEngineRegistry.register(this)
+    }
+
+    /**
+     * Wire an output's callbacks into the coordinator. Position and state from a
+     * remote output must reach the state machine exactly as the decoder's do, or
+     * the machine would keep reporting whatever the (idle) local decoder last said.
+     */
+    private fun wireOutputCallbacks(
+        port: com.margelo.nitro.aviation.ports.PlaybackOutputPort
+    ) {
+        port.callbacks.onStateChanged = { decoderState ->
+            coordinator.onDecoderStateChanged(decoderState.ordinal)
+        }
+        port.callbacks.onTimeUpdate = { currentMs, durationMs, seekStart, seekEnd, isLive ->
+            coordinator.onDecoderTimeUpdate(
+                currentMs = currentMs.toLong(),
+                durationMs = if (isLive) Long.MAX_VALUE else durationMs.toLong(),
+                seekableStartMs = seekStart.toLong(),
+                seekableEndMs = seekEnd.toLong(),
+                isLive = isLive
+            )
+        }
+        port.callbacks.onError = { message, code ->
+            coordinator.onDecoderError(message, code)
+        }
+    }
+
+    private fun detachCallbacks(callbacks: com.margelo.nitro.aviation.adapters.DecoderEventCallbacks) {
+        callbacks.onStateChanged = null
+        callbacks.onTimeUpdate = null
+        callbacks.onError = null
     }
 
     /** Wire the decoder adapter's callbacks to feed into the C coordinator. */
@@ -465,8 +542,100 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         // Decoder commands require a registered decoder. Non-decoder commands
         // (audio session, etc.) are handled below regardless.
         val decoder = this.decoder
+        val output = this.output
+
+        // One decision, taken in one place. routeDecoderCommand owns which
+        // commands consult the guard and which may be redirected; everything
+        // below only marshals arguments to the sink it names.
+        if (type in DecoderCommand.ALL) {
+            when (routeDecoderCommand(type, output != null, ::shouldSuppressCommand)) {
+                CommandSink.SUPPRESSED -> {
+                    if (BuildConfig.DEBUG) Log.d(TAG, "Command $type suppressed by command guard")
+                }
+                CommandSink.OUTPUT -> dispatchToOutput(type, output!!, uri, positionMs, rate, volume, muted)
+                CommandSink.DECODER -> dispatchToDecoder(type, decoder, uri, mediaType, positionMs, rate, volume, muted)
+            }
+            return
+        }
+
         when (type) {
-            CMD_DECODER_LOAD -> {
+            CMD_AUDIO_SESSION_ACTIVATE -> {
+                // Android handles audio focus via AudioAttributes on the ExoPlayer instance.
+                // No explicit session activate needed — AudioAttributes.USAGE_MEDIA is set.
+                if (BuildConfig.DEBUG) Log.d(TAG, "Audio session activate — no-op on Android (AudioAttributes handles focus)")
+            }
+            CMD_AUDIO_SESSION_DEACTIVATE -> {
+                // Android handles audio focus release via ExoPlayer lifecycle.
+                if (BuildConfig.DEBUG) Log.d(TAG, "Audio session deactivate — no-op on Android")
+            }
+            CMD_VIDEO_SURFACE_ATTACH -> {
+                // Video surface attachment handled by HybridVideoView directly
+                if (BuildConfig.DEBUG) Log.d(TAG, "Video surface attach — handled by HybridVideoView")
+            }
+            CMD_VIDEO_SURFACE_DETACH -> {
+                // Video surface detachment handled by HybridVideoView directly
+                if (BuildConfig.DEBUG) Log.d(TAG, "Video surface detach — handled by HybridVideoView")
+            }
+            else -> {
+                Log.w(TAG, "Unhandled command type: $type")
+            }
+        }
+    }
+
+    /**
+     * Marshals a command to an output. No policy here — routeDecoderCommand
+     * already decided this command belongs to the output.
+     */
+    private fun dispatchToOutput(
+        type: Int,
+        output: com.margelo.nitro.aviation.ports.PlaybackOutputPort,
+        uri: String,
+        positionMs: Long,
+        rate: Double,
+        volume: Double,
+        muted: Boolean
+    ) {
+        when (type) {
+            DecoderCommand.LOAD -> {
+                // The load pipeline is local-playback machinery — cache, warm
+                // pool, DRM, data source factories. None of it applies to a
+                // remote output, which takes the URI and metadata as-is.
+                val item = _currentItem as? com.margelo.nitro.aviation.player.HybridMediaItem
+                output.handleLoad(
+                    com.margelo.nitro.aviation.ports.OutputMedia(
+                        uri = uri,
+                        mimeType = item?.mimeType,
+                        title = item?.title,
+                        artist = item?.artist,
+                        album = item?.album,
+                        artworkUri = item?.artworkUri,
+                        startPositionMs = item?.startPositionMs
+                    )
+                )
+            }
+            DecoderCommand.PLAY -> output.handlePlay()
+            DecoderCommand.PAUSE -> output.handlePause()
+            DecoderCommand.SEEK -> output.handleSeek(positionMs.toDouble())
+            DecoderCommand.STOP -> output.handleStop()
+            DecoderCommand.SET_RATE -> output.handleSetRate(rate)
+            DecoderCommand.SET_VOLUME -> output.handleSetVolume(volume)
+            DecoderCommand.SET_MUTED -> output.handleSetMuted(muted)
+        }
+    }
+
+    /** Marshals a command to the local decoder. */
+    private fun dispatchToDecoder(
+        type: Int,
+        decoder: com.margelo.nitro.aviation.ports.DecoderPort?,
+        uri: String,
+        mediaType: Int,
+        positionMs: Long,
+        rate: Double,
+        volume: Double,
+        muted: Boolean
+    ) {
+        when (type) {
+            DecoderCommand.LOAD -> {
                 if (decoder == null) {
                     Log.w(TAG, "DECODER_LOAD — no decoder registered. Call activateDefaultDecoder() first.")
                     return
@@ -524,48 +693,14 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                     ensureSessionAttached()
                 }
             }
-            CMD_DECODER_PLAY -> {
-                // IMA command guard: suppress play during ad breaks (defense-in-depth)
-                if (commandGuard?.shouldSuppressCommand(CMD_DECODER_PLAY) == true) {
-                    if (BuildConfig.DEBUG) Log.d(TAG, "Play suppressed by command guard (ad break active)")
-                    return
-                }
-                decoder?.handlePlay()
-            }
-            CMD_DECODER_PAUSE -> decoder?.handlePause()
-            CMD_DECODER_SEEK -> {
-                // IMA command guard: suppress seek during ad breaks (defense-in-depth)
-                if (commandGuard?.shouldSuppressCommand(CMD_DECODER_SEEK) == true) {
-                    if (BuildConfig.DEBUG) Log.d(TAG, "Seek suppressed by command guard (ad break active)")
-                    return
-                }
-                decoder?.handleSeek(positionMs.toDouble())
-            }
-            CMD_DECODER_STOP -> decoder?.handleStop()
-            CMD_DECODER_DESTROY -> decoder?.handleDestroy()
-            CMD_DECODER_SET_RATE -> decoder?.handleSetRate(rate)
-            CMD_DECODER_SET_VOLUME -> decoder?.handleSetVolume(volume)
-            CMD_DECODER_SET_MUTED -> decoder?.handleSetMuted(muted, volume)
-            CMD_AUDIO_SESSION_ACTIVATE -> {
-                // Android handles audio focus via AudioAttributes on the ExoPlayer instance.
-                // No explicit session activate needed — AudioAttributes.USAGE_MEDIA is set.
-                if (BuildConfig.DEBUG) Log.d(TAG, "Audio session activate — no-op on Android (AudioAttributes handles focus)")
-            }
-            CMD_AUDIO_SESSION_DEACTIVATE -> {
-                // Android handles audio focus release via ExoPlayer lifecycle.
-                if (BuildConfig.DEBUG) Log.d(TAG, "Audio session deactivate — no-op on Android")
-            }
-            CMD_VIDEO_SURFACE_ATTACH -> {
-                // Video surface attachment handled by HybridVideoView directly
-                if (BuildConfig.DEBUG) Log.d(TAG, "Video surface attach — handled by HybridVideoView")
-            }
-            CMD_VIDEO_SURFACE_DETACH -> {
-                // Video surface detachment handled by HybridVideoView directly
-                if (BuildConfig.DEBUG) Log.d(TAG, "Video surface detach — handled by HybridVideoView")
-            }
-            else -> {
-                Log.w(TAG, "Unhandled command type: $type")
-            }
+            DecoderCommand.PLAY -> decoder?.handlePlay()
+            DecoderCommand.PAUSE -> decoder?.handlePause()
+            DecoderCommand.SEEK -> decoder?.handleSeek(positionMs.toDouble())
+            DecoderCommand.STOP -> decoder?.handleStop()
+            DecoderCommand.DESTROY -> decoder?.handleDestroy()
+            DecoderCommand.SET_RATE -> decoder?.handleSetRate(rate)
+            DecoderCommand.SET_VOLUME -> decoder?.handleSetVolume(volume)
+            DecoderCommand.SET_MUTED -> decoder?.handleSetMuted(muted, volume)
         }
     }
 
@@ -719,8 +854,14 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 val upcomingItems = resolveUpcomingItems(preloadAdapter.itemCount)
                 preloadAdapter.preloadUpcomingItems(upcomingItems)
 
-                // Trigger IMA ad request if ad tag configured
-                imaItemChangedCallback?.invoke()
+                // Native sidecars (e.g. IMA) re-arm on item change
+                val itemChangeSnapshot: List<() -> Unit>
+                synchronized(callbackLock) { itemChangeSnapshot = ArrayList(itemChangeCallbacks) }
+                if (itemChangeSnapshot.isNotEmpty()) {
+                    callbackHandler.post {
+                        for (cb in itemChangeSnapshot) cb()
+                    }
+                }
             }
 
             EVT_QUEUE_ITEM_CHANGED -> {
@@ -1064,10 +1205,13 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     override fun release() {
         released = true
+        com.margelo.nitro.aviation.AviationEngineRegistry.unregister(engineId)
         rejectPendingPromises("Engine released")
         listenerGeneration++
+        commandGuardOwner = null
         commandGuard = null
-        imaItemChangedCallback = null
+        outputOwner = null
+        output = null
         clearAllCallbacks()
 
         mainHandler.post {
@@ -1403,76 +1547,87 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     fun subscribeToStateChanges(callback: (state: PlaybackState) -> Unit): () -> Unit =
         addStateChangeListener(callback)
 
-    override fun onMediaPositionChange(callback: (position: MediaPosition) -> Unit) {
+    /**
+     * Internal item-change subscription for native sidecars. Fires on every
+     * EVT_CURRENT_ITEM_CHANGED; returns a removal closure.
+     */
+    fun subscribeToItemChanges(callback: () -> Unit): () -> Unit {
         val gen = listenerGeneration
-        val wrapped: (MediaPosition) -> Unit = { pos ->
-            if (listenerGeneration == gen) callback(pos)
+        val wrapped: () -> Unit = { if (listenerGeneration == gen) callback() }
+        synchronized(callbackLock) { itemChangeCallbacks.add(wrapped) }
+        return {
+            synchronized(callbackLock) { itemChangeCallbacks.remove(wrapped) }
         }
-        synchronized(callbackLock) { mediaPositionChangeCallbacks.add(wrapped) }
+    }
+
+    /**
+     * Register a callback into [list] under the lock, capturing the current
+     * listener generation so a callback wrapped before a clearCallbacks()
+     * generation bump goes silent. [wrap] receives an isCurrentGeneration
+     * predicate it must consult. Centralizes the generation-guard + lock
+     * scaffolding every ArrayList-backed onX registration previously repeated.
+     */
+    private fun <F> registerCallback(
+        list: MutableList<F>,
+        wrap: (isCurrentGeneration: () -> Boolean) -> F,
+    ) {
+        val gen = listenerGeneration
+        val isCurrent = { listenerGeneration == gen }
+        synchronized(callbackLock) { list.add(wrap(isCurrent)) }
+    }
+
+    override fun onMediaPositionChange(callback: (position: MediaPosition) -> Unit) {
+        registerCallback(mediaPositionChangeCallbacks) { isCurrent ->
+            { pos -> if (isCurrent()) callback(pos) }
+        }
     }
 
     override fun onCurrentItemChange(callback: (item: HybridMediaItemSpec?, source: ItemSource) -> Unit) {
-        val gen = listenerGeneration
-        val wrapped: (HybridMediaItemSpec?, ItemSource) -> Unit = { item, source ->
-            if (listenerGeneration == gen) callback(item, source)
+        registerCallback(currentItemChangeCallbacks) { isCurrent ->
+            { item, source -> if (isCurrent()) callback(item, source) }
         }
-        synchronized(callbackLock) { currentItemChangeCallbacks.add(wrapped) }
     }
 
     override fun onRemoteCommand(callback: (event: RemoteCommandEvent) -> Unit) {
-        val gen = listenerGeneration
-        val wrapped: (RemoteCommandEvent) -> Unit = { event ->
-            if (listenerGeneration == gen) callback(event)
+        registerCallback(remoteCommandCallbacks) { isCurrent ->
+            { event -> if (isCurrent()) callback(event) }
         }
-        synchronized(callbackLock) { remoteCommandCallbacks.add(wrapped) }
     }
 
     override fun onError(callback: (message: String, code: String) -> Unit) {
-        val gen = listenerGeneration
-        val wrapped: (String, String) -> Unit = { msg, code ->
-            if (listenerGeneration == gen) callback(msg, code)
+        registerCallback(errorCallbacks) { isCurrent ->
+            { msg, code -> if (isCurrent()) callback(msg, code) }
         }
-        synchronized(callbackLock) { errorCallbacks.add(wrapped) }
     }
 
     override fun onPlaybackEnded(callback: () -> Unit) {
-        val gen = listenerGeneration
-        val wrapped: () -> Unit = {
-            if (listenerGeneration == gen) callback()
+        registerCallback(playbackEndedCallbacks) { isCurrent ->
+            { if (isCurrent()) callback() }
         }
-        synchronized(callbackLock) { playbackEndedCallbacks.add(wrapped) }
     }
 
     override fun onQueueEnd(callback: () -> Unit) {
-        val gen = listenerGeneration
-        val wrapped: () -> Unit = {
-            if (listenerGeneration == gen) callback()
+        registerCallback(queueEndCallbacks) { isCurrent ->
+            { if (isCurrent()) callback() }
         }
-        synchronized(callbackLock) { queueEndCallbacks.add(wrapped) }
     }
 
     override fun onQueueChange(callback: () -> Unit) {
-        val gen = listenerGeneration
-        val wrapped: () -> Unit = {
-            if (listenerGeneration == gen) callback()
+        registerCallback(queueChangeCallbacks) { isCurrent ->
+            { if (isCurrent()) callback() }
         }
-        synchronized(callbackLock) { queueChangeCallbacks.add(wrapped) }
     }
 
     override fun onPlaybackMetric(callback: (PlaybackMetricEvent) -> Unit) {
-        val gen = listenerGeneration
-        val wrapped: (PlaybackMetricEvent) -> Unit = { event ->
-            if (listenerGeneration == gen) callback(event)
+        registerCallback(playbackMetricCallbacks) { isCurrent ->
+            { event -> if (isCurrent()) callback(event) }
         }
-        synchronized(callbackLock) { playbackMetricCallbacks.add(wrapped) }
     }
 
     override fun onTracksAvailable(callback: (AvailableTracks) -> Unit) {
-        val gen = listenerGeneration
-        val wrapped: (AvailableTracks) -> Unit = { tracks ->
-            if (listenerGeneration == gen) callback(tracks)
+        registerCallback(tracksAvailableCallbacks) { isCurrent ->
+            { tracks -> if (isCurrent()) callback(tracks) }
         }
-        synchronized(callbackLock) { tracksAvailableCallbacks.add(wrapped) }
     }
 
     // MARK: - Track Selection
@@ -1676,6 +1831,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             queueChangeCallbacks.clear()
             playbackMetricCallbacks.clear()
             tracksAvailableCallbacks.clear()
+            itemChangeCallbacks.clear()
         }
         _availableSubtitleTracks = emptyArray()
         _availableAudioTracks = emptyArray()

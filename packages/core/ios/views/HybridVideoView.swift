@@ -341,18 +341,7 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
         attachment.clearAdModeBlock = { [weak engine] in
             engine?.clearNowPlayingAdMode()
         }
-        attachment.installCommandGuardBlock = { [weak engine] owner, block in
-            engine?.installCommandGuard(owner: owner, block: block)
-        }
-        attachment.clearCommandGuardBlock = { [weak engine] owner in
-            engine?.clearCommandGuard(owner: owner)
-        }
-        attachment.domainEventSubscribeBlock = { [weak engine] callback in
-            engine?.subscribeToDomainEvents(callback: callback) ?? 0
-        }
-        attachment.domainEventUnsubscribeBlock = { [weak engine] subscriptionId in
-            engine?.unsubscribeFromDomainEvents(subscriptionId)
-        }
+        engine.configureEngineHooks(on: attachment)
         attachment.emitAdDomainEventBlock = { [weak engine] type, breakIndex, breakTimeMs, totalAdsInBreak, adId, title, durationMs, currentMs, adIndexInBreak, adTotalAdsInBreak, isSkippable, skipOffsetMs, errorMessage in
             engine?.emitAdDomainEvent(
                 type: type,
@@ -370,10 +359,6 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
                 errorMessage: errorMessage
             )
         }
-        attachment.stateChangeSubscribeBlock = { [weak engine] callback in
-            engine?.subscribeToStateChanges(callback: callback)
-        }
-
         return attachment
     }
 

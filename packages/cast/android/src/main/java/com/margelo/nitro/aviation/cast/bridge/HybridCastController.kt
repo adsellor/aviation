@@ -3,6 +3,7 @@ package com.margelo.nitro.aviation.cast.bridge
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.Keep
 import com.facebook.proguard.annotations.DoNotStrip
@@ -18,7 +19,9 @@ import com.google.android.gms.cast.framework.CastSession
 import com.google.android.gms.cast.framework.SessionManagerListener
 import com.google.android.gms.cast.framework.media.RemoteMediaClient
 import com.google.android.gms.common.images.WebImage
+import com.margelo.nitro.aviation.AviationEngineRegistry
 import com.margelo.nitro.aviation.ContextHolder
+import com.margelo.nitro.aviation.adapters.DecoderState
 import com.margelo.nitro.aviation.cast.CastMediaItem
 import com.margelo.nitro.aviation.cast.CastMediaStatus
 import com.margelo.nitro.aviation.cast.CastRepeatMode
@@ -26,6 +29,9 @@ import com.margelo.nitro.aviation.cast.HybridCastControllerSpec
 import com.margelo.nitro.core.Promise
 
 private const val TAG = "AV.Cast"
+
+/** Receiver progress tick. One second matches the Cast SDK's own UI cadence. */
+private const val PROGRESS_INTERVAL_MS = 1000L
 
 /**
  * HybridCastController — Nitro HybridObject implementing the CastController spec
@@ -40,7 +46,9 @@ private const val TAG = "AV.Cast"
  */
 @DoNotStrip
 @Keep
-class HybridCastController : HybridCastControllerSpec() {
+class HybridCastController :
+    HybridCastControllerSpec(),
+    com.margelo.nitro.aviation.ports.PlaybackOutputPort {
 
     override val memorySize: Long = 256L
 
@@ -67,14 +75,31 @@ class HybridCastController : HybridCastControllerSpec() {
      */
     private fun withCastContext(block: (CastContext) -> Unit) {
         if (released) return
-        _castContext?.let { block(it); return }
-        val context = ContextHolder.appContext ?: return
-        CastContext.getSharedInstance(context, CastContextExecutor.executor)
-            .addOnSuccessListener { castContext ->
-                if (released) return@addOnSuccessListener
-                _castContext = castContext
-                block(castContext)
-            }
+        // Every Cast SDK entry point asserts the main thread — including
+        // getSharedInstance in this Task form, where the executor argument
+        // only says where the returned Task runs. Nitro invokes hybrid methods
+        // on the JS thread, so hop before touching the SDK and hand `block`
+        // the main thread too, since its callers are SDK calls as well.
+        mainHandler.post {
+            if (released) return@post
+            _castContext?.let { block(it); return@post }
+            val context = ContextHolder.appContext ?: return@post
+            CastContext.getSharedInstance(context, CastContextExecutor.executor)
+                .addOnSuccessListener { castContext ->
+                    if (released) return@addOnSuccessListener
+                    _castContext = castContext
+                    block(castContext)
+                }
+        }
+    }
+
+    /**
+     * Every Cast SDK entry point asserts the main thread, and Nitro invokes hybrid
+     * methods on the JS thread — so every SDK mutation below hops through here.
+     * Synchronous getters can't hop, and are served from the caches instead.
+     */
+    private fun onMain(block: () -> Unit) {
+        mainHandler.post { if (!released) block() }
     }
 
     private fun postIfActive(block: () -> Unit) {
@@ -88,40 +113,58 @@ class HybridCastController : HybridCastControllerSpec() {
 
     // MARK: - SessionManagerListener
 
+    /**
+     * Cached on the main thread by the session callbacks below. Synchronous
+     * getters must never reach into sessionManager themselves: every Cast SDK
+     * accessor asserts the main thread, and Nitro reads properties from JS.
+     */
+    @Volatile private var _currentSession: CastSession? = null
+
     private val sessionListener = object : SessionManagerListener<CastSession> {
         override fun onSessionStarted(session: CastSession, sessionId: String) {
+            _currentSession = session
+            installOutput()
             if (released) return
-            // Re-register remote media client callback for the new session
-            if (_onVolumeChanged != null || _onMediaStatusUpdated != null || _onQueueItemChanged != null) {
-                unregisterRemoteMediaClientCallback()
-                registerRemoteMediaClientCallback()
-            }
+            // Registered unconditionally: onStatusUpdated backs the cached
+            // getters below, not just the JS callbacks.
+            unregisterRemoteMediaClientCallback()
+            registerRemoteMediaClientCallback()
             postIfActive { _onSessionStarted?.invoke() }
         }
 
         override fun onSessionEnded(session: CastSession, error: Int) {
+            _currentSession = null
+            clearOutput()
             postIfActive { _onSessionEnded?.invoke() }
         }
 
         override fun onSessionStartFailed(session: CastSession, error: Int) {
+            _currentSession = null
+            clearOutput()
             postIfActive { _onDisconnected?.invoke() }
         }
 
         override fun onSessionSuspended(session: CastSession, reason: Int) {
+            _currentSession = null
+            clearOutput()
             postIfActive { _onDisconnected?.invoke() }
         }
 
         override fun onSessionResumed(session: CastSession, wasSuspended: Boolean) {
+            // onSessionSuspended nulled the cache; without this the session is live
+            // but every getter reports disconnected and every command no-ops.
+            _currentSession = session
+            installOutput()
             if (released) return
-            // Re-register remote media client callback on session resume
-            if (_onVolumeChanged != null || _onMediaStatusUpdated != null || _onQueueItemChanged != null) {
-                unregisterRemoteMediaClientCallback()
-                registerRemoteMediaClientCallback()
-            }
+            // Re-point the remote media client callback at the resumed session.
+            unregisterRemoteMediaClientCallback()
+            registerRemoteMediaClientCallback()
             postIfActive { _onSessionStarted?.invoke() }
         }
 
         override fun onSessionResumeFailed(session: CastSession, error: Int) {
+            _currentSession = null
+            clearOutput()
             postIfActive { _onDisconnected?.invoke() }
         }
 
@@ -141,17 +184,134 @@ class HybridCastController : HybridCastControllerSpec() {
         withCastContext { castContext ->
             if (released || listenerGeneration != generation || _listenerRegistered) return@withCastContext
             castContext.sessionManager.addSessionManagerListener(sessionListener, CastSession::class.java)
+            // A session may already exist before we attached; seed the cache so
+            // the synchronous getters are correct straight away.
+            _currentSession = castContext.sessionManager.currentCastSession
             _listenerRegistered = true
+            registerRemoteMediaClientCallback()
         }
     }
 
     // MARK: - State
 
     override val isConnected: Boolean
-        get() = _castContext?.sessionManager?.currentCastSession != null
+        get() = _currentSession != null
 
     override val deviceName: String
-        get() = _castContext?.sessionManager?.currentCastSession?.castDevice?.friendlyName ?: ""
+        get() = _currentSession?.castDevice?.friendlyName ?: ""
+
+    // MARK: - Engine binding
+
+    /** Identity token for the engine's owner-keyed playback output. */
+    private val outputToken = Any()
+    private var boundEngineId: String? = null
+
+    override val callbacks = com.margelo.nitro.aviation.adapters.DecoderEventCallbacks()
+
+    override fun bindToEngine(engineId: String) {
+        onMain {
+            releaseBinding()
+            boundEngineId = engineId
+            // Records the engine only. The output is installed when a session
+            // actually owns playback and removed the moment it does not: an
+            // installed output REPLACES the local decoder, so leaving one in
+            // place while disconnected swallows every command — the engine
+            // would never load, never play, and sit in loading forever.
+            if (_currentSession != null) installOutput()
+        }
+    }
+
+    override fun unbindFromEngine() {
+        onMain { releaseBinding() }
+    }
+
+    private fun installOutput() {
+        val engineId = boundEngineId ?: return
+        AviationEngineRegistry.attachment(engineId)?.installPlaybackOutput(outputToken, this)
+    }
+
+    private fun clearOutput() {
+        val engineId = boundEngineId ?: return
+        AviationEngineRegistry.attachment(engineId)?.clearPlaybackOutput(outputToken)
+    }
+
+    private fun releaseBinding() {
+        clearOutput()
+        boundEngineId = null
+    }
+
+    // MARK: - PlaybackOutputPort
+    //
+    // The engine redirects its decoder commands here while a session owns
+    // playback. Each one is a no-op without a session, so an installed-but-idle
+    // output cannot swallow local playback.
+
+    override fun handleLoad(media: com.margelo.nitro.aviation.ports.OutputMedia) {
+        onMain {
+            val client = _currentSession?.remoteMediaClient ?: return@onMain
+
+            // The receiver already holds the queue from the session-start
+            // transfer, so a load for an item it knows is a jump, not a
+            // replacement — loading it fresh would discard the rest of the queue.
+            val existing = client.mediaStatus?.queueItems?.firstOrNull {
+                it.media?.contentId == media.uri
+            }
+            if (existing != null) {
+                client.queueJumpToItem(existing.itemId, null)
+                return@onMain
+            }
+
+            val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_GENERIC)
+            media.title?.let { metadata.putString(MediaMetadata.KEY_TITLE, it) }
+            media.artist?.let { metadata.putString(MediaMetadata.KEY_ARTIST, it) }
+            media.artworkUri?.let { metadata.addImage(WebImage(Uri.parse(it))) }
+
+            val info = MediaInfo.Builder(media.uri)
+                .setContentType(media.mimeType ?: "video/mp4")
+                .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
+                .setMetadata(metadata)
+                .build()
+
+            client.load(
+                MediaLoadRequestData.Builder()
+                    .setMediaInfo(info)
+                    .setAutoplay(true)
+                    .setCurrentTime((media.startPositionMs ?: 0.0).toLong())
+                    .build()
+            )
+        }
+    }
+
+    override fun handlePlay() {
+        onMain { _currentSession?.remoteMediaClient?.play() }
+    }
+
+    override fun handlePause() {
+        onMain { _currentSession?.remoteMediaClient?.pause() }
+    }
+
+    override fun handleSeek(positionMs: Double) {
+        val options = MediaSeekOptions.Builder().setPosition(positionMs.toLong()).build()
+        onMain { _currentSession?.remoteMediaClient?.seek(options) }
+    }
+
+    override fun handleStop() {
+        onMain { _currentSession?.remoteMediaClient?.stop() }
+    }
+
+    override fun handleSetRate(rate: Double) {
+        val clamped = rate.coerceIn(0.5, 2.0)
+        onMain { _currentSession?.remoteMediaClient?.setPlaybackRate(clamped) }
+    }
+
+    override fun handleSetVolume(volume: Double) {
+        val clamped = volume.coerceIn(0.0, 1.0)
+        onMain { _currentSession?.remoteMediaClient?.setStreamVolume(clamped) }
+    }
+
+    override fun handleSetMuted(muted: Boolean) {
+        onMain { _currentSession?.remoteMediaClient?.setStreamMute(muted) }
+    }
 
     // MARK: - Discovery
 
@@ -174,9 +334,6 @@ class HybridCastController : HybridCastControllerSpec() {
         imageUrl: String?,
         contentType: String?
     ): Promise<Unit> {
-        val remoteMediaClient = _castContext?.sessionManager?.currentCastSession?.remoteMediaClient
-            ?: return Promise.resolved(Unit)
-
         val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_GENERIC)
         if (title != null) {
             metadata.putString(MediaMetadata.KEY_TITLE, title)
@@ -196,27 +353,31 @@ class HybridCastController : HybridCastControllerSpec() {
             .setAutoplay(true)
             .build()
 
-        remoteMediaClient.load(requestData)
-        return Promise.resolved(Unit)
+        val promise = Promise<Unit>()
+        mainHandler.post {
+            if (!released) _currentSession?.remoteMediaClient?.load(requestData)
+            promise.resolve(Unit)
+        }
+        return promise
     }
 
     override fun pause() {
-        _castContext?.sessionManager?.currentCastSession?.remoteMediaClient?.pause()
+        onMain { _currentSession?.remoteMediaClient?.pause() }
     }
 
     override fun play() {
-        _castContext?.sessionManager?.currentCastSession?.remoteMediaClient?.play()
+        onMain { _currentSession?.remoteMediaClient?.play() }
     }
 
     override fun seekTo(positionMs: Double) {
         val options = MediaSeekOptions.Builder()
             .setPosition(positionMs.toLong())
             .build()
-        _castContext?.sessionManager?.currentCastSession?.remoteMediaClient?.seek(options)
+        onMain { _currentSession?.remoteMediaClient?.seek(options) }
     }
 
     override fun stop() {
-        _castContext?.sessionManager?.currentCastSession?.remoteMediaClient?.stop()
+        onMain { _currentSession?.remoteMediaClient?.stop() }
     }
 
     override fun disconnect() {
@@ -226,17 +387,26 @@ class HybridCastController : HybridCastControllerSpec() {
     override fun release() {
         released = true
         listenerGeneration++
-        unregisterRemoteMediaClientCallback()
-        if (_listenerRegistered) {
-            _castContext?.sessionManager?.removeSessionManagerListener(sessionListener, CastSession::class.java)
+        releaseBinding()
+        val ctx = _castContext
+        val hadSessionListener = _listenerRegistered
+        mainHandler.post {
+            unregisterRemoteMediaClientCallback()
+            if (hadSessionListener) {
+                ctx?.sessionManager?.removeSessionManagerListener(
+                    sessionListener, CastSession::class.java
+                )
+            }
         }
         _listenerRegistered = false
+        _currentSession = null
         _onSessionStarted = null
         _onSessionEnded = null
         _onDisconnected = null
         _onVolumeChanged = null
         _onMediaStatusUpdated = null
         _onQueueItemChanged = null
+        _onProgressUpdated = null
         _lastCastItemId = 0
         Log.d(TAG, "release")
     }
@@ -260,6 +430,18 @@ class HybridCastController : HybridCastControllerSpec() {
 
     // MARK: - Volume Control
 
+    /**
+     * Status snapshot, sampled on the main thread in onStatusUpdated. The
+     * synchronous getters below are read from JS and cannot hop, so they must
+     * never reach into the SDK themselves.
+     */
+    @Volatile private var _cachedVolume: Double = 0.0
+    @Volatile private var _cachedMuted: Boolean = false
+    @Volatile private var _positionSampleMs: Long = 0L
+    @Volatile private var _positionSampledAtMs: Long = 0L
+    @Volatile private var _positionAdvancing: Boolean = false
+    @Volatile private var _playbackRate: Double = 1.0
+
     private var _onVolumeChanged: ((volume: Double, muted: Boolean) -> Unit)? = null
     private var _remoteMediaClientCallbackRegistered = false
     private var registeredRemoteMediaClient: RemoteMediaClient? = null
@@ -267,12 +449,22 @@ class HybridCastController : HybridCastControllerSpec() {
     private val remoteMediaClientCallback = object : RemoteMediaClient.Callback() {
         override fun onStatusUpdated() {
             if (released) return
-            val mediaStatus = _castContext?.sessionManager?.currentCastSession?.remoteMediaClient?.mediaStatus
+            val client = _currentSession?.remoteMediaClient
+            val mediaStatus = client?.mediaStatus
 
             // Volume callback
             val volume = mediaStatus?.streamVolume ?: 0.0
             val muted = mediaStatus?.isMute ?: false
+            _cachedVolume = volume
+            _cachedMuted = muted
             postIfActive { _onVolumeChanged?.invoke(volume, muted) }
+
+            // Position basis for currentPositionMs. Re-sampled on every status
+            // change — which is exactly when play/pause/seek shifts the basis.
+            _positionSampleMs = client?.approximateStreamPosition ?: 0L
+            _positionSampledAtMs = SystemClock.elapsedRealtime()
+            _positionAdvancing = mediaStatus?.playerState == MediaStatus.PLAYER_STATE_PLAYING
+            _playbackRate = mediaStatus?.playbackRate?.takeIf { it > 0.0 } ?: 1.0
 
             // Media status callback
             val mappedStatus: CastMediaStatus = when (mediaStatus?.playerState) {
@@ -282,6 +474,17 @@ class HybridCastController : HybridCastControllerSpec() {
                 MediaStatus.PLAYER_STATE_IDLE -> CastMediaStatus.IDLE
                 else -> CastMediaStatus.IDLE
             }
+            // `idle` is deliberately unmapped: a receiver reports it both before
+            // a load and after one finishes, so honouring it would drop the
+            // engine to idle on every transfer.
+            when (mediaStatus?.playerState) {
+                MediaStatus.PLAYER_STATE_PLAYING -> DecoderState.PLAYING
+                MediaStatus.PLAYER_STATE_PAUSED -> DecoderState.PAUSED
+                MediaStatus.PLAYER_STATE_BUFFERING -> DecoderState.BUFFERING
+                MediaStatus.PLAYER_STATE_LOADING -> DecoderState.LOADING
+                else -> null
+            }?.let { callbacks.onStateChanged?.invoke(it) }
+
             postIfActive { _onMediaStatusUpdated?.invoke(mappedStatus) }
 
             // Auto-advance detection: fire when currentItemId changes to a new valid value
@@ -293,49 +496,79 @@ class HybridCastController : HybridCastControllerSpec() {
         }
     }
 
+    private var _onProgressUpdated: ((positionMs: Double, durationMs: Double) -> Unit)? = null
+
+    /**
+     * Fires on the main thread about once a second while media is loaded. Also
+     * re-anchors the position snapshot, so currentPositionMs never extrapolates
+     * more than one tick away from what the receiver actually reported.
+     */
+    private val progressListener = RemoteMediaClient.ProgressListener { progressMs, durationMs ->
+        if (released) return@ProgressListener
+        _positionSampleMs = progressMs
+        _positionSampledAtMs = SystemClock.elapsedRealtime()
+
+        // The engine treats this exactly as it treats the local decoder's time
+        // updates, so the coordinator — and everything downstream of it — stays
+        // right while the receiver owns playback.
+        val isLive = durationMs <= 0L
+        callbacks.onTimeUpdate?.invoke(
+            progressMs.toDouble(),
+            durationMs.toDouble(),
+            0.0,
+            if (isLive) progressMs.toDouble() else durationMs.toDouble(),
+            isLive
+        )
+
+        postIfActive { _onProgressUpdated?.invoke(progressMs.toDouble(), durationMs.toDouble()) }
+    }
+
+    override fun onProgressUpdated(callback: (positionMs: Double, durationMs: Double) -> Unit) {
+        _onProgressUpdated = callback
+        onMain { registerRemoteMediaClientCallback() }
+    }
+
     private fun registerRemoteMediaClientCallback() {
         if (released || _remoteMediaClientCallbackRegistered) return
-        val client = _castContext?.sessionManager?.currentCastSession?.remoteMediaClient ?: return
+        val client = _currentSession?.remoteMediaClient ?: return
         client.registerCallback(remoteMediaClientCallback)
+        client.addProgressListener(progressListener, PROGRESS_INTERVAL_MS)
         registeredRemoteMediaClient = client
         _remoteMediaClientCallbackRegistered = true
     }
 
     private fun unregisterRemoteMediaClientCallback() {
-        registeredRemoteMediaClient?.unregisterCallback(remoteMediaClientCallback)
+        registeredRemoteMediaClient?.let {
+            it.unregisterCallback(remoteMediaClientCallback)
+            it.removeProgressListener(progressListener)
+        }
         registeredRemoteMediaClient = null
         _remoteMediaClientCallbackRegistered = false
     }
 
     override val currentVolume: Double
-        get() {
-            val mediaStatus = _castContext?.sessionManager?.currentCastSession?.remoteMediaClient?.mediaStatus
-            return mediaStatus?.streamVolume ?: 0.0
-        }
+        get() = if (_currentSession == null) 0.0 else _cachedVolume
 
     override val isMuted: Boolean
-        get() {
-            val mediaStatus = _castContext?.sessionManager?.currentCastSession?.remoteMediaClient?.mediaStatus
-            return mediaStatus?.isMute ?: false
-        }
+        get() = if (_currentSession == null) false else _cachedMuted
 
     override fun setVolume(level: Double) {
         val clamped = level.coerceIn(0.0, 1.0)
-        _castContext?.sessionManager?.currentCastSession?.remoteMediaClient?.setStreamVolume(clamped)
+        onMain { _currentSession?.remoteMediaClient?.setStreamVolume(clamped) }
     }
 
     override fun setMuted(muted: Boolean) {
-        _castContext?.sessionManager?.currentCastSession?.remoteMediaClient?.setStreamMute(muted)
+        onMain { _currentSession?.remoteMediaClient?.setStreamMute(muted) }
     }
 
     override fun setDeviceVolume(level: Double) {
         val clamped = level.coerceIn(0.0, 1.0)
-        _castContext?.sessionManager?.currentCastSession?.setVolume(clamped)
+        onMain { _currentSession?.setVolume(clamped) }
     }
 
     override fun onVolumeChanged(callback: (volume: Double, muted: Boolean) -> Unit) {
         _onVolumeChanged = callback
-        registerRemoteMediaClientCallback()
+        onMain { registerRemoteMediaClientCallback() }
     }
 
     // MARK: - Queue Management
@@ -345,9 +578,6 @@ class HybridCastController : HybridCastControllerSpec() {
         startIndex: Double,
         startPositionMs: Double
     ): Promise<Unit> {
-        val remoteMediaClient = _castContext?.sessionManager?.currentCastSession?.remoteMediaClient
-            ?: return Promise.resolved(Unit)
-
         val queueItems = items.map { item ->
             val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_GENERIC)
             if (item.title != null) {
@@ -381,16 +611,20 @@ class HybridCastController : HybridCastControllerSpec() {
             .setCurrentTime(startPositionMs.toLong() / 1000L)
             .build()
 
-        remoteMediaClient.load(requestData)
-        return Promise.resolved(Unit)
+        val promise = Promise<Unit>()
+        mainHandler.post {
+            if (!released) _currentSession?.remoteMediaClient?.load(requestData)
+            promise.resolve(Unit)
+        }
+        return promise
     }
 
     override fun queueNext() {
-        _castContext?.sessionManager?.currentCastSession?.remoteMediaClient?.queueNext(null)
+        onMain { _currentSession?.remoteMediaClient?.queueNext(null) }
     }
 
     override fun queuePrev() {
-        _castContext?.sessionManager?.currentCastSession?.remoteMediaClient?.queuePrev(null)
+        onMain { _currentSession?.remoteMediaClient?.queuePrev(null) }
     }
 
     override fun setRepeatMode(mode: CastRepeatMode) {
@@ -399,12 +633,10 @@ class HybridCastController : HybridCastControllerSpec() {
             CastRepeatMode.ONE -> MediaStatus.REPEAT_MODE_REPEAT_SINGLE
             CastRepeatMode.ALL -> MediaStatus.REPEAT_MODE_REPEAT_ALL
         }
-        _castContext?.sessionManager?.currentCastSession?.remoteMediaClient?.queueSetRepeatMode(mappedMode, null)
+        onMain { _currentSession?.remoteMediaClient?.queueSetRepeatMode(mappedMode, null) }
     }
 
     override fun insertQueueItem(item: CastMediaItem, beforeItemId: Double) {
-        val remoteMediaClient = _castContext?.sessionManager?.currentCastSession?.remoteMediaClient ?: return
-
         val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_GENERIC)
         if (item.title != null) {
             metadata.putString(MediaMetadata.KEY_TITLE, item.title)
@@ -424,23 +656,28 @@ class HybridCastController : HybridCastControllerSpec() {
             .setPreloadTime(10.0)
             .build()
 
-        if (beforeItemId > 0) {
-            remoteMediaClient.queueInsertItems(arrayOf(queueItem), beforeItemId.toInt(), null)
-        } else {
-            remoteMediaClient.queueAppendItem(queueItem, null)
+        onMain {
+            val remoteMediaClient = _currentSession?.remoteMediaClient ?: return@onMain
+            if (beforeItemId > 0) {
+                remoteMediaClient.queueInsertItems(arrayOf(queueItem), beforeItemId.toInt(), null)
+            } else {
+                remoteMediaClient.queueAppendItem(queueItem, null)
+            }
         }
     }
 
     override fun removeQueueItem(itemId: Double) {
-        val remoteMediaClient = _castContext?.sessionManager?.currentCastSession?.remoteMediaClient ?: return
-        remoteMediaClient.queueRemoveItems(intArrayOf(itemId.toInt()), null)
+        onMain {
+            _currentSession?.remoteMediaClient?.queueRemoveItems(intArrayOf(itemId.toInt()), null)
+        }
     }
 
     override fun reorderQueueItems(itemIds: DoubleArray, beforeItemId: Double) {
-        val remoteMediaClient = _castContext?.sessionManager?.currentCastSession?.remoteMediaClient ?: return
         val mappedIds = IntArray(itemIds.size) { i -> itemIds[i].toInt() }
         val targetId = if (beforeItemId > 0) beforeItemId.toInt() else MediaQueueItem.INVALID_ITEM_ID
-        remoteMediaClient.queueReorderItems(mappedIds, targetId, null)
+        onMain {
+            _currentSession?.remoteMediaClient?.queueReorderItems(mappedIds, targetId, null)
+        }
     }
 
     // MARK: - Auto-advance detection
@@ -450,7 +687,7 @@ class HybridCastController : HybridCastControllerSpec() {
 
     override fun onQueueItemChanged(callback: (itemId: Double) -> Unit) {
         _onQueueItemChanged = callback
-        registerRemoteMediaClientCallback()
+        onMain { registerRemoteMediaClientCallback() }
     }
 
     // MARK: - Media Status
@@ -459,18 +696,25 @@ class HybridCastController : HybridCastControllerSpec() {
 
     override fun onMediaStatusUpdated(callback: (status: CastMediaStatus) -> Unit) {
         _onMediaStatusUpdated = callback
-        registerRemoteMediaClientCallback()
+        onMain { registerRemoteMediaClientCallback() }
     }
 
     override fun setPlaybackRate(rate: Double) {
         val clamped = rate.coerceIn(0.5, 2.0)
-        _castContext?.sessionManager?.currentCastSession?.remoteMediaClient?.setPlaybackRate(clamped)
+        onMain { _currentSession?.remoteMediaClient?.setPlaybackRate(clamped) }
     }
 
     // MARK: - Position
 
     override val currentPositionMs: Double
         get() {
-            return _castContext?.sessionManager?.currentCastSession?.remoteMediaClient?.approximateStreamPosition?.toDouble() ?: 0.0
+            if (_currentSession == null) return 0.0
+            val sampled = _positionSampleMs.toDouble()
+            if (!_positionAdvancing) return sampled
+            // Extrapolate from the last status sample the same way the SDK's own
+            // approximateStreamPosition does, so JS still sees a moving position
+            // between status updates without touching the SDK off the main thread.
+            val elapsed = (SystemClock.elapsedRealtime() - _positionSampledAtMs).toDouble()
+            return sampled + elapsed * _playbackRate
         }
 }

@@ -56,8 +56,10 @@ class CacheAdapter: NSObject {
     /// Event bus pointer for emitting cache hit/miss events through the C event bus.
     private var eventBusPtr: OpaquePointer?
 
-    /// Whether caching is enabled. When false, the interceptor passes through without action.
-    private(set) var cacheEnabled: Bool = true
+    /// Whether caching is enabled. Defaults to false — caching is opt-in via
+    /// CachePlugin or player.setCacheEnabled(true). When false, the interceptor
+    /// passes through without action.
+    private(set) var cacheEnabled: Bool = false
 
     /// Track active URLSession tasks so they can be cancelled if the loading request is cancelled.
     private var activeTasks: [URLSessionDataTask] = []
@@ -694,6 +696,12 @@ extension CacheAdapter: CommandInterceptor {
         guard !context.hasDrm, !context.isLive, !context.isVideo, !context.isAdaptiveStream else { next(); return }
 
         guard let url = URL(string: context.uri) else { next(); return }
+
+        // Local files are already on disk. Rewriting their scheme routes them
+        // through the resource loader, which only knows how to fetch over the
+        // network — the item then fails to load. Recordings played back from
+        // disk hit exactly this path.
+        guard !url.isFileURL else { next(); return }
 
         // Check cache hit
         let cacheKey = Self.cacheKey(for: url)

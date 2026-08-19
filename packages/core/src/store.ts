@@ -23,6 +23,15 @@ import type {
 type Listener = () => void;
 type ListenerSet = Set<Listener>;
 
+export interface AviationCacheEvent {
+  uri: string;
+  hit: boolean;
+  bytes: number;
+}
+
+type CacheEventListener = (event: AviationCacheEvent) => void;
+type MetricListener = (event: PlaybackMetricEvent) => void;
+
 export interface CastStateSnapshot {
   state: CastState;
   device: CastDevice | undefined;
@@ -41,9 +50,9 @@ export interface AviationStore {
   readonly isPlayingAd: boolean;
   readonly currentAdBreak: AdBreakInfo | undefined;
   readonly currentAd: AdInfo | undefined;
-  readonly lastCacheEvent:
-    | { uri: string; hit: boolean; bytes: number }
-    | undefined;
+  /** Last cache event, for sync reads. Subscribe for lossless delivery. */
+  readonly lastCacheEvent: AviationCacheEvent | undefined;
+  /** Last playback metric, for sync reads. Subscribe for lossless delivery. */
   readonly lastPlaybackMetric: PlaybackMetricEvent | undefined;
 
   getCastStateSnapshot(): CastStateSnapshot;
@@ -55,8 +64,12 @@ export interface AviationStore {
   subscribeError(cb: Listener): () => void;
   subscribeQueue(cb: Listener): () => void;
   subscribeAdState(cb: Listener): () => void;
-  subscribeCacheEvent(cb: Listener): () => void;
-  subscribePlaybackMetric(cb: Listener): () => void;
+  /**
+   * Event channels deliver every event as an argument, synchronously —
+   * unlike the snapshot subscriptions above, nothing is coalesced.
+   */
+  subscribeCacheEvent(cb: CacheEventListener): () => void;
+  subscribePlaybackMetric(cb: MetricListener): () => void;
   subscribeCastState(cb: Listener): () => void;
   /**
    * Event subscription: fires when the current item finishes playing
@@ -111,7 +124,7 @@ export function createAviationStore(
 
   let castStateSnapshot: CastStateSnapshot = { ...IDLE_CAST };
 
-  let lastCacheEvent: { uri: string; hit: boolean; bytes: number } | undefined;
+  let lastCacheEvent: AviationCacheEvent | undefined;
   let lastPlaybackMetric: PlaybackMetricEvent | undefined;
 
   const listeners = {
@@ -122,16 +135,19 @@ export function createAviationStore(
     error: new Set<Listener>(),
     queue: new Set<Listener>(),
     adState: new Set<Listener>(),
-    cacheEvent: new Set<Listener>(),
-    playbackMetric: new Set<Listener>(),
     castState: new Set<Listener>(),
     playbackEnded: new Set<Listener>(),
   };
 
+  // Event channels: every event delivered synchronously, nothing coalesced.
+  const metricListeners = new Set<MetricListener>();
+  const cacheEventListeners = new Set<CacheEventListener>();
+
   // Snapshot-backed channels re-notify together on reset so hooks re-read the
   // freshly-cleared state. Derived from `listeners` so a newly added channel is
   // included by default; `playbackEnded` is excluded because it's an event, not
-  // a snapshot — there is nothing to re-read.
+  // a snapshot — there is nothing to re-read. The metric/cache channels above
+  // are event channels and never re-notified either.
   const snapshotListenerSets = Object.entries(listeners)
     .filter(([channel]) => channel !== 'playbackEnded')
     .map(([, set]) => set);
@@ -188,6 +204,25 @@ export function createAviationStore(
 
   function notifySetSync(set: ListenerSet): void {
     set.forEach((cb) => cb());
+  }
+
+  function dispatchEvent<T>(
+    subscribers: Set<(event: T) => void>,
+    event: T
+  ): void {
+    let firstError: unknown;
+    for (const cb of Array.from(subscribers)) {
+      try {
+        cb(event);
+      } catch (listenerError) {
+        firstError ??= listenerError;
+      }
+    }
+    if (firstError !== undefined) {
+      setTimeout(() => {
+        throw firstError;
+      }, 0);
+    }
   }
 
   function subscribe(set: ListenerSet, cb: Listener): () => void {
@@ -276,8 +311,18 @@ export function createAviationStore(
     subscribeError: (cb) => subscribe(listeners.error, cb),
     subscribeQueue: (cb) => subscribe(listeners.queue, cb),
     subscribeAdState: (cb) => subscribe(listeners.adState, cb),
-    subscribeCacheEvent: (cb) => subscribe(listeners.cacheEvent, cb),
-    subscribePlaybackMetric: (cb) => subscribe(listeners.playbackMetric, cb),
+    subscribeCacheEvent: (cb) => {
+      cacheEventListeners.add(cb);
+      return () => {
+        cacheEventListeners.delete(cb);
+      };
+    },
+    subscribePlaybackMetric: (cb) => {
+      metricListeners.add(cb);
+      return () => {
+        metricListeners.delete(cb);
+      };
+    },
     subscribeCastState: (cb) => subscribe(listeners.castState, cb),
     subscribePlaybackEnded: (cb) => subscribe(listeners.playbackEnded, cb),
 
@@ -351,15 +396,16 @@ export function createAviationStore(
     setPlaybackMetric(event: PlaybackMetricEvent): void {
       log.verbose('store', 'playback metric', { type: event.type });
       lastPlaybackMetric = event;
-      notifySet(listeners.playbackMetric);
+      dispatchEvent(metricListeners, event);
 
       if (event.type === 'cacheHit' || event.type === 'cacheMiss') {
-        lastCacheEvent = {
+        const cacheEvent: AviationCacheEvent = {
           uri: event.uri ?? '',
           hit: event.type === 'cacheHit',
           bytes: event.bytes ?? 0,
         };
-        notifySet(listeners.cacheEvent);
+        lastCacheEvent = cacheEvent;
+        dispatchEvent(cacheEventListeners, cacheEvent);
       }
     },
 

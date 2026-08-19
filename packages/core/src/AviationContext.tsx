@@ -1,5 +1,6 @@
 import { createContext, useContext, type PropsWithChildren } from 'react';
 import type { AviationPlayer } from './Aviation';
+import { AviationError } from './errors';
 
 const AviationContext = createContext<AviationPlayer | undefined>(undefined);
 
@@ -23,7 +24,8 @@ export function useAviationPlayer(player?: AviationPlayer): AviationPlayer {
   const resolved = player ?? contextPlayer;
 
   if (!resolved) {
-    throw new Error(
+    throw new AviationError(
+      'NO_PLAYER',
       '[Aviation] No AviationPlayer found. Pass a player explicitly or wrap the tree in <AviationProvider player={player}>.'
     );
   }
