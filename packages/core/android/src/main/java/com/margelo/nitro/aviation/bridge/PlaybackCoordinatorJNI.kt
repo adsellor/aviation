@@ -1,6 +1,7 @@
 package com.margelo.nitro.aviation.bridge
 
 import android.util.Log
+import com.margelo.nitro.aviation.AviationInterruptionMode
 import com.margelo.nitro.aviation.BuildConfig
 
 /**
@@ -101,6 +102,9 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
         @JvmStatic private external fun nativeQueueGetRepeat(ptr: Long): Int
         @JvmStatic private external fun nativeQueueAutoAdvance(ptr: Long)
 
+        // Interruption policy
+        @JvmStatic private external fun nativeSetInterruptionMode(ptr: Long, mode: Int)
+
         // Ad break coordination
         @JvmStatic private external fun nativeContentPauseRequested(ptr: Long)
         @JvmStatic private external fun nativeContentResumeRequested(ptr: Long)
@@ -194,7 +198,9 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
             adDurationMs: Double, adCurrentMs: Double,
             adIndexInBreak: Int, adTotalAdsInBreak: Int,
             isSkippable: Boolean, skipOffsetMs: Double,
-            adErrorMessage: String?
+            adErrorMessage: String?,
+            interruptionBegan: Boolean, interruptionShouldResume: Boolean,
+            interruptionPolicy: Int
         )
     }
 
@@ -349,6 +355,21 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
     fun queueSetRepeat(mode: Int) {
         if (nativePtr == 0L) return
         nativeQueueSetRepeat(nativePtr, mode)
+    }
+
+    /**
+     * Takes the generated JSI enum (PAUSE=0, RESUME=1, IGNORE=2) and converts
+     * to the C vocabulary (RESUME=0, PAUSE=1, IGNORE=2) by name — the
+     * ordinals differ and must never be passed through raw.
+     */
+    fun setInterruptionMode(mode: AviationInterruptionMode) {
+        if (nativePtr == 0L) return
+        val cMode = when (mode) {
+            AviationInterruptionMode.RESUME -> 0
+            AviationInterruptionMode.PAUSE -> 1
+            AviationInterruptionMode.IGNORE -> 2
+        }
+        nativeSetInterruptionMode(nativePtr, cMode)
     }
 
     fun queueGetRepeat(): Int {

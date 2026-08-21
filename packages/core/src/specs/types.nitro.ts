@@ -399,7 +399,17 @@ export type DomainEventType =
   | 'preloadStarted'
   | 'preloadCompleted'
   | 'ttff'
-  | 'bitrateChanged';
+  | 'bitrateChanged'
+  | 'interruption';
+
+/**
+ * Interruption resume policy applied by the coordinator.
+ * - resume: pause on begin; on end, resume iff the OS allows and playback
+ *   was interrupted while playing (default)
+ * - pause: pause on begin; never auto-resume
+ * - ignore: leave the transport untouched
+ */
+export type AviationInterruptionMode = 'resume' | 'pause' | 'ignore';
 
 /**
  * DomainEvent — Flat mirror of the C AviationDomainEvent tagged union.
@@ -437,6 +447,9 @@ export interface DomainEvent {
   adIndexInBreak?: number; // ad*
   isSkippable?: boolean; // ad*
   skipOffsetMs?: number; // ad*
+  began?: boolean; // interruption
+  shouldResume?: boolean; // interruption (OS hint, meaningful on end)
+  resumePolicy?: AviationInterruptionMode; // interruption
 }
 
 // ─── Preload Configuration ─────────────────────────────────────────

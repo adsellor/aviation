@@ -188,6 +188,15 @@ bool aviation_coordinator_is_in_ad_break(const AviationCoordinator *coord);
 void aviation_coordinator_on_decoder_event(AviationCoordinator *coord, const AviationDecoderEvent *event);
 
 /**
+ * Set the interruption policy. Default RESUME. A switch takes effect for the
+ * next interruption; in-flight interruptions are not retroactively re-run.
+ */
+void aviation_coordinator_set_interruption_mode(AviationCoordinator *coord, AviationInterruptionPolicy mode);
+
+/** Get the interruption policy. */
+AviationInterruptionPolicy aviation_coordinator_get_interruption_mode(const AviationCoordinator *coord);
+
+/**
  * Handle an audio interruption event.
  */
 void aviation_coordinator_on_interruption(AviationCoordinator *coord, bool began, bool should_resume);

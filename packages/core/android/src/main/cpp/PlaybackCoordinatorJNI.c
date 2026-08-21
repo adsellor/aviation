@@ -487,6 +487,15 @@ JNIEXPORT void JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinato
         aviation_coordinator_queue_set_repeat(coord, (AviationRepeatMode)mode);
 }
 
+JNIEXPORT void JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeSetInterruptionMode(
+    JNIEnv *env, jclass clazz, jlong ptr, jint mode) {
+    (void)env;
+    (void)clazz;
+    AviationCoordinator *coord = toCoordinator(ptr);
+    if (coord)
+        aviation_coordinator_set_interruption_mode(coord, (AviationInterruptionPolicy)mode);
+}
+
 JNIEXPORT jint JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeQueueGetRepeat(JNIEnv *env,
                                                                                                           jclass clazz,
                                                                                                           jlong ptr) {
@@ -794,7 +803,8 @@ static void domainCallbackTrampoline(const AviationDomainEvent *event, void *use
         (jdouble)event->adBreakInfo.breakTimeMs, (jint)event->adBreakInfo.totalAdsInBreak, jAdId, jAdTitle,
         (jdouble)event->adInfo.durationMs, (jdouble)event->adInfo.currentMs, (jint)event->adInfo.adIndexInBreak,
         (jint)event->adInfo.totalAdsInBreak, (jboolean)event->adInfo.isSkippable, (jdouble)event->adInfo.skipOffsetMs,
-        jAdErrorMsg);
+        jAdErrorMsg, (jboolean)event->interruptionBegan, (jboolean)event->interruptionShouldResume,
+        (jint)event->interruptionResumePolicy);
 
     (*env)->DeleteLocalRef(env, jErrorMsg);
     (*env)->DeleteLocalRef(env, jErrorCode);
@@ -837,6 +847,8 @@ JNIEXPORT jint JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinato
                             "DDIIZD"
                             /* 38: ad error message */
                             "Ljava/lang/String;"
+                            /* 39-41: interruption began, OS resume hint, policy in effect */
+                            "ZZI"
                             ")V");
     (*env)->DeleteLocalRef(env, callbackClass);
 

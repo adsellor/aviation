@@ -34,6 +34,7 @@ const JS_NAMES = [
   'cacheHit', 'cacheMiss',
   'preloadStarted', 'preloadCompleted',
   'ttff', 'bitrateChanged',
+  'interruption',
 ];
 
 const eventBlock = header.match(

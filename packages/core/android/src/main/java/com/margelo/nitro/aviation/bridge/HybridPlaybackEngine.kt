@@ -40,6 +40,7 @@ import com.margelo.nitro.aviation.MediaType
 import android.content.ComponentCallbacks2
 import android.content.res.Configuration
 import android.os.SystemClock
+import com.margelo.nitro.aviation.AviationInterruptionMode
 import com.margelo.nitro.aviation.BuildConfig
 import com.margelo.nitro.aviation.TtffSource
 import com.margelo.nitro.aviation.adapters.CacheAdapter
@@ -544,7 +545,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 adDurationMs: Double, adCurrentMs: Double,
                 adIndexInBreak: Int, adTotalAdsInBreak: Int,
                 isSkippable: Boolean, skipOffsetMs: Double,
-                adErrorMessage: String?
+                adErrorMessage: String?,
+                interruptionBegan: Boolean, interruptionShouldResume: Boolean,
+                interruptionPolicy: Int
             ) {
                 mainHandler.post {
                     handleDomainEvent(type, oldState, newState,
@@ -555,7 +558,8 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                         ttffMs, ttffSource, ttffUri,
                         adBreakIndex, adBreakTimeMs, breakTotalAds, adId, adTitle,
                         adDurationMs, adCurrentMs, adIndexInBreak, adTotalAdsInBreak,
-                        isSkippable, skipOffsetMs, adErrorMessage)
+                        isSkippable, skipOffsetMs, adErrorMessage,
+                        interruptionBegan, interruptionShouldResume, interruptionPolicy)
                 }
             }
         })
@@ -772,7 +776,8 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         adDurationMs: Double, adCurrentMs: Double,
         adIndexInBreak: Int, adTotalAdsInBreak: Int,
         isSkippable: Boolean, skipOffsetMs: Double,
-        adErrorMessage: String?
+        adErrorMessage: String?,
+        interruptionBegan: Boolean, interruptionShouldResume: Boolean, interruptionPolicy: Int
     ) {
         if (released) return  // Guard: no event processing after release()
 
@@ -788,7 +793,8 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 ttffMs, ttffSource, ttffUri,
                 adBreakIndex, adBreakTimeMs, breakTotalAds, adId, adTitle,
                 adDurationMs, adCurrentMs, adIndexInBreak, adTotalAdsInBreak,
-                isSkippable, skipOffsetMs, adErrorMessage
+                isSkippable, skipOffsetMs, adErrorMessage,
+                interruptionBegan, interruptionShouldResume, interruptionPolicy
             )
             if (jsEvent != null) {
                 callbackHandler.post {
@@ -1053,14 +1059,18 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         adCurrentMs: Double? = null,
         adIndexInBreak: Double? = null,
         isSkippable: Boolean? = null,
-        skipOffsetMs: Double? = null
+        skipOffsetMs: Double? = null,
+        began: Boolean? = null,
+        shouldResume: Boolean? = null,
+        resumePolicy: AviationInterruptionMode? = null
     ): DomainEvent = DomainEvent(
         type, queueIndex, oldState, newState, position, itemSource,
         errorMessage, errorCode, rate, volume, muted,
         uri, bytes, layer, durationMs, source, error,
         videoBitrateBps, audioBitrateBps,
         adBreakIndex, adBreakTimeMs, totalAdsInBreak, adId, adTitle,
-        adDurationMs, adCurrentMs, adIndexInBreak, isSkippable, skipOffsetMs
+        adDurationMs, adCurrentMs, adIndexInBreak, isSkippable, skipOffsetMs,
+        began, shouldResume, resumePolicy
     )
 
     @Suppress("LongMethod", "LongParameterList")
@@ -1082,7 +1092,8 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         adDurationMs: Double, adCurrentMs: Double,
         adIndexInBreak: Int, adTotalAdsInBreak: Int,
         isSkippable: Boolean, skipOffsetMs: Double,
-        adErrorMessage: String?
+        adErrorMessage: String?,
+        interruptionBegan: Boolean, interruptionShouldResume: Boolean, interruptionPolicy: Int
     ): DomainEvent? {
         val eventType = domainEventTypeOf(type) ?: return null
         return when (type) {
@@ -1158,6 +1169,17 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 type = eventType,
                 videoBitrateBps = videoBitrateBps.takeIf { it > 0 }?.toDouble(),
                 audioBitrateBps = audioBitrateBps.takeIf { it > 0 }?.toDouble()
+            )
+
+            DomainEvents.INTERRUPTION -> jsDomainEvent(
+                type = eventType,
+                began = interruptionBegan,
+                shouldResume = interruptionShouldResume,
+                resumePolicy = when (interruptionPolicy) {
+                    0 -> AviationInterruptionMode.RESUME
+                    1 -> AviationInterruptionMode.PAUSE
+                    else -> AviationInterruptionMode.IGNORE
+                }
             )
 
             else -> jsDomainEvent(
@@ -1839,7 +1861,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 adDurationMs: Double, adCurrentMs: Double,
                 adIndexInBreak: Int, adTotalAdsInBreak: Int,
                 isSkippable: Boolean, skipOffsetMs: Double,
-                adErrorMessage: String?
+                adErrorMessage: String?,
+                interruptionBegan: Boolean, interruptionShouldResume: Boolean,
+                interruptionPolicy: Int
             ) {
                 mainHandler.post { callback(type, queueIndex) }
             }
@@ -1911,6 +1935,10 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         registerCallback(playbackMetricCallbacks) { isCurrent ->
             { event -> if (isCurrent()) callback(event) }
         }
+    }
+
+    override fun setInterruptionMode(mode: AviationInterruptionMode) {
+        coordinator.setInterruptionMode(mode)
     }
 
     override fun onDomainEvent(callback: (DomainEvent) -> Unit) {

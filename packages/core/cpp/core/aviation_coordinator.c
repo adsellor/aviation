@@ -40,6 +40,7 @@ struct AviationCoordinator {
 
     bool auto_play_pending;
     bool was_playing_before_interruption;
+    AviationInterruptionPolicy interruption_mode;
     bool in_ad_break;
     bool was_playing_before_ad_break;
 
@@ -201,6 +202,7 @@ AviationCoordinator *aviation_coordinator_create(NativeHandleRetain retain_fn, N
     }
 
     coord->state = AVIATION_STATE_IDLE;
+    coord->interruption_mode = AVIATION_INTERRUPTION_RESUME;
     return coord;
 }
 
@@ -873,20 +875,50 @@ void aviation_coordinator_on_decoder_event(AviationCoordinator *coord, const Avi
     unlock_and_emit_pending(coord);
 }
 
+void aviation_coordinator_set_interruption_mode(AviationCoordinator *coord, AviationInterruptionPolicy mode) {
+    if (!coord)
+        return;
+    pthread_mutex_lock(&coord->mutex);
+    coord->interruption_mode = mode;
+    pthread_mutex_unlock(&coord->mutex);
+}
+
+AviationInterruptionPolicy aviation_coordinator_get_interruption_mode(const AviationCoordinator *coord) {
+    if (!coord)
+        return AVIATION_INTERRUPTION_RESUME;
+    pthread_mutex_lock(&((AviationCoordinator *)coord)->mutex);
+    AviationInterruptionPolicy mode = coord->interruption_mode;
+    pthread_mutex_unlock(&((AviationCoordinator *)coord)->mutex);
+    return mode;
+}
+
 void aviation_coordinator_on_interruption(AviationCoordinator *coord, bool began, bool should_resume) {
     if (!coord)
         return;
     pthread_mutex_lock(&coord->mutex);
 
-    if (began) {
-        coord->was_playing_before_interruption = (coord->state == AVIATION_STATE_PLAYING);
-        AviationStateResult r = aviation_state_pause(coord->state, &coord->context);
-        apply_state_result(coord, r);
-    } else if (should_resume && coord->was_playing_before_interruption) {
-        coord->was_playing_before_interruption = false;
-        AviationStateResult r = aviation_state_play(coord->state, &coord->context);
-        apply_state_result(coord, r);
+    if (coord->interruption_mode != AVIATION_INTERRUPTION_IGNORE) {
+        if (began) {
+            coord->was_playing_before_interruption = (coord->state == AVIATION_STATE_PLAYING);
+            AviationStateResult r = aviation_state_pause(coord->state, &coord->context);
+            apply_state_result(coord, r);
+        } else if (coord->interruption_mode == AVIATION_INTERRUPTION_RESUME && should_resume &&
+                   coord->was_playing_before_interruption) {
+            coord->was_playing_before_interruption = false;
+            AviationStateResult r = aviation_state_play(coord->state, &coord->context);
+            apply_state_result(coord, r);
+        }
     }
+
+    /* Observers are symmetric: the event fires on every transition regardless
+     * of policy or whether the transport moved. */
+    AviationDomainEvent evt;
+    memset(&evt, 0, sizeof(evt));
+    evt.type = AVIATION_EVT_INTERRUPTION;
+    evt.interruptionBegan = began;
+    evt.interruptionShouldResume = should_resume;
+    evt.interruptionResumePolicy = (int32_t)coord->interruption_mode;
+    enqueue_domain_event(coord, &evt);
 
     unlock_and_emit_pending(coord);
 }

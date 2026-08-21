@@ -480,6 +480,7 @@ extension HybridPlaybackEngine {
         case AVIATION_EVT_PRELOAD_COMPLETED: DomainEventType(fromString: "preloadCompleted")
         case AVIATION_EVT_TTFF: DomainEventType(fromString: "ttff")
         case AVIATION_EVT_BITRATE_CHANGED: DomainEventType(fromString: "bitrateChanged")
+        case AVIATION_EVT_INTERRUPTION: DomainEventType(fromString: "interruption")
         default: nil
         }
     }
@@ -518,7 +519,10 @@ extension HybridPlaybackEngine {
         adCurrentMs: Double? = nil,
         adIndexInBreak: Double? = nil,
         isSkippable: Bool? = nil,
-        skipOffsetMs: Double? = nil
+        skipOffsetMs: Double? = nil,
+        began: Bool? = nil,
+        shouldResume: Bool? = nil,
+        resumePolicy: AviationInterruptionMode? = nil
     ) -> DomainEvent {
         DomainEvent(
             type: type, queueIndex: queueIndex, oldState: oldState, newState: newState,
@@ -532,7 +536,8 @@ extension HybridPlaybackEngine {
             totalAdsInBreak: totalAdsInBreak, adId: adId, adTitle: adTitle,
             adDurationMs: adDurationMs, adCurrentMs: adCurrentMs,
             adIndexInBreak: adIndexInBreak, isSkippable: isSkippable,
-            skipOffsetMs: skipOffsetMs
+            skipOffsetMs: skipOffsetMs, began: began, shouldResume: shouldResume,
+            resumePolicy: resumePolicy
         )
     }
 
@@ -637,6 +642,19 @@ extension HybridPlaybackEngine {
                 type: eventType,
                 videoBitrateBps: event.videoBitrateBps > 0 ? Double(event.videoBitrateBps) : nil,
                 audioBitrateBps: event.audioBitrateBps > 0 ? Double(event.audioBitrateBps) : nil
+            )
+
+        case AVIATION_EVT_INTERRUPTION:
+            let policyName = switch Int(event.interruptionResumePolicy) {
+            case 0: "resume"
+            case 1: "pause"
+            default: "ignore"
+            }
+            return jsDomainEvent(
+                type: eventType,
+                began: event.interruptionBegan,
+                shouldResume: event.interruptionShouldResume,
+                resumePolicy: AviationInterruptionMode(fromString: policyName)
             )
 
         default:

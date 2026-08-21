@@ -115,6 +115,22 @@ typedef enum {
 } AviationRepeatMode;
 
 /**
+ * Interruption resume policy, applied by the coordinator when the audio
+ * session is interrupted (phone call, focus loss). Named ...Policy rather
+ * than ...Mode because the JS-facing type AviationInterruptionMode exists
+ * separately on the Nitro boundary.
+ */
+typedef enum {
+    /* Pause on begin; on end resume iff the OS says should_resume and
+     * playback was interrupted while playing. Default. */
+    AVIATION_INTERRUPTION_RESUME = 0,
+    /* Pause on begin; never auto-resume (audiobook-style). */
+    AVIATION_INTERRUPTION_PAUSE = 1,
+    /* Do not touch transport (session-only or recording use cases). */
+    AVIATION_INTERRUPTION_IGNORE = 2,
+} AviationInterruptionPolicy;
+
+/**
  * Command event types — outbound from domain to adapters.
  *
  * The state machine emits these when it needs an adapter to perform
@@ -201,6 +217,10 @@ typedef enum {
 
     /* Bitrate observability (emitted when ABR switches quality) */
     AVIATION_EVT_BITRATE_CHANGED = 27,
+
+    /* Interruption began/ended — emitted on every transition regardless of
+     * policy, so observers are symmetric across modes. */
+    AVIATION_EVT_INTERRUPTION = 28,
 } AviationDomainEventType;
 
 /**
@@ -363,6 +383,11 @@ typedef struct {
     /* BITRATE_CHANGED payload */
     int64_t videoBitrateBps; /* 0 = unavailable */
     int64_t audioBitrateBps; /* 0 = unavailable */
+
+    /* INTERRUPTION payload */
+    bool interruptionBegan;           /* true = began, false = ended */
+    bool interruptionShouldResume;    /* OS resume hint; meaningful on end */
+    int32_t interruptionResumePolicy; /* AviationInterruptionPolicy in effect */
 } AviationDomainEvent;
 
 /**

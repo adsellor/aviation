@@ -79,6 +79,7 @@ export type {
   PlaybackMetricEvent,
   PlaybackMetricType,
   TtffSource,
+  AviationInterruptionMode,
   DomainEventType,
   DomainEvent,
   PreloadConfig,

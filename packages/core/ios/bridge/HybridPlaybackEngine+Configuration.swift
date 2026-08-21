@@ -94,4 +94,14 @@ extension HybridPlaybackEngine {
         guard let coord = coordinator else { return }
         aviation_coordinator_on_interruption(coord, began, shouldResume)
     }
+
+    func setInterruptionMode(mode: AviationInterruptionMode) throws {
+        guard let coord = coordinator else { return }
+        let policy: AviationInterruptionPolicy = switch mode {
+        case .resume: AVIATION_INTERRUPTION_RESUME
+        case .pause: AVIATION_INTERRUPTION_PAUSE
+        case .ignore: AVIATION_INTERRUPTION_IGNORE
+        }
+        aviation_coordinator_set_interruption_mode(coord, policy)
+    }
 }

@@ -38,6 +38,7 @@ object DomainEvents {
     const val PRELOAD_COMPLETED = 25
     const val TTFF = 26
     const val BITRATE_CHANGED = 27
+    const val INTERRUPTION = 28
 
     /** camelCase name used on the JS surface, or null for unknown types. */
     fun jsName(type: Int): String? = when (type) {
@@ -69,6 +70,7 @@ object DomainEvents {
             25 -> "preloadCompleted"
             26 -> "ttff"
             27 -> "bitrateChanged"
+            28 -> "interruption"
         else -> null
     }
 }

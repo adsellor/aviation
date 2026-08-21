@@ -43,6 +43,7 @@ type TestEngine = {
   onCurrentItemChange: ReturnType<typeof mock>;
   onPlaybackMetric: ReturnType<typeof mock>;
   onDomainEvent: ReturnType<typeof mock>;
+  setInterruptionMode: ReturnType<typeof mock>;
   onError: ReturnType<typeof mock>;
   onPlaybackEnded: ReturnType<typeof mock>;
   onQueueEnd: ReturnType<typeof mock>;
@@ -133,6 +134,7 @@ function createEngine(): TestEngine {
     onDomainEvent: mock((callback: (event: unknown) => void) => {
       engine.callbacks.domainEvent = callback;
     }),
+    setInterruptionMode: mock(() => {}),
     onError: mock(() => {}),
     onPlaybackEnded: mock((callback: () => void) => {
       engine.callbacks.playbackEnded = callback;
@@ -593,12 +595,66 @@ describe('Aviation', () => {
       'preloadCompleted',
       'ttff',
       'bitrateChanged',
+      'interruption',
     ];
 
     expect(ordinals.map((_, i) => i)).toEqual(
       ordinals.map(({ value }) => value)
     );
     expect(ordinals.length).toBe(jsNames.length);
+  });
+
+  it('applies interruptionMode from options and runtime changes', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({
+      id: 'main',
+      interruptionMode: 'pause',
+    });
+
+    expect(engineAt(0).setInterruptionMode).toHaveBeenCalledWith('pause');
+
+    player.setInterruptionMode('ignore');
+    expect(engineAt(0).setInterruptionMode).toHaveBeenLastCalledWith('ignore');
+  });
+
+  it('delivers interruption events with their policy payload', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    const events: Array<Record<string, unknown>> = [];
+
+    player.onDomainEvent('interruption', (event) =>
+      events.push(event as unknown as Record<string, unknown>)
+    );
+
+    const emit = engineAt(0).callbacks.domainEvent!;
+    emit({
+      type: 'interruption',
+      began: true,
+      shouldResume: false,
+      resumePolicy: 'resume',
+    });
+    emit({ type: 'stateChanged' });
+    emit({
+      type: 'interruption',
+      began: false,
+      shouldResume: true,
+      resumePolicy: 'resume',
+    });
+
+    expect(events).toEqual([
+      {
+        type: 'interruption',
+        began: true,
+        shouldResume: false,
+        resumePolicy: 'resume',
+      },
+      {
+        type: 'interruption',
+        began: false,
+        shouldResume: true,
+        resumePolicy: 'resume',
+      },
+    ]);
   });
 
   it('disposes all registered players', async () => {

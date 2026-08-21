@@ -17,6 +17,7 @@ import type {
   SubtitleTrackSelection,
   AudioTrackSelection,
   DomainEvent,
+  AviationInterruptionMode,
 } from './types.nitro';
 import type { MediaItem } from './MediaItem.nitro';
 import type { AudioSession } from './AudioSession.nitro';
@@ -303,6 +304,12 @@ export interface PlaybackEngine
    * alike. One callback per engine; lossless delivery.
    */
   onDomainEvent(callback: (event: DomainEvent) => void): void;
+
+  /**
+   * Set the interruption policy. Default 'resume'. A switch takes effect for
+   * the next interruption; in-flight interruptions are not re-run.
+   */
+  setInterruptionMode(mode: AviationInterruptionMode): void;
 
   // ─── Track Selection ──────────────────────────────────────────────
 

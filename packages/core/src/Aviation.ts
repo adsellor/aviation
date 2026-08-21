@@ -18,6 +18,7 @@ import type {
   MediaItemConfig,
   DomainEvent,
   DomainEventType,
+  AviationInterruptionMode,
 } from './specs/types.nitro';
 import type { AdsController } from './specs/AdsController.nitro';
 import type {
@@ -80,6 +81,12 @@ export interface CreatePlayerOptions {
   compactCommands?: RemoteCommand[];
   skipIntervalMs?: number;
   autoDeactivateOnQueueEnd?: boolean;
+  /**
+   * Interruption policy: 'resume' (default) resumes after an interruption
+   * when the OS allows; 'pause' never auto-resumes; 'ignore' leaves the
+   * transport untouched. Changeable at runtime via player.setInterruptionMode.
+   */
+  interruptionMode?: AviationInterruptionMode;
   queue?: SetQueueOptions;
 }
 
@@ -137,6 +144,11 @@ export interface AviationPlayer {
   setCacheEnabled(enabled: boolean): void;
   onCacheEvent(callback: (event: AviationCacheEvent) => void): () => void;
   onPlaybackMetric(callback: (event: PlaybackMetricEvent) => void): () => void;
+  /**
+   * Set the interruption policy. Default 'resume'. A switch takes effect for
+   * the next interruption; in-flight interruptions are not re-run.
+   */
+  setInterruptionMode(mode: AviationInterruptionMode): void;
   /**
    * Subscribe to coordinator domain events. Without `type`, receives every
    * event — including plugin-raised ad events; with `type`, only that event.
@@ -318,6 +330,9 @@ class AviationPlayerImpl implements AviationPlayer {
         engine.setCompactCommands(options.compactCommands);
       }
       engine.setSkipIntervalMs(skipIntervalMs);
+      if (options.interruptionMode) {
+        engine.setInterruptionMode(options.interruptionMode);
+      }
 
       this.wireNativeCallbacks(engine, generation);
       this.remoteCommands.wire(engine, () =>
@@ -582,6 +597,11 @@ class AviationPlayerImpl implements AviationPlayer {
 
   onPlaybackMetric(callback: (event: PlaybackMetricEvent) => void): () => void {
     return this.store.subscribePlaybackMetric(callback);
+  }
+
+  setInterruptionMode(mode: AviationInterruptionMode): void {
+    this.log.debug('interruption', 'interruption mode changed', { mode });
+    this.getEngineOrThrow().setInterruptionMode(mode);
   }
 
   onDomainEvent(
