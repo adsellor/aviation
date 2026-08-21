@@ -4,7 +4,7 @@
     "access": "public",
     "registry": "https://registry.npmjs.org/"
   },
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Unified React Native Audio/Video Media Library",
   "main": "./lib/module/index.js",
   "source": "./src/index.tsx",
@@ -40,7 +40,8 @@
     "!**/*test*",
     "!**/*Test*",
     "!**/MemoryLeakTests*",
-    "!**/test_memory_leaks*"
+    "!**/test_memory_leaks*",
+    "!android/.cxx"
   ],
   "scripts": {
     "build": "nitrogen && bob build",

@@ -26,7 +26,8 @@
     "!**/__tests__",
     "!**/__fixtures__",
     "!**/__mocks__",
-    "!**/.*"
+    "!**/.*",
+    "!android/.cxx"
   ],
   "scripts": {
     "build": "nitrogen && bob build",
