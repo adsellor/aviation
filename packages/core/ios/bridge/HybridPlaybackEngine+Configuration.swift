@@ -75,7 +75,23 @@ extension HybridPlaybackEngine {
 
     // MARK: - Audio Session
 
-    func setAudioSession(session _: any HybridAudioSessionSpec) throws {
-        // iOS: AVAudioSession is a global singleton. Nothing to bind per-engine.
+    func setAudioSession(session: any HybridAudioSessionSpec) throws {
+        guard let audioSession = session as? HybridAudioSession else { return }
+        boundAudioSession = audioSession
+        // The engine is the interruption sensor's canonical consumer. It
+        // forwards into the C coordinator, so the default pause/resume path
+        // works headlessly and flows through the same state machine — with
+        // command guards and output takeover applying to the resulting
+        // transitions like any other transport change.
+        try audioSession.onInterruption(callback: { [weak self] began, shouldResume in
+            self?.forwardInterruption(began: began, shouldResume: shouldResume)
+        })
+    }
+
+    /// Interruption events land on the main queue (NotificationCenter) and the
+    /// coordinator is pthread-locked internally, so a direct call is safe.
+    func forwardInterruption(began: Bool, shouldResume: Bool) {
+        guard let coord = coordinator else { return }
+        aviation_coordinator_on_interruption(coord, began, shouldResume)
     }
 }

@@ -151,6 +151,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     private var pendingAudioAttributes: androidx.media3.common.AudioAttributes? = null
     private val sessionAdapter: com.margelo.nitro.aviation.ports.NowPlayingPort = Media3SessionAdapter(context)
     private val cacheAdapter = CacheAdapter(context, okHttpClient)
+    private var boundAudioSession: HybridAudioSession? = null
 
     // MARK: - Pipeline
 
@@ -1450,6 +1451,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         AviationEngineRegistry.unregister(engineId)
         rejectPendingPromises("Engine released")
         listenerGeneration++
+        boundAudioSession = null
         clearAllCallbacks()
 
         mainHandler.post {
@@ -1736,6 +1738,20 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     override fun setAudioSession(session: HybridAudioSessionSpec) {
         val audioSession = session as? HybridAudioSession ?: return
+        // Retained: the engine is the interruption sensor's canonical
+        // consumer, forwarding focus loss/gain into the C coordinator so the
+        // default pause/resume path works headlessly and flows through the
+        // same state machine as every other transport change. The sensor
+        // forwards through a weak reference — a session outliving its engine
+        // must not pin it. Last binder wins: sessions are process-scoped
+        // (F2), so a second player binding the same session takes over.
+        boundAudioSession = audioSession
+        val engineRef = WeakReference(this)
+        audioSession.onInterruption { began, shouldResume ->
+            engineRef.get()?.let { engine ->
+                engine.coordinator.onInterruption(began, shouldResume)
+            }
+        }
         audioSession.audioAttributes?.let { attrs ->
             pendingAudioAttributes = attrs
             decoder?.setAudioAttributes(attrs)

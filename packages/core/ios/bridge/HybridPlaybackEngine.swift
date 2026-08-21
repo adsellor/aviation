@@ -67,6 +67,13 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     // Internal (not private) so extension files can reach it.
     var coordinator: OpaquePointer? // AviationCoordinator*
 
+    // MARK: - Audio session (interruption sensor)
+
+    /// The session bound via setAudioSession. Retained because the engine is
+    /// the sensor's canonical consumer: it forwards interruptions into the
+    /// coordinator headlessly, with no JS involvement on the default path.
+    var boundAudioSession: HybridAudioSession?
+
     // MARK: - Decoder adapter (injected via activateDefaultDecoder or registerDecoder)
 
     // Internal (not private) so extension files (e.g. +TrackSelection) can reach it.

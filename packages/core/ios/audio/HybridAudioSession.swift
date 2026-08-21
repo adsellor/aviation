@@ -40,6 +40,15 @@ class HybridAudioSession: HybridAudioSessionSpec {
     private(set) var currentCategory: AudioSessionCategory = .soloambient
     private(set) var currentMode: AudioSessionMode = .default
 
+    override init() {
+        // Observers live for the session's lifetime, independent of
+        // activate/deactivate cycles: interruptions can begin or end while
+        // inactive (a call arriving during a pause must still report its end),
+        // and re-registering per cycle risks missing events across the seam.
+        super.init()
+        setupObservers()
+    }
+
     // MARK: - Protocol methods
 
     func configure(config: AudioSessionConfig) throws -> Promise<Void> {
@@ -63,7 +72,6 @@ class HybridAudioSession: HybridAudioSessionSpec {
         Promise.async { [self] in
             try session.setActive(true)
             isActive = true
-            setupObservers()
         }
     }
 
@@ -71,7 +79,6 @@ class HybridAudioSession: HybridAudioSessionSpec {
         Promise.async { [self] in
             try session.setActive(false, options: .notifyOthersOnDeactivation)
             isActive = false
-            teardownObservers()
         }
     }
 
