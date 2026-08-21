@@ -41,6 +41,7 @@ import android.content.ComponentCallbacks2
 import android.content.res.Configuration
 import android.os.SystemClock
 import com.margelo.nitro.aviation.AviationInterruptionMode
+import com.margelo.nitro.aviation.BecomingNoisyBehavior
 import com.margelo.nitro.aviation.BuildConfig
 import com.margelo.nitro.aviation.TtffSource
 import com.margelo.nitro.aviation.adapters.CacheAdapter
@@ -1939,6 +1940,11 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     override fun setInterruptionMode(mode: AviationInterruptionMode) {
         coordinator.setInterruptionMode(mode)
+    }
+
+    override fun setBecomingNoisyBehavior(behavior: BecomingNoisyBehavior) {
+        (decoder as? ExoPlayerDecoderAdapter)?.handleBecomingNoisy =
+            becomingNoisyHandlesBroadcasts(behavior)
     }
 
     override fun onDomainEvent(callback: (DomainEvent) -> Unit) {

@@ -18,6 +18,7 @@ import type {
   AudioTrackSelection,
   DomainEvent,
   AviationInterruptionMode,
+  BecomingNoisyBehavior,
 } from './types.nitro';
 import type { MediaItem } from './MediaItem.nitro';
 import type { AudioSession } from './AudioSession.nitro';
@@ -310,6 +311,13 @@ export interface PlaybackEngine
    * the next interruption; in-flight interruptions are not re-run.
    */
   setInterruptionMode(mode: AviationInterruptionMode): void;
+
+  /**
+   * Set the "headphones unplugged" behavior. Default 'pause'. On Android
+   * this configures the decoder at build time; on iOS it gates route-driven
+   * pausing in the engine.
+   */
+  setBecomingNoisyBehavior(behavior: BecomingNoisyBehavior): void;
 
   // ─── Track Selection ──────────────────────────────────────────────
 

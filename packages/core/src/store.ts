@@ -19,6 +19,7 @@ import type {
   CastState,
   CastDevice,
   DomainEvent,
+  AudioRouteChangeEvent,
 } from './specs/types.nitro';
 
 type Listener = () => void;
@@ -33,6 +34,7 @@ export interface AviationCacheEvent {
 type CacheEventListener = (event: AviationCacheEvent) => void;
 type MetricListener = (event: PlaybackMetricEvent) => void;
 export type DomainEventListener = (event: DomainEvent) => void;
+type RouteChangeListener = (event: AudioRouteChangeEvent) => void;
 
 export interface CastStateSnapshot {
   state: CastState;
@@ -58,6 +60,8 @@ export interface AviationStore {
   readonly lastPlaybackMetric: PlaybackMetricEvent | undefined;
   /** Last interruption (began or ended), for sync reads. */
   readonly lastInterruption: DomainEvent | undefined;
+  /** Last route change, for sync reads. */
+  readonly lastRouteChange: AudioRouteChangeEvent | undefined;
 
   getCastStateSnapshot(): CastStateSnapshot;
 
@@ -81,6 +85,13 @@ export interface AviationStore {
   subscribeInterruptions(cb: DomainEventListener): () => void;
   /** Feed point for the native bridge's domain-event handler. */
   recordInterruption(event: DomainEvent): void;
+  /**
+   * Route changes (device added/removed), delivered losslessly. Mirrors the
+   * snapshot field `lastRouteChange` for sync reads.
+   */
+  subscribeRouteChanges(cb: RouteChangeListener): () => void;
+  /** Feed point for the player's session wiring; not for direct consumer use. */
+  recordRouteChange(event: AudioRouteChangeEvent): void;
   /**
    * Every coordinator domain event — state, queue, errors, properties,
    * cache/preload metrics, plugin-raised ad events — delivered losslessly.
@@ -146,6 +157,7 @@ export function createAviationStore(
   let lastCacheEvent: AviationCacheEvent | undefined;
   let lastPlaybackMetric: PlaybackMetricEvent | undefined;
   let lastInterruption: DomainEvent | undefined;
+  let lastRouteChange: AudioRouteChangeEvent | undefined;
 
   const listeners = {
     ready: new Set<Listener>(),
@@ -164,6 +176,7 @@ export function createAviationStore(
   const cacheEventListeners = new Set<CacheEventListener>();
   const domainEventListeners = new Set<DomainEventListener>();
   const interruptionListeners = new Set<DomainEventListener>();
+  const routeChangeListeners = new Set<RouteChangeListener>();
 
   // Snapshot-backed channels re-notify together on reset so hooks re-read the
   // freshly-cleared state. Derived from `listeners` so a newly added channel is
@@ -280,6 +293,7 @@ export function createAviationStore(
     lastCacheEvent = undefined;
     lastPlaybackMetric = undefined;
     lastInterruption = undefined;
+    lastRouteChange = undefined;
   }
 
   return {
@@ -327,6 +341,10 @@ export function createAviationStore(
       return lastInterruption;
     },
 
+    get lastRouteChange() {
+      return lastRouteChange;
+    },
+
     getCastStateSnapshot() {
       return castStateSnapshot;
     },
@@ -367,6 +385,17 @@ export function createAviationStore(
       log.verbose('store', 'interruption', { began: event.began });
       lastInterruption = event;
       dispatchEvent(interruptionListeners, event);
+    },
+    subscribeRouteChanges: (cb) => {
+      routeChangeListeners.add(cb);
+      return () => {
+        routeChangeListeners.delete(cb);
+      };
+    },
+    recordRouteChange: (event) => {
+      log.verbose('store', 'route change', { reason: event.reason });
+      lastRouteChange = event;
+      dispatchEvent(routeChangeListeners, event);
     },
     subscribeCastState: (cb) => subscribe(listeners.castState, cb),
     subscribePlaybackEnded: (cb) => subscribe(listeners.playbackEnded, cb),

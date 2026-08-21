@@ -32,7 +32,12 @@ class HybridAudioSession: HybridAudioSessionSpec {
 
     /// Callbacks registered from JS
     private var interruptionCallback: ((_ began: Bool, _ shouldResume: Bool) -> Void)?
-    private var routeChangeCallback: ((_ reason: RouteChangeReason, _ previousRoute: String) -> Void)?
+
+    /// Route consumers are multiple by design (the engine's unplug pause and
+    /// JS route wiring listen independently), so unlike interruptions this
+    /// slot fans out.
+    private let routeChangeCallbacksLock = NSLock()
+    private var routeChangeCallbacks: [(AudioRouteChangeEvent) -> Void] = []
 
     // MARK: - Protocol properties (readonly)
 
@@ -86,8 +91,10 @@ class HybridAudioSession: HybridAudioSessionSpec {
         interruptionCallback = callback
     }
 
-    func onRouteChange(callback: @escaping (_ reason: RouteChangeReason, _ previousRoute: String) -> Void) throws {
-        routeChangeCallback = callback
+    func onRouteChange(callback: @escaping (AudioRouteChangeEvent) -> Void) throws {
+        routeChangeCallbacksLock.lock()
+        routeChangeCallbacks.append(callback)
+        routeChangeCallbacksLock.unlock()
     }
 
     // MARK: - NotificationCenter observers (NO KVO)
@@ -163,9 +170,52 @@ class HybridAudioSession: HybridAudioSessionSpec {
         }
 
         let previousRoute = userInfo[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription
-        let previousPortName = previousRoute?.outputs.first?.portName ?? "unknown"
 
-        routeChangeCallback?(nitroReason, previousPortName)
+        let removedOutput = reason == .oldDeviceUnavailable
+            ? previousRoute?.outputs.first.map {
+                routeDescriptor(name: $0.portName, port: $0.portType)
+            }
+            : nil
+        let output = session.currentRoute.outputs.first.map {
+            routeDescriptor(name: $0.portName, port: $0.portType)
+        }
+        let event = AudioRouteChangeEvent(
+            reason: nitroReason,
+            removedOutput: removedOutput,
+            output: output
+        )
+
+        routeChangeCallbacksLock.lock()
+        let snapshot = routeChangeCallbacks
+        routeChangeCallbacksLock.unlock()
+        for callback in snapshot {
+            callback(event)
+        }
+    }
+
+    private func routeDescriptor(name: String?, port: AVAudioSession.Port) -> AudioRouteDescriptor {
+        let portType: RoutePortType = switch port {
+        case .headphones:
+            .headphones
+        case .bluetoothA2DP, .bluetoothLE, .bluetoothHFP:
+            .bluetooth
+        case .airPlay:
+            .airplay
+        case .carAudio:
+            .car
+        case .usbAudio:
+            .usb
+        case .builtInSpeaker:
+            .speaker
+        case .builtInReceiver:
+            .receiver
+        default:
+            .unknown
+        }
+        return AudioRouteDescriptor(
+            name: name.flatMap { $0.isEmpty ? nil : $0 },
+            portType: portType
+        )
     }
 
     // MARK: - Enum mapping

@@ -74,6 +74,11 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     /// coordinator headlessly, with no JS involvement on the default path.
     var boundAudioSession: HybridAudioSession?
 
+    /// Becoming-noisy policy (default pause) and the last interruption policy
+    /// set; the unplug pause honors an IGNORE interruption mode.
+    var becomingNoisyPause = true
+    var interruptionPolicyIgnoresTransport = false
+
     // MARK: - Decoder adapter (injected via activateDefaultDecoder or registerDecoder)
 
     // Internal (not private) so extension files (e.g. +TrackSelection) can reach it.

@@ -13,7 +13,10 @@ import com.margelo.nitro.aviation.AudioSessionCategory
 import com.margelo.nitro.aviation.AudioSessionConfig
 import com.margelo.nitro.aviation.AudioSessionMode
 import com.margelo.nitro.aviation.HybridAudioSessionSpec
+import com.margelo.nitro.aviation.AudioRouteChangeEvent
+import com.margelo.nitro.aviation.AudioRouteDescriptor
 import com.margelo.nitro.aviation.RouteChangeReason
+import com.margelo.nitro.aviation.RoutePortType
 import com.margelo.nitro.core.Promise
 
 private const val TAG = "Aviation.AudioSession"
@@ -38,7 +41,9 @@ class HybridAudioSession(private val context: Context) : HybridAudioSessionSpec(
     private var platformAudioAttributes: AudioAttributes = defaultPlatformAudioAttributes()
 
     private var interruptionCallback: ((Boolean, Boolean) -> Unit)? = null
-    private var routeChangeCallback: ((RouteChangeReason, String) -> Unit)? = null
+
+    /** Route consumers fan out (engine unplug pause + JS wiring). */
+    private val routeChangeCallbacks = mutableListOf<(AudioRouteChangeEvent) -> Unit>()
     private var audioDeviceCallback: android.media.AudioDeviceCallback? = null
 
     override var isActive: Boolean = false
@@ -166,27 +171,62 @@ class HybridAudioSession(private val context: Context) : HybridAudioSessionSpec(
         interruptionCallback = callback
     }
 
-    override fun onRouteChange(callback: (reason: RouteChangeReason, previousRoute: String) -> Unit) {
-        // Unregister previous callback to prevent leaks from repeated calls.
-        unregisterAudioDeviceCallback()
+    override fun onRouteChange(callback: (event: AudioRouteChangeEvent) -> Unit) {
+        synchronized(routeChangeCallbacks) { routeChangeCallbacks.add(callback) }
 
-        routeChangeCallback = callback
-        // Android doesn't have a direct equivalent to iOS route change notifications.
-        // AudioDeviceCallback (API 23+) provides device add/remove events.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        // Register once: AudioDeviceCallback (API 23+) is Android's route-change
+        // signal; every listener receives the same structured event.
+        if (audioDeviceCallback == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val deviceCallback = object : android.media.AudioDeviceCallback() {
                 override fun onAudioDevicesAdded(addedDevices: Array<out android.media.AudioDeviceInfo>?) {
-                    callback(RouteChangeReason.NEWDEVICEAVAILABLE, "unknown")
+                    emitRouteChange(RouteChangeReason.NEWDEVICEAVAILABLE, output = addedDevices?.firstOrNull())
                 }
                 override fun onAudioDevicesRemoved(removedDevices: Array<out android.media.AudioDeviceInfo>?) {
-                    val name = removedDevices?.firstOrNull()?.productName?.toString() ?: "unknown"
-                    callback(RouteChangeReason.OLDDEVICEUNAVAILABLE, name)
+                    emitRouteChange(
+                        RouteChangeReason.OLDDEVICEUNAVAILABLE,
+                        removedOutput = removedDevices?.firstOrNull()
+                    )
                 }
             }
             audioDeviceCallback = deviceCallback
             audioManager.registerAudioDeviceCallback(deviceCallback, null)
         }
     }
+
+    private fun emitRouteChange(
+        reason: RouteChangeReason,
+        output: android.media.AudioDeviceInfo? = null,
+        removedOutput: android.media.AudioDeviceInfo? = null
+    ) {
+        val snapshot: List<(AudioRouteChangeEvent) -> Unit>
+        synchronized(routeChangeCallbacks) { snapshot = ArrayList(routeChangeCallbacks) }
+        val event = AudioRouteChangeEvent(
+            reason = reason,
+            removedOutput = removedOutput?.let(::routeDescriptor),
+            output = output?.let(::routeDescriptor)
+        )
+        for (callback in snapshot) callback(event)
+    }
+
+    private fun routeDescriptor(device: android.media.AudioDeviceInfo): AudioRouteDescriptor =
+        AudioRouteDescriptor(
+            name = device.productName?.toString()?.takeIf { it.isNotEmpty() },
+            portType = when (device.type) {
+                android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET -> RoutePortType.HEADPHONES
+                android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> RoutePortType.BLUETOOTH
+                android.media.AudioDeviceInfo.TYPE_TELEPHONY -> RoutePortType.CAR
+                android.media.AudioDeviceInfo.TYPE_HDMI,
+                android.media.AudioDeviceInfo.TYPE_HDMI_ARC -> RoutePortType.HDMI
+                android.media.AudioDeviceInfo.TYPE_USB_DEVICE,
+                android.media.AudioDeviceInfo.TYPE_USB_HEADSET,
+                android.media.AudioDeviceInfo.TYPE_USB_ACCESSORY -> RoutePortType.USB
+                android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> RoutePortType.SPEAKER
+                android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> RoutePortType.RECEIVER
+                else -> RoutePortType.UNKNOWN
+            }
+        )
 
     private fun unregisterAudioDeviceCallback() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {

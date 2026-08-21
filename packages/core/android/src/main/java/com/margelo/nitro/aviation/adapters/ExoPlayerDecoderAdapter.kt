@@ -321,6 +321,13 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
      *
      * Must be called on the main thread.
      */
+    /**
+     * Whether ExoPlayer should pause on the "headphones unplugged" broadcast.
+     * Builder-time only in ExoPlayer: set before the first load builds the
+     * player. Default true (pause), matching every platform's expectation.
+     */
+    @Volatile var handleBecomingNoisy: Boolean = true
+
     private fun ensurePlayerBuilt() {
         if (playerBuilt || released) return
         playerBuilt = true
@@ -331,7 +338,7 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
             .forceEnableMediaCodecAsynchronousQueueing()
         var builder = ExoPlayer.Builder(context, renderersFactory)
             .setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT)
-            .setHandleAudioBecomingNoisy(true)
+            .setHandleAudioBecomingNoisy(handleBecomingNoisy)
 
         // Apply buffer config if set before player creation
         val loadControl = bufferConfig?.let { config ->

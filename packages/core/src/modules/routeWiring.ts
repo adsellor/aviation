@@ -5,6 +5,9 @@
  * playing and keeps owning transport — the sound simply comes out somewhere
  * else. Nothing here installs an output or takes commands away from the engine,
  * which is exactly what distinguishes it from a Cast session.
+ *
+ * Detection is structural: decisions read `portType`, never the localized
+ * port name.
  */
 import type { AudioSession } from '../specs/AudioSession.nitro';
 import type { OutputPresence } from './outputPresence';
@@ -26,19 +29,26 @@ export function createRouteWiring(presence: OutputPresence): RouteWiring {
       session: AudioSession,
       isCurrentEvent: CallbackGuard = () => true
     ): void {
-      session.onRouteChange((reason, previousRoute) => {
+      session.onRouteChange((event) => {
         if (!isCurrentEvent()) return;
 
-        const prevWasAirPlay = previousRoute.toLowerCase().includes('airplay');
-
-        // Only on a genuine transition: route changes fire for reasons that
+        // Only on genuine transitions: route changes fire for reasons that
         // have nothing to do with AirPlay, and republishing on each would
         // churn every useCastState subscriber.
-        if (reason === 'newDeviceAvailable' && !prevWasAirPlay) {
+        if (
+          event.reason === 'newDeviceAvailable' &&
+          event.output?.portType === 'airplay'
+        ) {
           if (onAirPlay) return;
           onAirPlay = true;
-          presence.setRoute({ name: previousRoute, type: 'airplay' });
-        } else if (reason === 'oldDeviceUnavailable' && prevWasAirPlay) {
+          presence.setRoute({
+            name: event.output.name ?? 'AirPlay',
+            type: 'airplay',
+          });
+        } else if (
+          event.reason === 'oldDeviceUnavailable' &&
+          event.removedOutput?.portType === 'airplay'
+        ) {
           if (!onAirPlay) return;
           onAirPlay = false;
           presence.setRoute(undefined);

@@ -44,6 +44,7 @@ type TestEngine = {
   onPlaybackMetric: ReturnType<typeof mock>;
   onDomainEvent: ReturnType<typeof mock>;
   setInterruptionMode: ReturnType<typeof mock>;
+  setBecomingNoisyBehavior: ReturnType<typeof mock>;
   onError: ReturnType<typeof mock>;
   onPlaybackEnded: ReturnType<typeof mock>;
   onQueueEnd: ReturnType<typeof mock>;
@@ -68,7 +69,8 @@ type TestSession = {
   activate: ReturnType<typeof mock>;
   deactivate: ReturnType<typeof mock>;
   onRouteChange: ReturnType<typeof mock>;
-  routeChange?: (reason: string, previousRoute: string) => void;
+  routeChange?: (event: unknown) => void;
+  routeListeners: Array<(event: unknown) => void>;
 };
 
 let createdEngines: TestEngine[] = [];
@@ -135,6 +137,7 @@ function createEngine(): TestEngine {
       engine.callbacks.domainEvent = callback;
     }),
     setInterruptionMode: mock(() => {}),
+    setBecomingNoisyBehavior: mock(() => {}),
     onError: mock(() => {}),
     onPlaybackEnded: mock((callback: () => void) => {
       engine.callbacks.playbackEnded = callback;
@@ -191,13 +194,17 @@ function createEngine(): TestEngine {
 
 function createSession(): TestSession {
   const session = {
+    routeListeners: [] as Array<(event: unknown) => void>,
     activate: mock(() => activateImpl(session)),
     deactivate: mock(() => deactivateImpl(session)),
-    onRouteChange: mock(
-      (cb: (reason: string, previousRoute: string) => void) => {
-        session.routeChange = cb;
-      }
-    ),
+    onRouteChange: mock((cb: (event: unknown) => void) => {
+      // Real sessions fan out; the mock must too, or later wires clobber
+      // earlier ones exactly as they would against a single-slot sensor.
+      session.routeListeners.push(cb);
+      session.routeChange = (event) => {
+        for (const listener of [...session.routeListeners]) listener(event);
+      };
+    }),
   } as TestSession;
 
   createdSessions.push(session);
@@ -617,6 +624,82 @@ describe('Aviation', () => {
     expect(engineAt(0).setInterruptionMode).toHaveBeenLastCalledWith('ignore');
   });
 
+  it('defaults becoming-noisy to pause unless ignored', async () => {
+    const aviation = createTestAviation();
+    await aviation.createPlayer({ id: 'a' });
+    expect(engineAt(0).setBecomingNoisyBehavior).toHaveBeenCalledWith('pause');
+
+    await aviation.createPlayer({ id: 'b', becomingNoisyBehavior: 'ignore' });
+    expect(engineAt(1).setBecomingNoisyBehavior).toHaveBeenCalledWith('ignore');
+  });
+
+  it('detects AirPlay structurally regardless of port name', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    const session = sessionAt(0);
+    let latest: any;
+    let renderer: any;
+
+    function Probe() {
+      latest = useCastState(player);
+      return null;
+    }
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Probe));
+    });
+
+    // Localized / nonstandard port names must not matter.
+    await act(async () => {
+      session.routeChange!({
+        reason: 'newDeviceAvailable',
+        output: { portType: 'airplay', name: 'Wohnzimmer Fernseher' },
+      });
+      await Promise.resolve();
+    });
+    expect(latest.isConnected).toBe(true);
+    expect(latest.device?.type).toBe('airplay');
+
+    // A non-AirPlay arrival must not flip presence on.
+    await act(async () => {
+      session.routeChange!({
+        reason: 'oldDeviceUnavailable',
+        removedOutput: { portType: 'headphones', name: 'Kopfhörer' },
+      });
+      await Promise.resolve();
+    });
+    expect(latest.device?.type).toBe('airplay');
+
+    await act(async () => {
+      renderer?.unmount();
+    });
+  });
+
+  it('records route changes into the store losslessly', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    const seen: string[] = [];
+
+    const unsubscribe = player.store.subscribeRouteChanges((event) =>
+      seen.push(`${event.reason}:${event.removedOutput?.portType ?? '-'}`)
+    );
+
+    sessionAt(0).routeChange!({
+      reason: 'oldDeviceUnavailable',
+      removedOutput: { portType: 'bluetooth' },
+    });
+    sessionAt(0).routeChange!({
+      reason: 'newDeviceAvailable',
+      output: { portType: 'speaker' },
+    });
+
+    expect(seen).toEqual([
+      'oldDeviceUnavailable:bluetooth',
+      'newDeviceAvailable:-',
+    ]);
+    unsubscribe();
+    expect(player.store.lastRouteChange?.reason).toBe('newDeviceAvailable');
+  });
+
   it('delivers interruption events with their policy payload', async () => {
     const aviation = createTestAviation();
     const player = await aviation.createPlayer({ id: 'main' });
@@ -964,7 +1047,10 @@ describe('player-scoped controller registries', () => {
 
     // A route change puts audio on AirPlay. The local engine still plays.
     await act(async () => {
-      session.routeChange!('newDeviceAvailable', 'Speakers');
+      session.routeChange!({
+        reason: 'newDeviceAvailable',
+        output: { portType: 'airplay', name: 'AirPort Express' },
+      });
       await Promise.resolve();
     });
 
@@ -983,7 +1069,10 @@ describe('player-scoped controller registries', () => {
     // The AirPlay route drops. This used to write the shared state pair and
     // report disconnected mid-session; the session must survive it.
     await act(async () => {
-      session.routeChange!('oldDeviceUnavailable', 'AirPlay Speakers');
+      session.routeChange!({
+        reason: 'oldDeviceUnavailable',
+        removedOutput: { portType: 'airplay', name: 'AirPort Express' },
+      });
       await Promise.resolve();
     });
 

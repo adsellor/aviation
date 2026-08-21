@@ -294,6 +294,8 @@ Phone calls and focus loss are governed by a policy you pick — `resume`
 (default), `pause`, or `ignore` — set per player via `interruptionMode` or
 `player.setInterruptionMode()`. The pause/resume default path runs natively;
 observe every transition with `player.onInterruption` / `useInterruption`.
+Headphone-unplug behavior is configurable too (`becomingNoisyBehavior`),
+and audio-route changes surface as structured events (`useAudioRoute`).
 See [docs/interruptions.md](docs/interruptions.md).
 
 ## Video

@@ -86,6 +86,18 @@ extension HybridPlaybackEngine {
         try audioSession.onInterruption(callback: { [weak self] began, shouldResume in
             self?.forwardInterruption(began: began, shouldResume: shouldResume)
         })
+        // Unplug-to-pause rides the session's structured route events. The
+        // session fans out, so JS route wiring listens independently.
+        try audioSession.onRouteChange(callback: { [weak self] event in
+            guard let self else { return }
+            guard becomingNoisyPause,
+                  !interruptionPolicyIgnoresTransport,
+                  event.reason == .olddeviceunavailable,
+                  event.removedOutput?.portType == .headphones,
+                  let coord = coordinator
+            else { return }
+            aviation_coordinator_pause(coord)
+        })
     }
 
     /// Interruption events land on the main queue (NotificationCenter) and the
@@ -96,6 +108,7 @@ extension HybridPlaybackEngine {
     }
 
     func setInterruptionMode(mode: AviationInterruptionMode) throws {
+        interruptionPolicyIgnoresTransport = mode == .ignore
         guard let coord = coordinator else { return }
         let policy: AviationInterruptionPolicy = switch mode {
         case .resume: AVIATION_INTERRUPTION_RESUME
@@ -103,5 +116,9 @@ extension HybridPlaybackEngine {
         case .ignore: AVIATION_INTERRUPTION_IGNORE
         }
         aviation_coordinator_set_interruption_mode(coord, policy)
+    }
+
+    func setBecomingNoisyBehavior(behavior: BecomingNoisyBehavior) throws {
+        becomingNoisyPause = behavior == .pause
     }
 }

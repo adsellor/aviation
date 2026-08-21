@@ -58,6 +58,34 @@ Interruptions also flow through the generic channel
 you are already subscribed to. Plugins can subscribe via
 `context.store.subscribeInterruptions` without touching player internals.
 
+## Headphones unplugged (becoming noisy)
+
+Separate from phone-call interruptions is the "headphones unplugged"
+broadcast. Configure it per player:
+
+```ts
+createPlayer({ becomingNoisyBehavior: 'pause' }) // default
+createPlayer({ becomingNoisyBehavior: 'ignore' })
+```
+
+`'pause'` pauses on unplug on both platforms (Android via ExoPlayer's
+built-in handling; iOS via structured route observation in the engine).
+An `'ignore'` interruption mode also suppresses the unplug pause — if calls
+must not touch your transport, neither should a cable.
+
+Route changes themselves are first-class events:
+
+```ts
+player.onInterruption; // above
+const unsubscribe = player.store.subscribeRouteChanges((event) => {
+  // event.reason, event.removedOutput?.portType, event.output?.portType
+});
+```
+
+Decisions should read `portType` (`'headphones'`, `'bluetooth'`,
+`'airplay'`, …), never localized device names. In React,
+`useAudioRoute()` exposes the last change.
+
 ## Interplay with focus and lifecycle
 
 An interruption only ever **reacts**; it never *requests* focus. Two

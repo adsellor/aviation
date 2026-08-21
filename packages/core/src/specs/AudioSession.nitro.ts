@@ -3,7 +3,7 @@ import type {
   AudioSessionConfig,
   AudioSessionCategory,
   AudioSessionMode,
-  RouteChangeReason,
+  AudioRouteChangeEvent,
 } from './types.nitro';
 
 /**
@@ -32,9 +32,7 @@ export interface AudioSession
   onInterruption(
     callback: (began: boolean, shouldResume: boolean) => void
   ): void;
-  onRouteChange(
-    callback: (reason: RouteChangeReason, previousRoute: string) => void
-  ): void;
+  onRouteChange(callback: (event: AudioRouteChangeEvent) => void): void;
 }
 
 /**

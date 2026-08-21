@@ -66,3 +66,12 @@ internal fun routeDecoderCommand(
 
     return if (hasOutput) CommandSink.OUTPUT else CommandSink.DECODER
 }
+
+/**
+ * Becoming-noisy policy: whether the decoder should pause on the OS
+ * "headphones unplugged" broadcast. Extracted from the engine so the default
+ * and the mapping are pinned by test, DecoderCommandRouting-style.
+ */
+internal fun becomingNoisyHandlesBroadcasts(
+    behavior: com.margelo.nitro.aviation.BecomingNoisyBehavior
+): Boolean = behavior == com.margelo.nitro.aviation.BecomingNoisyBehavior.PAUSE

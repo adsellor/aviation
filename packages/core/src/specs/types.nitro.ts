@@ -184,6 +184,45 @@ export type RouteChangeReason =
   | 'override'
   | 'unknown';
 
+/**
+ * Normalized output port classification, mapped from AVAudioSession.Port on
+ * iOS and AudioDeviceInfo type constants on Android. Structural — route
+ * decisions must never depend on localized port names.
+ */
+export type RoutePortType =
+  | 'headphones'
+  | 'bluetooth'
+  | 'airplay'
+  | 'car'
+  | 'hdmi'
+  | 'usb'
+  | 'speaker'
+  | 'receiver'
+  | 'unknown';
+
+/** One audio output as reported by the OS. */
+export interface AudioRouteDescriptor {
+  /** Human-readable port name (localized by the OS); informational only. */
+  name?: string;
+  portType: RoutePortType;
+}
+
+/** Emitted whenever the system's audio outputs change. */
+export interface AudioRouteChangeEvent {
+  reason: RouteChangeReason;
+  /** The output that vanished; populated for 'oldDeviceUnavailable'. */
+  removedOutput?: AudioRouteDescriptor;
+  /** Primary output after the change, when the platform exposes it. */
+  output?: AudioRouteDescriptor;
+}
+
+/**
+ * What the player does when the OS broadcasts "headphones unplugged".
+ * 'pause' is today's Android behavior and iOS gains it here; 'ignore'
+ * keeps playback running.
+ */
+export type BecomingNoisyBehavior = 'pause' | 'ignore';
+
 // ─── Structs (plain interfaces -> eagerly serialized data) ──────────
 
 export interface AudioSessionConfig {

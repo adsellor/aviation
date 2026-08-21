@@ -51,6 +51,7 @@ export type { QueueStateInfo } from './hooks/useQueueState';
 export { useAdState } from './hooks/useAdState';
 export type { AdStateInfo } from './hooks/useAdState';
 export { useInterruption } from './hooks/useInterruption';
+export { useAudioRoute } from './hooks/useAudioRoute';
 export { useCastState } from './hooks/useCastState';
 export type { CastStateInfo } from './hooks/useCastState';
 
@@ -81,6 +82,10 @@ export type {
   PlaybackMetricType,
   TtffSource,
   AviationInterruptionMode,
+  BecomingNoisyBehavior,
+  RoutePortType,
+  AudioRouteDescriptor,
+  AudioRouteChangeEvent,
   DomainEventType,
   DomainEvent,
   PreloadConfig,

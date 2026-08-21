@@ -19,6 +19,7 @@ import type {
   DomainEvent,
   DomainEventType,
   AviationInterruptionMode,
+  BecomingNoisyBehavior,
 } from './specs/types.nitro';
 import type { AdsController } from './specs/AdsController.nitro';
 import type {
@@ -87,6 +88,12 @@ export interface CreatePlayerOptions {
    * transport untouched. Changeable at runtime via player.setInterruptionMode.
    */
   interruptionMode?: AviationInterruptionMode;
+  /**
+   * Behavior when the OS broadcasts "headphones unplugged". Default 'pause'.
+   * Applied to the decoder at build time; iOS implements it via route
+   * observation and honors interruptionMode: 'ignore' over it.
+   */
+  becomingNoisyBehavior?: BecomingNoisyBehavior;
   queue?: SetQueueOptions;
 }
 
@@ -156,6 +163,11 @@ export interface AviationPlayer {
   onInterruption(callback: (event: DomainEvent) => void): () => void;
   /** Last interruption event, for sync reads. */
   readonly lastInterruption: DomainEvent | undefined;
+  /**
+   * Set what happens on "headphones unplugged": 'pause' (default) pauses,
+   * 'ignore' keeps playing.
+   */
+  setBecomingNoisyBehavior(behavior: BecomingNoisyBehavior): void;
   /**
    * Subscribe to coordinator domain events. Without `type`, receives every
    * event — including plugin-raised ad events; with `type`, only that event.
@@ -340,6 +352,9 @@ class AviationPlayerImpl implements AviationPlayer {
       if (options.interruptionMode) {
         engine.setInterruptionMode(options.interruptionMode);
       }
+      engine.setBecomingNoisyBehavior(
+        options.becomingNoisyBehavior === 'ignore' ? 'ignore' : 'pause'
+      );
 
       this.wireNativeCallbacks(engine, generation);
       this.remoteCommands.wire(engine, () =>
@@ -350,6 +365,11 @@ class AviationPlayerImpl implements AviationPlayer {
       this.routes.wireAirPlayDetection(session, () =>
         this.isCurrentNativeCallback(engine, generation)
       );
+
+      session.onRouteChange((event) => {
+        if (!this.isCurrentNativeCallback(engine, generation)) return;
+        this.store.recordRouteChange(event);
+      });
 
       // Plugins register before their own setup() runs, so a plugin observes
       // itself and every earlier sibling via hasPlugin().
@@ -617,6 +637,13 @@ class AviationPlayerImpl implements AviationPlayer {
 
   get lastInterruption(): DomainEvent | undefined {
     return this.store.lastInterruption;
+  }
+
+  setBecomingNoisyBehavior(behavior: BecomingNoisyBehavior): void {
+    this.log.debug('interruption', 'becoming-noisy behavior changed', {
+      behavior,
+    });
+    this.getEngineOrThrow().setBecomingNoisyBehavior(behavior);
   }
 
   onDomainEvent(
