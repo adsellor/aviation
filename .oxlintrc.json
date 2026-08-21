@@ -1,0 +1,31 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": [
+    "typescript",
+    "react",
+    "react-hooks",
+    "unicorn",
+    "oxc"
+  ],
+  "categories": {
+    "correctness": "error"
+  },
+  "rules": {
+    "no-unused-vars": "warn",
+    "react/react-in-jsx-scope": "off",
+    "react/globals": "off",
+    "react/set-state-in-effect": "off",
+    "react/refs": "off"
+  },
+  "ignorePatterns": [
+    "**/node_modules/**",
+    "**/lib/**",
+    "**/*.d.ts",
+    "**/babel.config.js",
+    "**/android/build/**",
+    "**/ios/Pods/**",
+    "example/index.js",
+    "example/metro.config.js",
+    "example/react-native.config.js"
+  ]
+}

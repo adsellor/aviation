@@ -202,7 +202,7 @@ function createSession(): TestSession {
       // earlier ones exactly as they would against a single-slot sensor.
       session.routeListeners.push(cb);
       session.routeChange = (event) => {
-        for (const listener of [...session.routeListeners]) listener(event);
+        for (const listener of session.routeListeners.slice()) listener(event);
       };
     }),
   } as TestSession;
