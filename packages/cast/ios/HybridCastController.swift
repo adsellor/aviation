@@ -60,6 +60,7 @@ class HybridCastController: HybridCastControllerSpec {
     }
 
     // MARK: - Output command handling
+
     //
     // Each is a no-op without a session, so an installed-but-idle output cannot
     // swallow local playback.
@@ -128,13 +129,12 @@ class HybridCastController: HybridCastControllerSpec {
     /// and after one finishes, so honouring it would drop the engine to idle on
     /// every transfer.
     func reportPlayerState(_ playerState: GCKMediaPlayerState) {
-        let state: AviationOutputState?
-        switch playerState {
-        case .playing: state = .playing
-        case .paused: state = .paused
-        case .buffering: state = .buffering
-        case .loading: state = .loading
-        default: state = nil
+        let state: AviationOutputState? = switch playerState {
+        case .playing: .playing
+        case .paused: .paused
+        case .buffering: .buffering
+        case .loading: .loading
+        default: nil
         }
         if let state {
             boundAttachment?.reportOutputState(state.rawValue)
