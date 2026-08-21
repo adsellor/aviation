@@ -77,7 +77,7 @@ describe('store event channels', () => {
 
   it('records interruptions with snapshot and lossless channel', () => {
     const events: string[] = [];
-    const unsubscribe = store.subscribeInterruptions((event) =>
+    const unsubscribe = store.subscribeInterruption((event) =>
       events.push(`${event.type}:${String(event.began)}`)
     );
     const interruption: DomainEvent = {

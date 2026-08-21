@@ -27,7 +27,7 @@ export function useAudioRoute(
 ): AudioRouteChangeEvent | undefined {
   const player = useAviationPlayer(playerArg);
   return useSyncExternalStore(
-    player.store.subscribeRouteChanges,
+    player.store.subscribeRouteChange,
     () => player.store.lastRouteChange
   );
 }

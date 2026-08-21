@@ -73,11 +73,11 @@ class HybridAudioSession: HybridAudioSessionSpec {
             if config.allowBluetooth == true { categoryOptions.insert(.allowBluetoothA2DP) }
             if config.allowAirPlay == true { categoryOptions.insert(.allowAirPlay) }
 
-            let avCategory = mapCategory(config.category)
+            let avCategory = mapCategory(config.category ?? .playback)
             let avMode = mapMode(config.mode ?? .default)
 
             try session.setCategory(avCategory, mode: avMode, options: categoryOptions)
-            currentCategory = config.category
+            currentCategory = config.category ?? .playback
             currentMode = config.mode ?? .default
         }
     }

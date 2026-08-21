@@ -79,10 +79,10 @@ class HybridAudioSession(private val context: Context) : HybridAudioSessionSpec(
     override fun configure(config: AudioSessionConfig): Promise<Unit> {
         val promise = Promise<Unit>()
         try {
-            currentCategory = config.category
+            currentCategory = config.category ?: AudioSessionCategory.PLAYBACK
             currentMode = config.mode ?: AudioSessionMode.DEFAULT
 
-            val usage = mapCategoryToUsage(config.category)
+            val usage = mapCategoryToUsage(config.category ?: AudioSessionCategory.PLAYBACK)
             val contentType = mapModeToContentType(config.mode ?: AudioSessionMode.DEFAULT)
 
             val attrs = AudioAttributes.Builder()

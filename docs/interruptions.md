@@ -56,7 +56,7 @@ Interruptions also flow through the generic channel
 (`player.onDomainEvent('interruption', …)` and
 `store.subscribeDomainEvent`) with the same payload — use whichever layer
 you are already subscribed to. Plugins can subscribe via
-`context.store.subscribeInterruptions` without touching player internals.
+`context.store.subscribeInterruption` without touching player internals.
 
 ## Headphones unplugged (becoming noisy)
 
@@ -77,7 +77,7 @@ Route changes themselves are first-class events:
 
 ```ts
 player.onInterruption; // above
-const unsubscribe = player.store.subscribeRouteChanges((event) => {
+const unsubscribe = player.store.subscribeRouteChange((event) => {
   // event.reason, event.removedOutput?.portType, event.output?.portType
 });
 ```

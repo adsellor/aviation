@@ -235,7 +235,8 @@ export type BecomingNoisyBehavior = 'pause' | 'ignore';
 export type AudioCoexistence = 'exclusive' | 'mix' | 'duck';
 
 export interface AudioSessionConfig {
-  category: AudioSessionCategory;
+  /** Defaults to 'playback' — the right category for a media player. */
+  category?: AudioSessionCategory;
   mode?: AudioSessionMode;
   coexistence?: AudioCoexistence;
   allowBluetooth?: boolean;

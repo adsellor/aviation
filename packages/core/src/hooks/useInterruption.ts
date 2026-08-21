@@ -30,7 +30,7 @@ export function useInterruption(
 ): DomainEvent | undefined {
   const player = useAviationPlayer(playerArg);
   return useSyncExternalStore(
-    player.store.subscribeInterruptions,
+    player.store.subscribeInterruption,
     () => player.store.lastInterruption
   );
 }

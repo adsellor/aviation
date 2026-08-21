@@ -679,7 +679,7 @@ describe('Aviation', () => {
     const player = await aviation.createPlayer({ id: 'main' });
     const seen: string[] = [];
 
-    const unsubscribe = player.store.subscribeRouteChanges((event) =>
+    const unsubscribe = player.store.subscribeRouteChange((event) =>
       seen.push(`${event.reason}:${event.removedOutput?.portType ?? '-'}`)
     );
 

@@ -52,6 +52,13 @@ const player = await aviation.createPlayer({
   plugins: [AudioPlugin, VideoPlugin],
 });
 
+Every option has a sensible default — `createPlayer()` with no arguments is a
+complete, working audio player: `'playback'` category with exclusive focus,
+interruptions auto-resume natively (`'resume'`), headphones-unplug pauses
+(`'pause'`), lock-screen transport commands enabled, 15s skip interval, lazy
+session activation, and the player deactivates itself when its queue drains.
+Configure only what you want to change.
+
 function App() {
   return (
     <AviationProvider player={player}>

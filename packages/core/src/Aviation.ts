@@ -352,9 +352,9 @@ class AviationPlayerImpl implements AviationPlayer {
       if (options.interruptionMode) {
         engine.setInterruptionMode(options.interruptionMode);
       }
-      engine.setBecomingNoisyBehavior(
-        options.becomingNoisyBehavior === 'ignore' ? 'ignore' : 'pause'
-      );
+      if (options.becomingNoisyBehavior) {
+        engine.setBecomingNoisyBehavior(options.becomingNoisyBehavior);
+      }
 
       this.wireNativeCallbacks(engine, generation);
       this.remoteCommands.wire(engine, () =>
@@ -632,7 +632,7 @@ class AviationPlayerImpl implements AviationPlayer {
   }
 
   onInterruption(callback: (event: DomainEvent) => void): () => void {
-    return this.store.subscribeInterruptions(callback);
+    return this.store.subscribeInterruption(callback);
   }
 
   get lastInterruption(): DomainEvent | undefined {

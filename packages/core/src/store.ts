@@ -82,14 +82,14 @@ export interface AviationStore {
    * Interruptions began/ended, delivered losslessly with their policy
    * payload. Mirrors the snapshot field `lastInterruption` for sync reads.
    */
-  subscribeInterruptions(cb: DomainEventListener): () => void;
+  subscribeInterruption(cb: DomainEventListener): () => void;
   /** Feed point for the native bridge's domain-event handler. */
   recordInterruption(event: DomainEvent): void;
   /**
    * Route changes (device added/removed), delivered losslessly. Mirrors the
    * snapshot field `lastRouteChange` for sync reads.
    */
-  subscribeRouteChanges(cb: RouteChangeListener): () => void;
+  subscribeRouteChange(cb: RouteChangeListener): () => void;
   /** Feed point for the player's session wiring; not for direct consumer use. */
   recordRouteChange(event: AudioRouteChangeEvent): void;
   /**
@@ -375,7 +375,7 @@ export function createAviationStore(
       };
     },
     dispatchDomainEvent: (event) => dispatchEvent(domainEventListeners, event),
-    subscribeInterruptions: (cb) => {
+    subscribeInterruption: (cb) => {
       interruptionListeners.add(cb);
       return () => {
         interruptionListeners.delete(cb);
@@ -386,7 +386,7 @@ export function createAviationStore(
       lastInterruption = event;
       dispatchEvent(interruptionListeners, event);
     },
-    subscribeRouteChanges: (cb) => {
+    subscribeRouteChange: (cb) => {
       routeChangeListeners.add(cb);
       return () => {
         routeChangeListeners.delete(cb);
