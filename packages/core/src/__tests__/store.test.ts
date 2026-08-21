@@ -6,6 +6,7 @@ import {
   type AviationCacheEvent,
   type AviationStore,
 } from '../store';
+import type { DomainEvent } from '../specs/types.nitro';
 
 let store: AviationStore;
 
@@ -72,6 +73,33 @@ describe('store event channels', () => {
       'b.mp3:true',
       'c.mp3:false',
     ]);
+  });
+
+  it('records interruptions with snapshot and lossless channel', () => {
+    const events: string[] = [];
+    const unsubscribe = store.subscribeInterruptions((event) =>
+      events.push(`${event.type}:${String(event.began)}`)
+    );
+    const interruption: DomainEvent = {
+      type: 'interruption',
+      began: true,
+      shouldResume: false,
+      resumePolicy: 'resume',
+    };
+
+    store.dispatchDomainEvent({
+      type: 'stateChanged',
+    } as unknown as DomainEvent);
+    store.recordInterruption(interruption);
+    store.recordInterruption({ ...interruption, began: false });
+
+    expect(store.lastInterruption?.began).toBe(false);
+    expect(events).toEqual(['interruption:true', 'interruption:false']);
+
+    unsubscribe();
+    store.recordInterruption(interruption);
+    expect(events).toEqual(['interruption:true', 'interruption:false']);
+    expect(store.lastInterruption?.began).toBe(true);
   });
 
   it('delivers every playback metric and stops after unsubscribe', () => {

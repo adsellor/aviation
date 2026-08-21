@@ -44,6 +44,7 @@ import {
   type CastController,
 } from '@react-native-aviation/cast';
 import { RecorderPanel } from './RecorderPanel';
+import { DiagnosticsPanel } from './DiagnosticsPanel';
 import { DEMO_AD_TAG } from './aviation';
 import { FIRST_ENTRY, PLAYLIST } from './playlist';
 import {
@@ -67,11 +68,12 @@ import { styles } from './styles';
 
 type VisualMode = 'audio' | 'video';
 type LibraryFilter = 'all' | 'audio' | 'video';
-type TabKey = 'player' | 'recording';
+type TabKey = 'player' | 'recording' | 'diagnostics';
 
 const TAB_OPTIONS: Option<TabKey>[] = [
   { value: 'player', label: 'Player' },
   { value: 'recording', label: 'Recording' },
+  { value: 'diagnostics', label: 'Diagnostics' },
 ];
 
 const VISUAL_OPTIONS: Option<VisualMode>[] = [
@@ -434,6 +436,13 @@ export function PlayerExperience(): React.JSX.Element {
           showsVerticalScrollIndicator={false}
         >
           <RecorderPanel player={providerPlayer} />
+        </ScrollView>
+      ) : tab === 'diagnostics' ? (
+        <ScrollView
+          contentContainerStyle={styles.screen}
+          showsVerticalScrollIndicator={false}
+        >
+          <DiagnosticsPanel player={providerPlayer} />
         </ScrollView>
       ) : (
         <ScrollView

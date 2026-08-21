@@ -150,6 +150,13 @@ export interface AviationPlayer {
    */
   setInterruptionMode(mode: AviationInterruptionMode): void;
   /**
+   * Subscribe to interruptions (began and ended) with their policy payload.
+   * Delivery is lossless. Returns an unsubscribe function.
+   */
+  onInterruption(callback: (event: DomainEvent) => void): () => void;
+  /** Last interruption event, for sync reads. */
+  readonly lastInterruption: DomainEvent | undefined;
+  /**
    * Subscribe to coordinator domain events. Without `type`, receives every
    * event — including plugin-raised ad events; with `type`, only that event.
    * Delivery is lossless: every emission invokes the handler exactly once.
@@ -604,6 +611,14 @@ class AviationPlayerImpl implements AviationPlayer {
     this.getEngineOrThrow().setInterruptionMode(mode);
   }
 
+  onInterruption(callback: (event: DomainEvent) => void): () => void {
+    return this.store.subscribeInterruptions(callback);
+  }
+
+  get lastInterruption(): DomainEvent | undefined {
+    return this.store.lastInterruption;
+  }
+
   onDomainEvent(
     type: DomainEventType | undefined,
     callback: (event: DomainEvent) => void
@@ -755,6 +770,9 @@ class AviationPlayerImpl implements AviationPlayer {
 
     engine.onDomainEvent((event) => {
       if (!this.isCurrentNativeCallback(engine, generation)) return;
+      if (event.type === 'interruption') {
+        this.store.recordInterruption(event);
+      }
       this.store.dispatchDomainEvent(event);
     });
 

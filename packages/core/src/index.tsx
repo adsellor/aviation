@@ -50,6 +50,7 @@ export { useQueueState } from './hooks/useQueueState';
 export type { QueueStateInfo } from './hooks/useQueueState';
 export { useAdState } from './hooks/useAdState';
 export type { AdStateInfo } from './hooks/useAdState';
+export { useInterruption } from './hooks/useInterruption';
 export { useCastState } from './hooks/useCastState';
 export type { CastStateInfo } from './hooks/useCastState';
 

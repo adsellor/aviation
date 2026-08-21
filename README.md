@@ -288,6 +288,14 @@ contained to that plugin unless it sets `critical: true`; inspect outcomes with
 [docs/plugins.md](docs/plugins.md) for the full contract and a native-sidecar
 guide.
 
+## Interruptions
+
+Phone calls and focus loss are governed by a policy you pick — `resume`
+(default), `pause`, or `ignore` — set per player via `interruptionMode` or
+`player.setInterruptionMode()`. The pause/resume default path runs natively;
+observe every transition with `player.onInterruption` / `useInterruption`.
+See [docs/interruptions.md](docs/interruptions.md).
+
 ## Video
 
 ```tsx

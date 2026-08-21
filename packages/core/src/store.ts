@@ -56,6 +56,8 @@ export interface AviationStore {
   readonly lastCacheEvent: AviationCacheEvent | undefined;
   /** Last playback metric, for sync reads. Subscribe for lossless delivery. */
   readonly lastPlaybackMetric: PlaybackMetricEvent | undefined;
+  /** Last interruption (began or ended), for sync reads. */
+  readonly lastInterruption: DomainEvent | undefined;
 
   getCastStateSnapshot(): CastStateSnapshot;
 
@@ -72,6 +74,13 @@ export interface AviationStore {
    */
   subscribeCacheEvent(cb: CacheEventListener): () => void;
   subscribePlaybackMetric(cb: MetricListener): () => void;
+  /**
+   * Interruptions began/ended, delivered losslessly with their policy
+   * payload. Mirrors the snapshot field `lastInterruption` for sync reads.
+   */
+  subscribeInterruptions(cb: DomainEventListener): () => void;
+  /** Feed point for the native bridge's domain-event handler. */
+  recordInterruption(event: DomainEvent): void;
   /**
    * Every coordinator domain event — state, queue, errors, properties,
    * cache/preload metrics, plugin-raised ad events — delivered losslessly.
@@ -136,6 +145,7 @@ export function createAviationStore(
 
   let lastCacheEvent: AviationCacheEvent | undefined;
   let lastPlaybackMetric: PlaybackMetricEvent | undefined;
+  let lastInterruption: DomainEvent | undefined;
 
   const listeners = {
     ready: new Set<Listener>(),
@@ -153,6 +163,7 @@ export function createAviationStore(
   const metricListeners = new Set<MetricListener>();
   const cacheEventListeners = new Set<CacheEventListener>();
   const domainEventListeners = new Set<DomainEventListener>();
+  const interruptionListeners = new Set<DomainEventListener>();
 
   // Snapshot-backed channels re-notify together on reset so hooks re-read the
   // freshly-cleared state. Derived from `listeners` so a newly added channel is
@@ -268,6 +279,7 @@ export function createAviationStore(
 
     lastCacheEvent = undefined;
     lastPlaybackMetric = undefined;
+    lastInterruption = undefined;
   }
 
   return {
@@ -311,6 +323,10 @@ export function createAviationStore(
       return lastPlaybackMetric;
     },
 
+    get lastInterruption() {
+      return lastInterruption;
+    },
+
     getCastStateSnapshot() {
       return castStateSnapshot;
     },
@@ -341,6 +357,17 @@ export function createAviationStore(
       };
     },
     dispatchDomainEvent: (event) => dispatchEvent(domainEventListeners, event),
+    subscribeInterruptions: (cb) => {
+      interruptionListeners.add(cb);
+      return () => {
+        interruptionListeners.delete(cb);
+      };
+    },
+    recordInterruption: (event) => {
+      log.verbose('store', 'interruption', { began: event.began });
+      lastInterruption = event;
+      dispatchEvent(interruptionListeners, event);
+    },
     subscribeCastState: (cb) => subscribe(listeners.castState, cb),
     subscribePlaybackEnded: (cb) => subscribe(listeners.playbackEnded, cb),
 
