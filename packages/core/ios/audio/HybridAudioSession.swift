@@ -59,8 +59,17 @@ class HybridAudioSession: HybridAudioSessionSpec {
     func configure(config: AudioSessionConfig) throws -> Promise<Void> {
         Promise.async { [self] in
             var categoryOptions: AVAudioSession.CategoryOptions = []
-            if config.mixWithOthers == true { categoryOptions.insert(.mixWithOthers) }
-            if config.duckOthers == true { categoryOptions.insert(.duckOthers) }
+            switch config.coexistence {
+            case .mix:
+                categoryOptions.insert(.mixWithOthers)
+            case .duck:
+                // Ducking is mixing with an instruction: others lower their
+                // volume while this session is active.
+                categoryOptions.insert(.mixWithOthers)
+                categoryOptions.insert(.duckOthers)
+            case .exclusive, nil:
+                break
+            }
             if config.allowBluetooth == true { categoryOptions.insert(.allowBluetoothA2DP) }
             if config.allowAirPlay == true { categoryOptions.insert(.allowAirPlay) }
 

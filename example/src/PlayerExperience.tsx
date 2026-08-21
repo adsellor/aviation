@@ -168,7 +168,10 @@ export function PlayerExperience(): React.JSX.Element {
   const [audioCategory, setAudioCategory] =
     useState<AudioSessionCategory>('playback');
   const [audioMode, setAudioMode] = useState<AudioSessionMode>('moviePlayback');
-  const [mixWithOthers, setMixWithOthers] = useState(false);
+  // Exclusive -> Mix -> Duck -> Exclusive
+  const [coexistence, setCoexistence] = useState<
+    'exclusive' | 'mix' | 'duck'
+  >('exclusive');
   const [allowBluetooth, setAllowBluetooth] = useState(true);
   const [allowAirPlay, setAllowAirPlay] = useState(true);
   const [volume, setVolume] = useEngineMirror(
@@ -384,7 +387,7 @@ export function PlayerExperience(): React.JSX.Element {
     return providerPlayer.session.configure({
       category: audioCategory,
       mode: audioMode,
-      mixWithOthers,
+      coexistence,
       allowBluetooth,
       allowAirPlay,
     });
@@ -393,7 +396,7 @@ export function PlayerExperience(): React.JSX.Element {
     allowBluetooth,
     audioCategory,
     audioMode,
-    mixWithOthers,
+    coexistence,
     providerPlayer,
   ]);
 
@@ -870,9 +873,19 @@ export function PlayerExperience(): React.JSX.Element {
             </View>
             <View style={styles.buttonGrid}>
               <Button
-                title={mixWithOthers ? 'Mix on' : 'Mix off'}
-                tone={mixWithOthers ? 'primary' : 'default'}
-                onPress={() => setMixWithOthers(!mixWithOthers)}
+                title={
+                  coexistence === 'exclusive' ? 'Exclusive' : coexistence === 'mix' ? 'Mix' : 'Duck'
+                }
+                tone={coexistence === 'exclusive' ? 'default' : 'primary'}
+                onPress={() =>
+                  setCoexistence((mode) =>
+                    mode === 'exclusive'
+                      ? 'mix'
+                      : mode === 'mix'
+                        ? 'duck'
+                        : 'exclusive'
+                  )
+                }
               />
               <Button
                 title={allowBluetooth ? 'Bluetooth on' : 'Bluetooth off'}

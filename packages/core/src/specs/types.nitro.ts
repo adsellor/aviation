@@ -225,11 +225,19 @@ export type BecomingNoisyBehavior = 'pause' | 'ignore';
 
 // ─── Structs (plain interfaces -> eagerly serialized data) ──────────
 
+/**
+ * How this session treats other apps' audio. Mutually exclusive by nature,
+ * so one field rather than two booleans with a hidden precedence:
+ * - exclusive (default): take focus; other apps pause
+ * - mix: play alongside; others keep playing
+ * - duck: play alongside while asking others to lower their volume
+ */
+export type AudioCoexistence = 'exclusive' | 'mix' | 'duck';
+
 export interface AudioSessionConfig {
   category: AudioSessionCategory;
   mode?: AudioSessionMode;
-  mixWithOthers?: boolean;
-  duckOthers?: boolean;
+  coexistence?: AudioCoexistence;
   allowBluetooth?: boolean;
   allowAirPlay?: boolean;
 }

@@ -9,6 +9,7 @@ import android.util.Log
 import androidx.annotation.Keep
 import androidx.annotation.RequiresApi
 import com.facebook.proguard.annotations.DoNotStrip
+import com.margelo.nitro.aviation.AudioCoexistence
 import com.margelo.nitro.aviation.AudioSessionCategory
 import com.margelo.nitro.aviation.AudioSessionConfig
 import com.margelo.nitro.aviation.AudioSessionMode
@@ -96,12 +97,10 @@ class HybridAudioSession(private val context: Context) : HybridAudioSessionSpec(
                 .setContentType(contentType)
                 .build()
 
-            focusGain = if (config.duckOthers == true) {
-                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
-            } else if (config.mixWithOthers == true) {
-                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
-            } else {
-                AudioManager.AUDIOFOCUS_GAIN
+            focusGain = when (config.coexistence) {
+                AudioCoexistence.DUCK -> AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                AudioCoexistence.MIX -> AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                AudioCoexistence.EXCLUSIVE, null -> AudioManager.AUDIOFOCUS_GAIN
             }
 
             focusRequest = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
