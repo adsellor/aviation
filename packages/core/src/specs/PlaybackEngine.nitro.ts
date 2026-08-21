@@ -16,6 +16,7 @@ import type {
   VideoTrackSelection,
   SubtitleTrackSelection,
   AudioTrackSelection,
+  DomainEvent,
 } from './types.nitro';
 import type { MediaItem } from './MediaItem.nitro';
 import type { AudioSession } from './AudioSession.nitro';
@@ -295,6 +296,13 @@ export interface PlaybackEngine
    * onTracksChanged on Android). Participates in clearCallbacks() lifecycle.
    */
   onTracksAvailable(callback: (tracks: AvailableTracks) => void): void;
+
+  /**
+   * Fires for every domain event the coordinator emits — state, queue,
+   * errors, properties, cache/preload metrics, and plugin-raised ad events
+   * alike. One callback per engine; lossless delivery.
+   */
+  onDomainEvent(callback: (event: DomainEvent) => void): void;
 
   // ─── Track Selection ──────────────────────────────────────────────
 

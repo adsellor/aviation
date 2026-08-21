@@ -172,8 +172,8 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
 
     /**
      * Callback interface for domain events from the C EventBus.
-     * The C side calls onDomainEvent via JNI for state changes,
-     * position updates, errors, etc.
+     * The C side calls onDomainEvent via JNI for every event the
+     * coordinator emits, carrying the full AviationDomainEvent payload.
      */
     interface DomainEventCallback {
         fun onDomainEvent(
@@ -184,7 +184,17 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
             itemSource: Int, queueIndex: Int,
             errorMessage: String, errorCode: String,
             rate: Double, volume: Double, muted: Boolean,
-            videoBitrateBps: Long, audioBitrateBps: Long
+            videoBitrateBps: Long, audioBitrateBps: Long,
+            cacheUri: String, cacheBytes: Long,
+            preloadUri: String, preloadLayer: Int,
+            preloadDurationMs: Long, preloadError: String,
+            ttffMs: Long, ttffSource: String, ttffUri: String,
+            adBreakIndex: Int, adBreakTimeMs: Double, breakTotalAds: Int,
+            adId: String?, adTitle: String?,
+            adDurationMs: Double, adCurrentMs: Double,
+            adIndexInBreak: Int, adTotalAdsInBreak: Int,
+            isSkippable: Boolean, skipOffsetMs: Double,
+            adErrorMessage: String?
         )
     }
 

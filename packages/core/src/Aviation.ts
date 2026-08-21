@@ -16,6 +16,8 @@ import type {
   PreloadConfig,
   BufferConfig,
   MediaItemConfig,
+  DomainEvent,
+  DomainEventType,
 } from './specs/types.nitro';
 import type { AdsController } from './specs/AdsController.nitro';
 import type {
@@ -135,6 +137,16 @@ export interface AviationPlayer {
   setCacheEnabled(enabled: boolean): void;
   onCacheEvent(callback: (event: AviationCacheEvent) => void): () => void;
   onPlaybackMetric(callback: (event: PlaybackMetricEvent) => void): () => void;
+  /**
+   * Subscribe to coordinator domain events. Without `type`, receives every
+   * event — including plugin-raised ad events; with `type`, only that event.
+   * Delivery is lossless: every emission invokes the handler exactly once.
+   * Returns an unsubscribe function.
+   */
+  onDomainEvent(
+    type: DomainEventType | undefined,
+    callback: (event: DomainEvent) => void
+  ): () => void;
   /**
    * Fires when the current item finishes playing naturally (not on stop()
    * or skip). Returns an unsubscribe function.
@@ -572,6 +584,19 @@ class AviationPlayerImpl implements AviationPlayer {
     return this.store.subscribePlaybackMetric(callback);
   }
 
+  onDomainEvent(
+    type: DomainEventType | undefined,
+    callback: (event: DomainEvent) => void
+  ): () => void {
+    if (type === undefined) {
+      return this.store.subscribeDomainEvent(callback);
+    }
+    const filtered = (event: DomainEvent) => {
+      if (event.type === type) callback(event);
+    };
+    return this.store.subscribeDomainEvent(filtered);
+  }
+
   onPlaybackEnded(callback: () => void): () => void {
     return this.store.subscribePlaybackEnded(callback);
   }
@@ -706,6 +731,11 @@ class AviationPlayerImpl implements AviationPlayer {
     engine.onPlaybackMetric((event) => {
       if (!this.isCurrentNativeCallback(engine, generation)) return;
       this.store.setPlaybackMetric(event);
+    });
+
+    engine.onDomainEvent((event) => {
+      if (!this.isCurrentNativeCallback(engine, generation)) return;
+      this.store.dispatchDomainEvent(event);
     });
 
     engine.onError((message, code) => {

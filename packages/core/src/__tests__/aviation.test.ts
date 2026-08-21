@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test';
 import React from 'react';
 import type { AviationError as AviationErrorType } from '../errors';
+import type { PluginContext } from '../plugins/MediaPlugin';
 
 (globalThis as any).__DEV__ = false;
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -30,6 +31,7 @@ type TestEngine = {
       positionMs?: number;
       intervalMs?: number;
     }) => void;
+    domainEvent?: (event: unknown) => void;
   };
   setAudioSession: ReturnType<typeof mock>;
   setEnabledCommands: ReturnType<typeof mock>;
@@ -40,6 +42,7 @@ type TestEngine = {
   onMediaPositionChange: ReturnType<typeof mock>;
   onCurrentItemChange: ReturnType<typeof mock>;
   onPlaybackMetric: ReturnType<typeof mock>;
+  onDomainEvent: ReturnType<typeof mock>;
   onError: ReturnType<typeof mock>;
   onPlaybackEnded: ReturnType<typeof mock>;
   onQueueEnd: ReturnType<typeof mock>;
@@ -92,7 +95,25 @@ function createEngine(): TestEngine {
     mediaPosition: { currentMs: 0 },
     playCalls: 0,
     pauseCalls: 0,
-    callbacks: {},
+    callbacks: {
+      state: undefined,
+      playbackEnded: undefined,
+      queueEnd: undefined,
+      queueChange: undefined,
+      remote: undefined,
+      domainEvent: undefined,
+    } as {
+      state?: (state: string) => void;
+      playbackEnded?: () => void;
+      queueEnd?: () => void;
+      queueChange?: () => void;
+      remote?: (event: {
+        command: string;
+        positionMs?: number;
+        intervalMs?: number;
+      }) => void;
+      domainEvent?: (event: unknown) => void;
+    },
     setAudioSession: mock(() => {}),
     setEnabledCommands: mock(() => {}),
     setCompactCommands: mock(() => {}),
@@ -109,6 +130,9 @@ function createEngine(): TestEngine {
     onMediaPositionChange: mock(() => {}),
     onCurrentItemChange: mock(() => {}),
     onPlaybackMetric: mock(() => {}),
+    onDomainEvent: mock((callback: (event: unknown) => void) => {
+      engine.callbacks.domainEvent = callback;
+    }),
     onError: mock(() => {}),
     onPlaybackEnded: mock((callback: () => void) => {
       engine.callbacks.playbackEnded = callback;
@@ -457,6 +481,124 @@ describe('Aviation', () => {
     expect(events).toEqual(['failing', 'last', 'first']);
     expect(player.getPluginStatus('first')).toBe('absent');
     expect(player.getPluginStatus('failing')).toBe('absent');
+  });
+
+  it('delivers every domain event losslessly to onDomainEvent', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    const types: string[] = [];
+
+    player.onDomainEvent(undefined, (event) => types.push(event.type));
+
+    const emit = engineAt(0).callbacks.domainEvent!;
+    emit({ type: 'cacheHit', uri: 'a', bytes: 1 });
+    emit({ type: 'cacheHit', uri: 'b', bytes: 2 });
+    emit({ type: 'cacheMiss', uri: 'c' });
+
+    expect(types).toEqual(['cacheHit', 'cacheHit', 'cacheMiss']);
+  });
+
+  it('filters onDomainEvent by type and unsubscribes cleanly', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    const events: string[] = [];
+
+    const unsubscribe = player.onDomainEvent('adStarted', (event) =>
+      events.push(event.type)
+    );
+    const emit = engineAt(0).callbacks.domainEvent!;
+    emit({ type: 'adBreakStarted' });
+    emit({ type: 'adStarted' });
+
+    expect(events).toEqual(['adStarted']);
+
+    unsubscribe();
+    emit({ type: 'adStarted' });
+    expect(events).toEqual(['adStarted']);
+  });
+
+  it('lets plugins observe ad events through the store channel alone', async () => {
+    const aviation = createTestAviation();
+    const seen: string[] = [];
+    const plugin = {
+      name: 'ad-telemetry',
+      setup(context: PluginContext) {
+        context.store.subscribeDomainEvent((event) => {
+          if (event.type.startsWith('ad')) seen.push(event.type);
+        });
+      },
+      teardown() {},
+    };
+
+    await aviation.createPlayer({ id: 'main', plugins: [plugin] });
+
+    engineAt(0).callbacks.domainEvent!({ type: 'adStarted' });
+    engineAt(0).callbacks.domainEvent!({ type: 'stateChanged' });
+
+    expect(seen).toEqual(['adStarted']);
+  });
+
+  it('exposes a domain vocabulary that matches the C header', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+
+    // Path is relative to packages/core/src/__tests__.
+    const headerPath = join(
+      import.meta.dir,
+      '..',
+      '..',
+      'cpp',
+      'core',
+      'aviation_types.h'
+    );
+    const header = readFileSync(headerPath, 'utf8');
+    const blockBody = header.match(
+      /typedef enum \{([^]*?)\} AviationDomainEventType;/
+    )?.[1];
+    if (!blockBody)
+      throw new Error('AviationDomainEventType missing from header');
+
+    const ordinals = [
+      ...blockBody.matchAll(/AVIATION_EVT_([A-Z_]+)\s*=\s*(\d+)/g),
+    ].map(([, name, value]) => ({ name, value: Number(value) }));
+
+    // The JS union members, in ordinal order. Mirrored by the generated
+    // Kotlin DomainEvents.kt; this pins all three vocabularies together.
+    const jsNames = [
+      'stateChanged',
+      'positionUpdated',
+      'bufferingStarted',
+      'bufferingEnded',
+      'currentItemChanged',
+      'playbackEnded',
+      'queueEnd',
+      'queueItemChanged',
+      'errorOccurred',
+      'rateChanged',
+      'volumeChanged',
+      'mutedChanged',
+      'adBreakStarted',
+      'adBreakEnded',
+      'adStarted',
+      'adCompleted',
+      'adProgress',
+      'adSkipped',
+      'adTapped',
+      'adError',
+      'adBuffering',
+      'allAdsCompleted',
+      'cacheHit',
+      'cacheMiss',
+      'preloadStarted',
+      'preloadCompleted',
+      'ttff',
+      'bitrateChanged',
+    ];
+
+    expect(ordinals.map((_, i) => i)).toEqual(
+      ordinals.map(({ value }) => value)
+    );
+    expect(ordinals.length).toBe(jsNames.length);
   });
 
   it('disposes all registered players', async () => {

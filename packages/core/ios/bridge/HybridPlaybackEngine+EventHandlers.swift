@@ -213,6 +213,14 @@ extension HybridPlaybackEngine {
 
         let evtType = AviationDomainEventType(rawValue: UInt32(event.type))
 
+        // Generic lossless forwarder — every event reaches JS subscribers,
+        // including types the per-type switch below does not handle (ads).
+        if !domainEventEntries.isEmpty, let jsEvent = buildJsDomainEvent(event) {
+            for entry in snapshot(\.domainEventEntries) {
+                entry.callback(jsEvent)
+            }
+        }
+
         switch evtType {
         case AVIATION_EVT_STATE_CHANGED:
             let newState = cStateToSwift(Int(event.newState))
@@ -435,6 +443,218 @@ extension HybridPlaybackEngine {
 
         default:
             break
+        }
+    }
+
+    // MARK: - Generic domain-event forwarder
+
+    /// C ordinal -> JSI enum via the camelCase vocabulary shared with the
+    /// generated Kotlin DomainEvents table.
+    private func jsDomainEventType(_ type: Int32) -> DomainEventType? {
+        switch AviationDomainEventType(rawValue: UInt32(type)) {
+        case AVIATION_EVT_STATE_CHANGED: DomainEventType(fromString: "stateChanged")
+        case AVIATION_EVT_POSITION_UPDATED: DomainEventType(fromString: "positionUpdated")
+        case AVIATION_EVT_BUFFERING_STARTED: DomainEventType(fromString: "bufferingStarted")
+        case AVIATION_EVT_BUFFERING_ENDED: DomainEventType(fromString: "bufferingEnded")
+        case AVIATION_EVT_CURRENT_ITEM_CHANGED: DomainEventType(fromString: "currentItemChanged")
+        case AVIATION_EVT_PLAYBACK_ENDED: DomainEventType(fromString: "playbackEnded")
+        case AVIATION_EVT_QUEUE_END: DomainEventType(fromString: "queueEnd")
+        case AVIATION_EVT_QUEUE_ITEM_CHANGED: DomainEventType(fromString: "queueItemChanged")
+        case AVIATION_EVT_ERROR_OCCURRED: DomainEventType(fromString: "errorOccurred")
+        case AVIATION_EVT_RATE_CHANGED: DomainEventType(fromString: "rateChanged")
+        case AVIATION_EVT_VOLUME_CHANGED: DomainEventType(fromString: "volumeChanged")
+        case AVIATION_EVT_MUTED_CHANGED: DomainEventType(fromString: "mutedChanged")
+        case AVIATION_EVT_AD_BREAK_STARTED: DomainEventType(fromString: "adBreakStarted")
+        case AVIATION_EVT_AD_BREAK_ENDED: DomainEventType(fromString: "adBreakEnded")
+        case AVIATION_EVT_AD_STARTED: DomainEventType(fromString: "adStarted")
+        case AVIATION_EVT_AD_COMPLETED: DomainEventType(fromString: "adCompleted")
+        case AVIATION_EVT_AD_PROGRESS: DomainEventType(fromString: "adProgress")
+        case AVIATION_EVT_AD_SKIPPED: DomainEventType(fromString: "adSkipped")
+        case AVIATION_EVT_AD_TAPPED: DomainEventType(fromString: "adTapped")
+        case AVIATION_EVT_AD_ERROR: DomainEventType(fromString: "adError")
+        case AVIATION_EVT_AD_BUFFERING: DomainEventType(fromString: "adBuffering")
+        case AVIATION_EVT_ALL_ADS_COMPLETED: DomainEventType(fromString: "allAdsCompleted")
+        case AVIATION_EVT_CACHE_HIT: DomainEventType(fromString: "cacheHit")
+        case AVIATION_EVT_CACHE_MISS: DomainEventType(fromString: "cacheMiss")
+        case AVIATION_EVT_PRELOAD_STARTED: DomainEventType(fromString: "preloadStarted")
+        case AVIATION_EVT_PRELOAD_COMPLETED: DomainEventType(fromString: "preloadCompleted")
+        case AVIATION_EVT_TTFF: DomainEventType(fromString: "ttff")
+        case AVIATION_EVT_BITRATE_CHANGED: DomainEventType(fromString: "bitrateChanged")
+        default: nil
+        }
+    }
+
+    /**
+     * Defaults-carrying constructor so per-type builders only pass the fields
+     * their event populates; the nitrogen init requires every argument.
+     */
+    // swiftlint:disable:next function_parameter_count
+    private func jsDomainEvent(
+        type: DomainEventType,
+        queueIndex: Double? = nil,
+        oldState: PlaybackState? = nil,
+        newState: PlaybackState? = nil,
+        position: MediaPosition? = nil,
+        itemSource: ItemSource? = nil,
+        errorMessage: String? = nil,
+        errorCode: String? = nil,
+        rate: Double? = nil,
+        volume: Double? = nil,
+        muted: Bool? = nil,
+        uri: String? = nil,
+        bytes: Double? = nil,
+        layer: Double? = nil,
+        durationMs: Double? = nil,
+        source: TtffSource? = nil,
+        error: String? = nil,
+        videoBitrateBps: Double? = nil,
+        audioBitrateBps: Double? = nil,
+        adBreakIndex: Double? = nil,
+        adBreakTimeMs: Double? = nil,
+        totalAdsInBreak: Double? = nil,
+        adId: String? = nil,
+        adTitle: String? = nil,
+        adDurationMs: Double? = nil,
+        adCurrentMs: Double? = nil,
+        adIndexInBreak: Double? = nil,
+        isSkippable: Bool? = nil,
+        skipOffsetMs: Double? = nil
+    ) -> DomainEvent {
+        DomainEvent(
+            type: type, queueIndex: queueIndex, oldState: oldState, newState: newState,
+            position: position, itemSource: itemSource,
+            errorMessage: errorMessage, errorCode: errorCode,
+            rate: rate, volume: volume, muted: muted,
+            uri: uri, bytes: bytes, layer: layer, durationMs: durationMs,
+            source: source, error: error,
+            videoBitrateBps: videoBitrateBps, audioBitrateBps: audioBitrateBps,
+            adBreakIndex: adBreakIndex, adBreakTimeMs: adBreakTimeMs,
+            totalAdsInBreak: totalAdsInBreak, adId: adId, adTitle: adTitle,
+            adDurationMs: adDurationMs, adCurrentMs: adCurrentMs,
+            adIndexInBreak: adIndexInBreak, isSkippable: isSkippable,
+            skipOffsetMs: skipOffsetMs
+        )
+    }
+
+    private func jsTtffSource(_ raw: String) -> TtffSource? {
+        TtffSource(fromString: raw == "warm_pool" ? "warmPool" : (raw == "cache_hit" ? "cacheHit" : "cold"))
+    }
+
+    private func buildJsDomainEvent(_ event: AviationDomainEvent) -> DomainEvent? {
+        guard let eventType = jsDomainEventType(event.type) else { return nil }
+        let nonEmpty: (String) -> String? = { $0.isEmpty ? nil : $0 }
+        let sourceNames = ["none", "queue", "direct", "external"]
+
+        switch AviationDomainEventType(rawValue: UInt32(event.type)) {
+        case AVIATION_EVT_STATE_CHANGED:
+            return jsDomainEvent(
+                type: eventType,
+                oldState: cStateToSwift(Int(event.oldState)),
+                newState: cStateToSwift(Int(event.newState))
+            )
+
+        case AVIATION_EVT_POSITION_UPDATED:
+            let pos = event.position
+            let progress: Double = pos.isLive || pos.durationMs <= 0
+                ? 0
+                : min(max(Double(pos.currentMs) / Double(pos.durationMs), 0), 1)
+            let liveEdgeOffset: Double = pos.isLive
+                ? max(0, Double(pos.seekableEndMs - pos.currentMs))
+                : 0
+            return jsDomainEvent(
+                type: eventType,
+                position: MediaPosition(
+                    currentMs: Double(pos.currentMs),
+                    durationMs: pos.isLive ? Double.infinity : Double(pos.durationMs),
+                    seekableStartMs: Double(pos.seekableStartMs),
+                    seekableEndMs: Double(pos.seekableEndMs),
+                    isLive: pos.isLive,
+                    progress: progress,
+                    liveEdgeOffsetMs: liveEdgeOffset,
+                    isAtLiveEdge: pos.isLive && liveEdgeOffset < 15000
+                )
+            )
+
+        case AVIATION_EVT_CURRENT_ITEM_CHANGED:
+            let sourceIdx = min(max(Int(event.itemSource), 0), sourceNames.count - 1)
+            return jsDomainEvent(
+                type: eventType,
+                queueIndex: Double(event.queueIndex),
+                itemSource: ItemSource(fromString: sourceNames[sourceIdx])
+            )
+
+        case AVIATION_EVT_ERROR_OCCURRED:
+            return jsDomainEvent(
+                type: eventType,
+                errorMessage: String(cCharArray: event.errorMessage),
+                errorCode: String(cCharArray: event.errorCode)
+            )
+
+        case AVIATION_EVT_RATE_CHANGED:
+            return jsDomainEvent(type: eventType, rate: event.rate)
+
+        case AVIATION_EVT_VOLUME_CHANGED:
+            return jsDomainEvent(type: eventType, volume: event.volume)
+
+        case AVIATION_EVT_MUTED_CHANGED:
+            return jsDomainEvent(type: eventType, muted: event.muted)
+
+        case AVIATION_EVT_CACHE_HIT:
+            return jsDomainEvent(
+                type: eventType,
+                uri: String(cCharArray: event.cacheUri),
+                bytes: Double(event.cacheBytes)
+            )
+
+        case AVIATION_EVT_CACHE_MISS:
+            return jsDomainEvent(type: eventType, uri: String(cCharArray: event.cacheUri))
+
+        case AVIATION_EVT_PRELOAD_STARTED:
+            return jsDomainEvent(
+                type: eventType,
+                uri: String(cCharArray: event.preloadUri),
+                layer: Double(event.preloadLayer)
+            )
+
+        case AVIATION_EVT_PRELOAD_COMPLETED:
+            return jsDomainEvent(
+                type: eventType,
+                uri: String(cCharArray: event.preloadUri),
+                layer: Double(event.preloadLayer),
+                durationMs: Double(event.preloadDurationMs)
+            )
+
+        case AVIATION_EVT_TTFF:
+            return jsDomainEvent(
+                type: eventType,
+                uri: String(cCharArray: event.ttffUri),
+                durationMs: Double(event.ttffMs),
+                source: jsTtffSource(String(cCharArray: event.ttffSource))
+            )
+
+        case AVIATION_EVT_BITRATE_CHANGED:
+            return jsDomainEvent(
+                type: eventType,
+                videoBitrateBps: event.videoBitrateBps > 0 ? Double(event.videoBitrateBps) : nil,
+                audioBitrateBps: event.audioBitrateBps > 0 ? Double(event.audioBitrateBps) : nil
+            )
+
+        default:
+            return jsDomainEvent(
+                type: eventType,
+                queueIndex: Double(event.queueIndex),
+                error: nonEmpty(String(cCharArray: event.adErrorMessage)),
+                adBreakIndex: Double(event.adBreakInfo.breakIndex),
+                adBreakTimeMs: event.adBreakInfo.breakTimeMs,
+                totalAdsInBreak: Double(event.adBreakInfo.totalAdsInBreak),
+                adId: nonEmpty(String(cCharArray: event.adInfo.adId)),
+                adTitle: nonEmpty(String(cCharArray: event.adInfo.title)),
+                adDurationMs: event.adInfo.durationMs,
+                adCurrentMs: event.adInfo.currentMs,
+                adIndexInBreak: Double(event.adInfo.adIndexInBreak),
+                isSkippable: event.adInfo.isSkippable,
+                skipOffsetMs: event.adInfo.skipOffsetMs
+            )
         }
     }
 

@@ -18,6 +18,7 @@ import type {
   PlaybackMetricEvent,
   CastState,
   CastDevice,
+  DomainEvent,
 } from './specs/types.nitro';
 
 type Listener = () => void;
@@ -31,6 +32,7 @@ export interface AviationCacheEvent {
 
 type CacheEventListener = (event: AviationCacheEvent) => void;
 type MetricListener = (event: PlaybackMetricEvent) => void;
+export type DomainEventListener = (event: DomainEvent) => void;
 
 export interface CastStateSnapshot {
   state: CastState;
@@ -70,6 +72,14 @@ export interface AviationStore {
    */
   subscribeCacheEvent(cb: CacheEventListener): () => void;
   subscribePlaybackMetric(cb: MetricListener): () => void;
+  /**
+   * Every coordinator domain event — state, queue, errors, properties,
+   * cache/preload metrics, plugin-raised ad events — delivered losslessly.
+   * Plugins subscribe here instead of polling snapshots.
+   */
+  subscribeDomainEvent(cb: DomainEventListener): () => void;
+  /** Feed point for the native bridge; not for direct consumer use. */
+  dispatchDomainEvent(event: DomainEvent): void;
   subscribeCastState(cb: Listener): () => void;
   /**
    * Event subscription: fires when the current item finishes playing
@@ -142,6 +152,7 @@ export function createAviationStore(
   // Event channels: every event delivered synchronously, nothing coalesced.
   const metricListeners = new Set<MetricListener>();
   const cacheEventListeners = new Set<CacheEventListener>();
+  const domainEventListeners = new Set<DomainEventListener>();
 
   // Snapshot-backed channels re-notify together on reset so hooks re-read the
   // freshly-cleared state. Derived from `listeners` so a newly added channel is
@@ -323,6 +334,13 @@ export function createAviationStore(
         metricListeners.delete(cb);
       };
     },
+    subscribeDomainEvent: (cb) => {
+      domainEventListeners.add(cb);
+      return () => {
+        domainEventListeners.delete(cb);
+      };
+    },
+    dispatchDomainEvent: (event) => dispatchEvent(domainEventListeners, event),
     subscribeCastState: (cb) => subscribe(listeners.castState, cb),
     subscribePlaybackEnded: (cb) => subscribe(listeners.playbackEnded, cb),
 

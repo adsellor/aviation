@@ -204,6 +204,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     var queueEndEntries: [CallbackEntry<() -> Void>] = []
     var queueChangeEntries: [CallbackEntry<() -> Void>] = []
     var playbackMetricEntries: [CallbackEntry<(PlaybackMetricEvent) -> Void>] = []
+    var domainEventEntries: [CallbackEntry<(DomainEvent) -> Void>] = []
     var tracksAvailableEntries: [CallbackEntry<(AvailableTracks) -> Void>] = []
 
     // MARK: - Track state (cached for sync property reads)
@@ -621,6 +622,7 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
         queueEndEntries.removeAll()
         queueChangeEntries.removeAll()
         playbackMetricEntries.removeAll()
+        domainEventEntries.removeAll()
         tracksAvailableEntries.removeAll()
         _availableSubtitleTracks = []
         _availableAudioTracks = []

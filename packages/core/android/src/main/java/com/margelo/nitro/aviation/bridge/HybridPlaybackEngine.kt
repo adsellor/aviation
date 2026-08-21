@@ -13,6 +13,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import com.facebook.proguard.annotations.DoNotStrip
 import com.margelo.nitro.aviation.ContextHolder
+import com.margelo.nitro.aviation.DomainEvent
+import com.margelo.nitro.aviation.DomainEventType
 import com.margelo.nitro.aviation.HybridAudioSessionSpec
 import com.margelo.nitro.aviation.HybridMediaItemSpec
 import com.margelo.nitro.aviation.HybridPlaybackEngineSpec
@@ -127,25 +129,8 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         private const val CMD_VIDEO_SURFACE_ATTACH = 14
         private const val CMD_VIDEO_SURFACE_DETACH = 15
 
-        // DomainEventType ordinals (from aviation_types.h)
-        private const val EVT_STATE_CHANGED = 0
-        private const val EVT_POSITION_UPDATED = 1
-        private const val EVT_BUFFERING_STARTED = 2
-        private const val EVT_BUFFERING_ENDED = 3
-        private const val EVT_CURRENT_ITEM_CHANGED = 4
-        private const val EVT_PLAYBACK_ENDED = 5
-        private const val EVT_QUEUE_END = 6
-        private const val EVT_QUEUE_ITEM_CHANGED = 7
-        private const val EVT_ERROR_OCCURRED = 8
-        private const val EVT_RATE_CHANGED = 9
-        private const val EVT_VOLUME_CHANGED = 10
-        private const val EVT_MUTED_CHANGED = 11
-        private const val EVT_CACHE_HIT = 22
-        private const val EVT_CACHE_MISS = 23
-        private const val EVT_PRELOAD_STARTED = 24
-        private const val EVT_PRELOAD_COMPLETED = 25
-        private const val EVT_TTFF = 26
-        private const val EVT_BITRATE_CHANGED = 27
+        // DomainEventType ordinals are generated in DomainEvents.kt, from the
+        // same header that drives the C event bus.
     }
 
     // MARK: - Context
@@ -350,6 +335,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     private val queueEndCallbacks = ArrayList<() -> Unit>()
     private val queueChangeCallbacks = ArrayList<() -> Unit>()
     private val playbackMetricCallbacks = ArrayList<(PlaybackMetricEvent) -> Unit>()
+    private val domainEventCallbacks = ArrayList<(DomainEvent) -> Unit>()
     private val tracksAvailableCallbacks = ArrayList<(AvailableTracks) -> Unit>()
     private val itemChangeCallbacks = ArrayList<() -> Unit>()
 
@@ -371,11 +357,11 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         // Cache interceptor — after DRM so it can check ctx.hasDrm
         cacheAdapter.cacheEventEmitter = { type, uri, bytes ->
             coordinator.emitDomainCacheEvent(type, uri, bytes)
-            val metricType = if (type == EVT_CACHE_HIT) PlaybackMetricType.CACHEHIT else PlaybackMetricType.CACHEMISS
+            val metricType = if (type == DomainEvents.CACHE_HIT) PlaybackMetricType.CACHEHIT else PlaybackMetricType.CACHEMISS
             val metric = PlaybackMetricEvent(
                 type = metricType,
                 uri = uri,
-                bytes = if (type == EVT_CACHE_HIT) bytes.toDouble() else null,
+                bytes = if (type == DomainEvents.CACHE_HIT) bytes.toDouble() else null,
                 layer = null,
                 durationMs = null,
                 source = null,
@@ -547,13 +533,28 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 itemSource: Int, queueIndex: Int,
                 errorMessage: String, errorCode: String,
                 rate: Double, volume: Double, muted: Boolean,
-                videoBitrateBps: Long, audioBitrateBps: Long
+                videoBitrateBps: Long, audioBitrateBps: Long,
+                cacheUri: String, cacheBytes: Long,
+                preloadUri: String, preloadLayer: Int,
+                preloadDurationMs: Long, preloadError: String,
+                ttffMs: Long, ttffSource: String, ttffUri: String,
+                adBreakIndex: Int, adBreakTimeMs: Double, breakTotalAds: Int,
+                adId: String?, adTitle: String?,
+                adDurationMs: Double, adCurrentMs: Double,
+                adIndexInBreak: Int, adTotalAdsInBreak: Int,
+                isSkippable: Boolean, skipOffsetMs: Double,
+                adErrorMessage: String?
             ) {
                 mainHandler.post {
                     handleDomainEvent(type, oldState, newState,
                         posCurrentMs, posDurationMs, posSeekableStartMs, posSeekableEndMs, posIsLive,
                         itemSource, queueIndex, errorMessage, errorCode, rate, volume, muted,
-                        videoBitrateBps, audioBitrateBps)
+                        videoBitrateBps, audioBitrateBps,
+                        cacheUri, cacheBytes, preloadUri, preloadLayer, preloadDurationMs, preloadError,
+                        ttffMs, ttffSource, ttffUri,
+                        adBreakIndex, adBreakTimeMs, breakTotalAds, adId, adTitle,
+                        adDurationMs, adCurrentMs, adIndexInBreak, adTotalAdsInBreak,
+                        isSkippable, skipOffsetMs, adErrorMessage)
                 }
             }
         })
@@ -760,11 +761,45 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         itemSource: Int, queueIndex: Int,
         errorMessage: String, errorCode: String,
         rate: Double, volume: Double, muted: Boolean,
-        videoBitrateBps: Long, audioBitrateBps: Long
+        videoBitrateBps: Long, audioBitrateBps: Long,
+        cacheUri: String, cacheBytes: Long,
+        preloadUri: String, preloadLayer: Int,
+        preloadDurationMs: Long, preloadError: String,
+        ttffMs: Long, ttffSource: String, ttffUri: String,
+        adBreakIndex: Int, adBreakTimeMs: Double, breakTotalAds: Int,
+        adId: String?, adTitle: String?,
+        adDurationMs: Double, adCurrentMs: Double,
+        adIndexInBreak: Int, adTotalAdsInBreak: Int,
+        isSkippable: Boolean, skipOffsetMs: Double,
+        adErrorMessage: String?
     ) {
         if (released) return  // Guard: no event processing after release()
+
+        // Generic lossless forwarder — every event reaches JS subscribers,
+        // including types the per-type switch below does not handle (ads).
+        if (domainEventCallbacks.isNotEmpty()) {
+            val jsEvent = buildJsDomainEvent(
+                type, oldState, newState,
+                posCurrentMs, posDurationMs, posSeekableStartMs, posSeekableEndMs, posIsLive,
+                itemSource, queueIndex, errorMessage, errorCode, rate, volume, muted,
+                videoBitrateBps, audioBitrateBps,
+                cacheUri, cacheBytes, preloadUri, preloadLayer, preloadDurationMs, preloadError,
+                ttffMs, ttffSource, ttffUri,
+                adBreakIndex, adBreakTimeMs, breakTotalAds, adId, adTitle,
+                adDurationMs, adCurrentMs, adIndexInBreak, adTotalAdsInBreak,
+                isSkippable, skipOffsetMs, adErrorMessage
+            )
+            if (jsEvent != null) {
+                callbackHandler.post {
+                    val snapshot: List<(DomainEvent) -> Unit>
+                    synchronized(callbackLock) { snapshot = ArrayList(domainEventCallbacks) }
+                    for (cb in snapshot) cb(jsEvent)
+                }
+            }
+        }
+
         when (type) {
-            EVT_STATE_CHANGED -> {
+            DomainEvents.STATE_CHANGED -> {
                 val newPlaybackState = intToPlaybackState(newState)
                 val oldPlaybackState = intToPlaybackState(oldState)
                 _state = newPlaybackState
@@ -829,7 +864,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 handlePromisesForStateChange(oldPlaybackState, newPlaybackState)
             }
 
-            EVT_POSITION_UPDATED -> {
+            DomainEvents.POSITION_UPDATED -> {
                 _isLive = posIsLive
 
                 val progress: Double = if (posIsLive || posDurationMs <= 0) {
@@ -871,7 +906,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 }
             }
 
-            EVT_CURRENT_ITEM_CHANGED -> {
+            DomainEvents.CURRENT_ITEM_CHANGED -> {
                 if (queueIndex >= 0) {
                     synchronized(_queueItemRefs) {
                         // A queue mutation can race this event, making the event's index
@@ -909,7 +944,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 }
             }
 
-            EVT_QUEUE_ITEM_CHANGED -> {
+            DomainEvents.QUEUE_ITEM_CHANGED -> {
                 val queueChangeSnapshot: List<() -> Unit>
                 synchronized(callbackLock) { queueChangeSnapshot = ArrayList(queueChangeCallbacks) }
                 if (queueChangeSnapshot.isNotEmpty()) {
@@ -931,7 +966,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 preloadAdapter.preloadUpcomingItems(upcomingItemsQ)
             }
 
-            EVT_PLAYBACK_ENDED -> {
+            DomainEvents.PLAYBACK_ENDED -> {
                 val endedSnapshot: List<() -> Unit>
                 synchronized(callbackLock) { endedSnapshot = ArrayList(playbackEndedCallbacks) }
                 callbackHandler.post {
@@ -941,7 +976,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 handleQueueAutoAdvance()
             }
 
-            EVT_ERROR_OCCURRED -> {
+            DomainEvents.ERROR_OCCURRED -> {
                 // Capture for promise rejections — fires before state change to ERROR
                 lastErrorMessage = errorMessage
                 lastErrorCode = errorCode
@@ -952,19 +987,19 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 }
             }
 
-            EVT_RATE_CHANGED -> {
+            DomainEvents.RATE_CHANGED -> {
                 _rate = rate
             }
 
-            EVT_VOLUME_CHANGED -> {
+            DomainEvents.VOLUME_CHANGED -> {
                 _volume = volume
             }
 
-            EVT_MUTED_CHANGED -> {
+            DomainEvents.MUTED_CHANGED -> {
                 _muted = muted
             }
 
-            EVT_QUEUE_END -> {
+            DomainEvents.QUEUE_END -> {
                 val queueEndSnapshot: List<() -> Unit>
                 synchronized(callbackLock) { queueEndSnapshot = ArrayList(queueEndCallbacks) }
                 callbackHandler.post {
@@ -972,16 +1007,178 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 }
             }
 
-            EVT_BITRATE_CHANGED -> {
+            DomainEvents.BITRATE_CHANGED -> {
                 if (BuildConfig.DEBUG) Log.d(TAG, "Bitrate changed: video=$videoBitrateBps audio=$audioBitrateBps")
                 // Phase 4 will wire this to JS onBitrateChange callbacks
             }
         }
     }
 
+    /** C ordinal -> generated JSI enum, via the shared camelCase vocabulary. */
+    private fun domainEventTypeOf(type: Int): DomainEventType? =
+        DomainEvents.jsName(type)?.let { DomainEventType.valueOf(it.uppercase()) }
+
+    /**
+     * Defaults-carrying constructor so per-type builders only pass the fields
+     * their event populates. The nitrogen data class has no default values.
+     */
+    @Suppress("LongParameterList")
+    private fun jsDomainEvent(
+        type: DomainEventType,
+        queueIndex: Double? = null,
+        oldState: PlaybackState? = null,
+        newState: PlaybackState? = null,
+        position: MediaPosition? = null,
+        itemSource: ItemSource? = null,
+        errorMessage: String? = null,
+        errorCode: String? = null,
+        rate: Double? = null,
+        volume: Double? = null,
+        muted: Boolean? = null,
+        uri: String? = null,
+        bytes: Double? = null,
+        layer: Double? = null,
+        durationMs: Double? = null,
+        source: TtffSource? = null,
+        error: String? = null,
+        videoBitrateBps: Double? = null,
+        audioBitrateBps: Double? = null,
+        adBreakIndex: Double? = null,
+        adBreakTimeMs: Double? = null,
+        totalAdsInBreak: Double? = null,
+        adId: String? = null,
+        adTitle: String? = null,
+        adDurationMs: Double? = null,
+        adCurrentMs: Double? = null,
+        adIndexInBreak: Double? = null,
+        isSkippable: Boolean? = null,
+        skipOffsetMs: Double? = null
+    ): DomainEvent = DomainEvent(
+        type, queueIndex, oldState, newState, position, itemSource,
+        errorMessage, errorCode, rate, volume, muted,
+        uri, bytes, layer, durationMs, source, error,
+        videoBitrateBps, audioBitrateBps,
+        adBreakIndex, adBreakTimeMs, totalAdsInBreak, adId, adTitle,
+        adDurationMs, adCurrentMs, adIndexInBreak, isSkippable, skipOffsetMs
+    )
+
+    @Suppress("LongMethod", "LongParameterList")
+    private fun buildJsDomainEvent(
+        type: Int, oldState: Int, newState: Int,
+        posCurrentMs: Long, posDurationMs: Long,
+        posSeekableStartMs: Long, posSeekableEndMs: Long,
+        posIsLive: Boolean,
+        itemSource: Int, queueIndex: Int,
+        errorMessage: String, errorCode: String,
+        rate: Double, volume: Double, muted: Boolean,
+        videoBitrateBps: Long, audioBitrateBps: Long,
+        cacheUri: String, cacheBytes: Long,
+        preloadUri: String, preloadLayer: Int,
+        preloadDurationMs: Long, preloadError: String,
+        ttffMs: Long, ttffSource: String, ttffUri: String,
+        adBreakIndex: Int, adBreakTimeMs: Double, breakTotalAds: Int,
+        adId: String?, adTitle: String?,
+        adDurationMs: Double, adCurrentMs: Double,
+        adIndexInBreak: Int, adTotalAdsInBreak: Int,
+        isSkippable: Boolean, skipOffsetMs: Double,
+        adErrorMessage: String?
+    ): DomainEvent? {
+        val eventType = domainEventTypeOf(type) ?: return null
+        return when (type) {
+            DomainEvents.STATE_CHANGED -> jsDomainEvent(
+                type = eventType,
+                oldState = intToPlaybackState(oldState),
+                newState = intToPlaybackState(newState)
+            )
+
+            DomainEvents.POSITION_UPDATED -> {
+                val progress = if (posIsLive || posDurationMs <= 0) 0.0
+                else (posCurrentMs.toDouble() / posDurationMs.toDouble()).coerceIn(0.0, 1.0)
+                val liveEdgeOffset =
+                    if (posIsLive) maxOf(0.0, (posSeekableEndMs - posCurrentMs).toDouble()) else 0.0
+                jsDomainEvent(
+                    type = eventType,
+                    position = MediaPosition(
+                        currentMs = posCurrentMs.toDouble(),
+                        durationMs = if (posIsLive) Double.POSITIVE_INFINITY else posDurationMs.toDouble(),
+                        seekableStartMs = posSeekableStartMs.toDouble(),
+                        seekableEndMs = posSeekableEndMs.toDouble(),
+                        isLive = posIsLive,
+                        progress = progress,
+                        liveEdgeOffsetMs = liveEdgeOffset,
+                        isAtLiveEdge = posIsLive && liveEdgeOffset < 15000
+                    )
+                )
+            }
+
+            DomainEvents.CURRENT_ITEM_CHANGED -> jsDomainEvent(
+                type = eventType,
+                queueIndex = queueIndex.toDouble(),
+                itemSource = ItemSource.entries.getOrNull(itemSource)
+            )
+
+            DomainEvents.ERROR_OCCURRED -> jsDomainEvent(
+                type = eventType,
+                errorMessage = errorMessage,
+                errorCode = errorCode
+            )
+
+            DomainEvents.RATE_CHANGED -> jsDomainEvent(type = eventType, rate = rate)
+            DomainEvents.VOLUME_CHANGED -> jsDomainEvent(type = eventType, volume = volume)
+            DomainEvents.MUTED_CHANGED -> jsDomainEvent(type = eventType, muted = muted)
+
+            DomainEvents.CACHE_HIT, DomainEvents.CACHE_MISS ->
+                jsDomainEvent(
+                    type = eventType,
+                    uri = cacheUri,
+                    bytes = cacheBytes.takeIf { it > 0 }?.toDouble()
+                )
+
+            DomainEvents.PRELOAD_STARTED, DomainEvents.PRELOAD_COMPLETED ->
+                jsDomainEvent(
+                    type = eventType,
+                    uri = preloadUri,
+                    layer = preloadLayer.toDouble(),
+                    durationMs = preloadDurationMs.takeIf { it > 0 }?.toDouble()
+                )
+
+            DomainEvents.TTFF -> jsDomainEvent(
+                type = eventType,
+                uri = ttffUri,
+                durationMs = ttffMs.toDouble(),
+                source = when (ttffSource) {
+                    "warm_pool" -> TtffSource.WARMPOOL
+                    "cache_hit" -> TtffSource.CACHEHIT
+                    else -> TtffSource.COLD
+                }
+            )
+
+            DomainEvents.BITRATE_CHANGED -> jsDomainEvent(
+                type = eventType,
+                videoBitrateBps = videoBitrateBps.takeIf { it > 0 }?.toDouble(),
+                audioBitrateBps = audioBitrateBps.takeIf { it > 0 }?.toDouble()
+            )
+
+            else -> jsDomainEvent(
+                type = eventType,
+                queueIndex = queueIndex.toDouble(),
+                adBreakIndex = adBreakIndex.toDouble(),
+                adBreakTimeMs = adBreakTimeMs,
+                totalAdsInBreak = breakTotalAds.toDouble(),
+                adId = adId?.takeIf { it.isNotEmpty() },
+                adTitle = adTitle?.takeIf { it.isNotEmpty() },
+                adDurationMs = adDurationMs,
+                adCurrentMs = adCurrentMs,
+                adIndexInBreak = adIndexInBreak.toDouble(),
+                isSkippable = isSkippable,
+                skipOffsetMs = skipOffsetMs,
+                error = adErrorMessage?.takeIf { it.isNotEmpty() }
+            )
+        }
+    }
+
     /** Resolve or reject pending promises based on state transitions from the C coordinator. */
-    private fun handlePromisesForStateChange(oldState: PlaybackState, newState: PlaybackState) {
-        when {
+    private fun handlePromisesForStateChange(oldState: PlaybackState, newState: PlaybackState) {        when {
             oldState == PlaybackState.LOADING && newState == PlaybackState.READY -> {
                 loadPromise?.safeResolve()
                 loadPromise = null
@@ -1590,7 +1787,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     /**
      * Internal item-change subscription for native sidecars. Fires on every
-     * EVT_CURRENT_ITEM_CHANGED; returns a removal closure.
+     * DomainEvents.CURRENT_ITEM_CHANGED; returns a removal closure.
      */
     fun subscribeToItemChanges(callback: () -> Unit): () -> Unit {
         val gen = listenerGeneration
@@ -1616,7 +1813,17 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 itemSource: Int, queueIndex: Int,
                 errorMessage: String, errorCode: String,
                 rate: Double, volume: Double, muted: Boolean,
-                videoBitrateBps: Long, audioBitrateBps: Long
+                videoBitrateBps: Long, audioBitrateBps: Long,
+                cacheUri: String, cacheBytes: Long,
+                preloadUri: String, preloadLayer: Int,
+                preloadDurationMs: Long, preloadError: String,
+                ttffMs: Long, ttffSource: String, ttffUri: String,
+                adBreakIndex: Int, adBreakTimeMs: Double, breakTotalAds: Int,
+                adId: String?, adTitle: String?,
+                adDurationMs: Double, adCurrentMs: Double,
+                adIndexInBreak: Int, adTotalAdsInBreak: Int,
+                isSkippable: Boolean, skipOffsetMs: Double,
+                adErrorMessage: String?
             ) {
                 mainHandler.post { callback(type, queueIndex) }
             }
@@ -1686,6 +1893,12 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     override fun onPlaybackMetric(callback: (PlaybackMetricEvent) -> Unit) {
         registerCallback(playbackMetricCallbacks) { isCurrent ->
+            { event -> if (isCurrent()) callback(event) }
+        }
+    }
+
+    override fun onDomainEvent(callback: (DomainEvent) -> Unit) {
+        registerCallback(domainEventCallbacks) { isCurrent ->
             { event -> if (isCurrent()) callback(event) }
         }
     }
@@ -1896,6 +2109,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             queueEndCallbacks.clear()
             queueChangeCallbacks.clear()
             playbackMetricCallbacks.clear()
+            domainEventCallbacks.clear()
             tracksAvailableCallbacks.clear()
             itemChangeCallbacks.clear()
         }

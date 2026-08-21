@@ -591,10 +591,10 @@ class CacheAdapter: NSObject {
         var taskRef: URLSessionDataTask?
         let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             guard let self else { return }
-            if let taskRef { self.removeActiveTask(taskRef) }
-            self.taskLock.lock()
-            self.backgroundFetchKeys.remove(key)
-            self.taskLock.unlock()
+            if let taskRef { removeActiveTask(taskRef) }
+            taskLock.lock()
+            backgroundFetchKeys.remove(key)
+            taskLock.unlock()
 
             guard error == nil,
                   let data,
@@ -602,7 +602,7 @@ class CacheAdapter: NSObject {
                   httpResponse.statusCode == 200
             else { return }
 
-            self.writeToCache(data: data, for: url, mimeType: httpResponse.mimeType)
+            writeToCache(data: data, for: url, mimeType: httpResponse.mimeType)
         }
 
         taskRef = task

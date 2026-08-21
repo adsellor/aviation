@@ -363,6 +363,82 @@ export interface PlaybackMetricEvent {
   error?: string; // preloadFailed only
 }
 
+// ─── Domain events ──────────────────────────────────────────────────
+
+/**
+ * Every event the C coordinator can emit, including ad events raised by
+ * plugin packages through the same bus. Ordinals live in
+ * cpp/core/aviation_types.h (AVIATION_EVT_*); Kotlin consumes them via the
+ * generated bridge/DomainEvents.kt.
+ */
+export type DomainEventType =
+  | 'stateChanged'
+  | 'positionUpdated'
+  | 'bufferingStarted'
+  | 'bufferingEnded'
+  | 'currentItemChanged'
+  | 'playbackEnded'
+  | 'queueEnd'
+  | 'queueItemChanged'
+  | 'errorOccurred'
+  | 'rateChanged'
+  | 'volumeChanged'
+  | 'mutedChanged'
+  | 'adBreakStarted'
+  | 'adBreakEnded'
+  | 'adStarted'
+  | 'adCompleted'
+  | 'adProgress'
+  | 'adSkipped'
+  | 'adTapped'
+  | 'adError'
+  | 'adBuffering'
+  | 'allAdsCompleted'
+  | 'cacheHit'
+  | 'cacheMiss'
+  | 'preloadStarted'
+  | 'preloadCompleted'
+  | 'ttff'
+  | 'bitrateChanged';
+
+/**
+ * DomainEvent — Flat mirror of the C AviationDomainEvent tagged union.
+ * Check `type` to know which fields are populated. Lossless: every emission
+ * reaches every subscriber exactly once.
+ */
+export interface DomainEvent {
+  type: DomainEventType;
+  /** Queue index for item/queue events; -1 outside a queue context. */
+  queueIndex?: number;
+  oldState?: PlaybackState; // stateChanged
+  newState?: PlaybackState; // stateChanged
+  position?: MediaPosition; // positionUpdated
+  itemSource?: ItemSource; // currentItemChanged
+  errorMessage?: string; // errorOccurred
+  errorCode?: string; // errorOccurred
+  rate?: number; // rateChanged
+  volume?: number; // volumeChanged
+  muted?: boolean; // mutedChanged
+  uri?: string; // cacheHit/cacheMiss/preload*/ttff
+  bytes?: number; // cacheHit
+  layer?: number; // preload* (1 = cache pre-download, 2 = warm pool)
+  durationMs?: number; // preloadCompleted, ttff
+  source?: TtffSource; // ttff
+  error?: string; // preloadFailed
+  videoBitrateBps?: number; // bitrateChanged
+  audioBitrateBps?: number; // bitrateChanged
+  adBreakIndex?: number; // ad*
+  adBreakTimeMs?: number; // ad*
+  totalAdsInBreak?: number; // ad*
+  adId?: string; // ad*
+  adTitle?: string; // ad*
+  adDurationMs?: number; // ad*
+  adCurrentMs?: number; // ad*
+  adIndexInBreak?: number; // ad*
+  isSkippable?: boolean; // ad*
+  skipOffsetMs?: number; // ad*
+}
+
 // ─── Preload Configuration ─────────────────────────────────────────
 
 /**

@@ -79,6 +79,8 @@ export type {
   PlaybackMetricEvent,
   PlaybackMetricType,
   TtffSource,
+  DomainEventType,
+  DomainEvent,
   PreloadConfig,
   BufferConfig,
   CacheConfig,

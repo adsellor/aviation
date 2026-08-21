@@ -95,6 +95,12 @@ extension HybridPlaybackEngine {
         }
     }
 
+    func onDomainEvent(callback: @escaping (DomainEvent) -> Void) throws {
+        _ = addListener(to: \.domainEventEntries) { isCurrent in
+            { event in guard isCurrent() else { return }; callback(event) }
+        }
+    }
+
     func onTracksAvailable(callback: @escaping (AvailableTracks) -> Void) throws {
         _ = addListener(to: \.tracksAvailableEntries) { isCurrent in
             { tracks in guard isCurrent() else { return }; callback(tracks) }
