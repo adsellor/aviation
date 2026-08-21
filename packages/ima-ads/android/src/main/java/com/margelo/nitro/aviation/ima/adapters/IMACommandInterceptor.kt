@@ -3,7 +3,7 @@ package com.margelo.nitro.aviation.ima.adapters
 /**
  * IMACommandInterceptor -- Command guard for IMA ad breaks on Android.
  *
- * Registered on HybridPlaybackEngine as a command guard. When an ad
+ * Registered on the engine attachment as a command guard. When an ad
  * break is active, suppresses play and seek commands as defense-in-depth
  * (Media3 IMA's own ad scheduling is the primary control).
  */

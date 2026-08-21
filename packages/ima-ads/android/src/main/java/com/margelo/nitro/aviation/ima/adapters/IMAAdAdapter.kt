@@ -14,7 +14,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.ima.ImaAdsLoader
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.margelo.nitro.aviation.adapters.ExoPlayerDecoderAdapter
-import com.margelo.nitro.aviation.bridge.PlaybackCoordinatorJNI
+import com.margelo.nitro.aviation.bridge.AviationVideoViewAttachment
 
 private const val TAG = "Aviation.IMA"
 
@@ -32,7 +32,7 @@ private const val TAG = "Aviation.IMA"
  *   The adapter injects ImaAdsLoader into ExoPlayer's build pipeline via
  *   the playerBuilderCustomizer hook on ExoPlayerDecoderAdapter. When an ad
  *   break starts, Media3 IMA internally pauses content. The adapter observes
- *   Player.Listener events and calls coordinator.contentPauseRequested() /
+ *   Player.Listener events and calls attachment.contentPauseRequested() /
  *   contentResumeRequested() to keep the C++ state machine in sync.
  *
  * Threading:
@@ -44,7 +44,7 @@ class IMAAdAdapter(private val context: Context) {
 
     // MARK: - Dependencies
 
-    private var coordinator: PlaybackCoordinatorJNI? = null
+    private var attachment: AviationVideoViewAttachment? = null
     private var decoderAdapter: ExoPlayerDecoderAdapter? = null
     private var adViewProvider: AdViewProvider? = null
 
@@ -158,14 +158,14 @@ class IMAAdAdapter(private val context: Context) {
      * so all hooks are guaranteed to be applied before the player is built.
      */
     fun configure(
-        coordinator: PlaybackCoordinatorJNI,
         decoderAdapter: ExoPlayerDecoderAdapter,
-        adViewProvider: AdViewProvider
+        adViewProvider: AdViewProvider,
+        attachment: AviationVideoViewAttachment
     ) {
         detachFromDecoder(preserveCuePoints = true)
 
         released = false
-        this.coordinator = coordinator
+        this.attachment = attachment
         this.decoderAdapter = decoderAdapter
         this.adViewProvider = adViewProvider
 
@@ -181,7 +181,7 @@ class IMAAdAdapter(private val context: Context) {
                 stopProgressTimer()
                 onAdError?.invoke(message)
                 emitAdDomainEvent(AdEventTypes.EVT_AD_ERROR, errorMessage = message)
-                coordinator.contentResumeRequested()
+                attachment.contentResumeRequested()
             }
             .build()
 
@@ -237,7 +237,7 @@ class IMAAdAdapter(private val context: Context) {
         imaAdsLoader?.release()
         imaAdsLoader = null
 
-        coordinator = null
+        attachment = null
         decoderAdapter = null
         adViewProvider = null
 
@@ -380,7 +380,7 @@ class IMAAdAdapter(private val context: Context) {
     ) {
         if (released) return
 
-        coordinator?.emitDomainAdEvent(
+        attachment?.emitAdDomainEvent(
             type = type,
             breakIndex = breakInfo?.breakIndex ?: 0,
             breakTimeMs = breakInfo?.breakTimeMs ?: 0.0,
@@ -411,7 +411,7 @@ class IMAAdAdapter(private val context: Context) {
 
             com.google.ads.interactivemedia.v3.api.AdEvent.AdEventType.STARTED -> {
                 isPlayingAd = true
-                coordinator?.contentPauseRequested()
+                attachment?.contentPauseRequested()
 
                 val ad = adEvent.ad
                 if (ad != null) {
@@ -470,7 +470,7 @@ class IMAAdAdapter(private val context: Context) {
                 currentAdBreakInfo = null
                 currentAdInfo = null
 
-                coordinator?.contentResumeRequested()
+                attachment?.contentResumeRequested()
             }
 
             com.google.ads.interactivemedia.v3.api.AdEvent.AdEventType.SKIPPED -> {

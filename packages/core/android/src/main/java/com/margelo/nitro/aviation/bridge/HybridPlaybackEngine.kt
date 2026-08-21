@@ -182,47 +182,92 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
      * mid-ad-break. Mirrors the iOS installCommandGuard(owner:)/
      * clearCommandGuard(owner:) contract.
      */
-    @Volatile private var commandGuardOwner: Any? = null
-    @Volatile private var commandGuard: CommandGuard? = null
+    private val commandGuardSlot = OwnerKeyedSlot<CommandGuard>()
 
     fun installCommandGuard(owner: Any, guard: CommandGuard) {
-        commandGuardOwner = owner
-        commandGuard = guard
+        commandGuardSlot.set(owner, guard)
     }
 
     /** No-op unless [owner] still holds the guard. */
     fun clearCommandGuard(owner: Any) {
-        if (commandGuardOwner !== owner) return
-        commandGuardOwner = null
-        commandGuard = null
+        commandGuardSlot.clear(owner)
     }
 
     private fun shouldSuppressCommand(commandType: Int): Boolean =
-        commandGuard?.shouldSuppressCommand(commandType) == true
+        commandGuardSlot.get()?.shouldSuppressCommand(commandType) == true
 
     /**
      * The output that currently owns playback, if any. Owner-keyed on the same
      * reasoning as the command guard: whichever package installed it is the only
      * one that may take it away.
      */
-    @Volatile private var outputOwner: Any? = null
-    @Volatile private var output: com.margelo.nitro.aviation.ports.PlaybackOutputPort? = null
+    private val outputSlot = OwnerKeyedSlot<com.margelo.nitro.aviation.ports.PlaybackOutputPort>()
 
     fun installPlaybackOutput(
         owner: Any,
         port: com.margelo.nitro.aviation.ports.PlaybackOutputPort
     ) {
-        outputOwner = owner
-        output = port
+        outputSlot.set(owner, port)
         wireOutputCallbacks(port)
     }
 
     /** No-op unless [owner] still holds the output. */
     fun clearPlaybackOutput(owner: Any) {
-        if (outputOwner !== owner) return
-        output?.let { detachCallbacks(it.callbacks) }
-        outputOwner = null
-        output = null
+        outputSlot.clear(owner)?.let { detachCallbacks(it.callbacks) }
+    }
+
+    // MARK: - VideoView sidecar attachments
+
+    /**
+     * Builds the per-attach attachment handed to AviationVideoViewPlugin
+     * implementations. Mirrors iOS notifyVideoViewAttachedWithAttachment:
+     * plugins bind through the attachment and never see this engine.
+     */
+    fun createVideoViewAttachment(
+        container: android.view.ViewGroup,
+        adTagUrl: String
+    ): AviationVideoViewAttachment = AviationVideoViewAttachment(
+        engineId = engineId,
+        engine = this,
+        container = container,
+        decoderAdapter = decoder as ExoPlayerDecoderAdapter,
+        adTagUrl = adTagUrl
+    )
+
+    fun contentPauseRequested() = coordinator.contentPauseRequested()
+
+    fun contentResumeRequested() = coordinator.contentResumeRequested()
+
+    fun emitAdDomainEvent(
+        type: Int,
+        breakIndex: Int,
+        breakTimeMs: Double,
+        totalAdsInBreak: Int,
+        adId: String?,
+        title: String?,
+        durationMs: Double,
+        currentMs: Double,
+        adIndexInBreak: Int,
+        adTotalAdsInBreak: Int,
+        isSkippable: Boolean,
+        skipOffsetMs: Double,
+        errorMessage: String?
+    ) {
+        coordinator.emitDomainAdEvent(
+            type = type,
+            breakIndex = breakIndex,
+            breakTimeMs = breakTimeMs,
+            totalAdsInBreak = totalAdsInBreak,
+            adId = adId,
+            title = title,
+            durationMs = durationMs,
+            currentMs = currentMs,
+            adIndexInBreak = adIndexInBreak,
+            adTotalAdsInBreak = adTotalAdsInBreak,
+            isSkippable = isSkippable,
+            skipOffsetMs = skipOffsetMs,
+            errorMessage = errorMessage
+        )
     }
 
     // MARK: - Threading
@@ -405,7 +450,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
         // Last init block on purpose: the registry is global, so `this` must be
         // fully constructed before anything can look it up.
-        com.margelo.nitro.aviation.AviationEngineRegistry.register(this)
+        AviationEngineRegistry.register(this)
     }
 
     /**
@@ -542,7 +587,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         // Decoder commands require a registered decoder. Non-decoder commands
         // (audio session, etc.) are handled below regardless.
         val decoder = this.decoder
-        val output = this.output
+        val output = outputSlot.get()
 
         // One decision, taken in one place. routeDecoderCommand owns which
         // commands consult the guard and which may be redirected; everything
@@ -1205,13 +1250,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     override fun release() {
         released = true
-        com.margelo.nitro.aviation.AviationEngineRegistry.unregister(engineId)
+        AviationEngineRegistry.unregister(engineId)
         rejectPendingPromises("Engine released")
         listenerGeneration++
-        commandGuardOwner = null
-        commandGuard = null
-        outputOwner = null
-        output = null
         clearAllCallbacks()
 
         mainHandler.post {
@@ -1558,6 +1599,31 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         return {
             synchronized(callbackLock) { itemChangeCallbacks.remove(wrapped) }
         }
+    }
+
+    /**
+     * Domain-event subscription for native sidecars, one C-bus listener per
+     * caller. Mirrors iOS subscribeToDomainEvents: only type and queueIndex
+     * cross the boundary, delivered on the main thread.
+     */
+    fun subscribeToDomainEvents(callback: (type: Int, queueIndex: Int) -> Unit): Int =
+        coordinator.subscribeDomain(object : PlaybackCoordinatorJNI.DomainEventCallback {
+            override fun onDomainEvent(
+                type: Int, oldState: Int, newState: Int,
+                posCurrentMs: Long, posDurationMs: Long,
+                posSeekableStartMs: Long, posSeekableEndMs: Long,
+                posIsLive: Boolean,
+                itemSource: Int, queueIndex: Int,
+                errorMessage: String, errorCode: String,
+                rate: Double, volume: Double, muted: Boolean,
+                videoBitrateBps: Long, audioBitrateBps: Long
+            ) {
+                mainHandler.post { callback(type, queueIndex) }
+            }
+        })
+
+    fun unsubscribeFromDomainEvents(subscriptionId: Int) {
+        coordinator.unsubscribeDomain(subscriptionId)
     }
 
     /**

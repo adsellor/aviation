@@ -19,7 +19,7 @@ import com.google.android.gms.cast.framework.CastSession
 import com.google.android.gms.cast.framework.SessionManagerListener
 import com.google.android.gms.cast.framework.media.RemoteMediaClient
 import com.google.android.gms.common.images.WebImage
-import com.margelo.nitro.aviation.AviationEngineRegistry
+import com.margelo.nitro.aviation.bridge.AviationEngineRegistry
 import com.margelo.nitro.aviation.ContextHolder
 import com.margelo.nitro.aviation.adapters.DecoderState
 import com.margelo.nitro.aviation.cast.CastMediaItem

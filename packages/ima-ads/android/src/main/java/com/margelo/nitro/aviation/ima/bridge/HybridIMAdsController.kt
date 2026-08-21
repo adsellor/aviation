@@ -11,9 +11,7 @@ import com.margelo.nitro.aviation.ima.AdBreakInfo
 import com.margelo.nitro.aviation.ima.AdInfo
 import com.margelo.nitro.aviation.ima.AdsConfig
 import com.margelo.nitro.aviation.ima.HybridIMAdsControllerSpec
-import com.margelo.nitro.aviation.bridge.HybridPlaybackEngine
-import com.margelo.nitro.aviation.bridge.PlaybackCoordinatorJNI
-import com.margelo.nitro.aviation.adapters.ExoPlayerDecoderAdapter
+import com.margelo.nitro.aviation.bridge.AviationVideoViewAttachment
 import com.margelo.nitro.aviation.AviationVideoViewPluginRegistry
 import com.margelo.nitro.aviation.bridge.CommandGuard
 import com.margelo.nitro.aviation.ima.adapters.IMAAdAdapter
@@ -38,7 +36,7 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
 
     var videoViewPlugin: IMAVideoViewPlugin? = null
     private var commandInterceptor: IMACommandInterceptor? = null
-    private var attachedPlaybackEngine: WeakReference<HybridPlaybackEngine>? = null
+    private var attachedVideoAttachment: WeakReference<AviationVideoViewAttachment>? = null
 
     /** Identity token for the engine's owner-keyed command guard. */
     private val guardToken = Any()
@@ -280,19 +278,16 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
     // MARK: - Internal: Engine attachment
 
     fun attachToEngine(
-        engine: HybridPlaybackEngine,
-        coordinator: PlaybackCoordinatorJNI,
-        decoderAdapter: ExoPlayerDecoderAdapter,
-        adViewProvider: AdViewProvider,
-        adTagUrl: String
+        attachment: AviationVideoViewAttachment,
+        adViewProvider: AdViewProvider
     ) {
         adStateUnsub?.invoke()
         adStateUnsub = null
         clearInstalledEngineHooks()
 
-        adapter.configure(coordinator, decoderAdapter, adViewProvider)
-        attachedAdTagUrl = adTagUrl
-        adapter.setAdTagUrl(adTagUrl)
+        adapter.configure(attachment.decoderAdapter, adViewProvider, attachment)
+        attachedAdTagUrl = attachment.adTagUrl
+        adapter.setAdTagUrl(attachment.adTagUrl)
 
         val interceptor = IMACommandInterceptor(adapter)
         val commandGuard = object : CommandGuard {
@@ -301,19 +296,19 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
             }
         }
         val itemChangedCallback = { adapter.onCurrentItemChanged() }
-        engine.installCommandGuard(guardToken, commandGuard)
+        attachment.installCommandGuard(guardToken, commandGuard)
         this.commandInterceptor = interceptor
-        attachedPlaybackEngine = WeakReference(engine)
+        attachedVideoAttachment = WeakReference(attachment)
         installedCommandGuard = commandGuard
-        itemChangeUnsub = engine.subscribeToItemChanges(itemChangedCallback)
+        itemChangeUnsub = attachment.subscribeToItemChanges(itemChangedCallback)
 
         // Pre-roll sequence: when engine reaches 'ready' and a tag is set,
-        // run the ad request. CONTENT_RESUME_REQUESTED fires engine.play() after.
-        val unsub = engine.subscribeToStateChanges { state ->
+        // run the ad request. CONTENT_RESUME_REQUESTED fires transportPlay() after.
+        val unsub = attachment.subscribeToStateChanges { state ->
             if (state != com.margelo.nitro.aviation.PlaybackState.READY) return@subscribeToStateChanges
             val tag = attachedAdTagUrl
             if (tag.isEmpty()) {
-                engine.play()
+                attachment.transportPlay()
                 return@subscribeToStateChanges
             }
             Log.d(TAG, "Pre-roll sequence triggered")
@@ -323,19 +318,19 @@ class HybridIMAdsController(private val context: Context) : HybridIMAdsControlle
         adStateUnsub = unsub
     }
 
-    fun updateAttachedAdTagUrl(engine: HybridPlaybackEngine, adTagUrl: String) {
-        if (attachedPlaybackEngine?.get() !== engine) return
+    fun updateAttachedAdTagUrl(attachment: AviationVideoViewAttachment, adTagUrl: String) {
+        if (attachedVideoAttachment?.get() !== attachment) return
         attachedAdTagUrl = adTagUrl
         adapter.setAdTagUrl(adTagUrl)
     }
 
     private fun clearInstalledEngineHooks() {
-        val engine = attachedPlaybackEngine?.get()
+        val attachment = attachedVideoAttachment?.get()
 
-        engine?.clearCommandGuard(guardToken)
+        attachment?.clearCommandGuard(guardToken)
         itemChangeUnsub?.invoke()
 
-        attachedPlaybackEngine = null
+        attachedVideoAttachment = null
         installedCommandGuard = null
         itemChangeUnsub = null
         attachedAdTagUrl = ""

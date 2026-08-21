@@ -39,6 +39,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.facebook.proguard.annotations.DoNotStrip
+import com.margelo.nitro.aviation.bridge.AviationVideoViewAttachment
 import com.margelo.nitro.aviation.bridge.HybridPlaybackEngine
 import java.lang.ref.WeakReference
 import java.util.UUID
@@ -85,6 +86,7 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
     private val container = FabricAwareFrameLayout(viewContext)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var attachedEngine: HybridPlaybackEngine? = null
+    private var attachedVideoAttachment: AviationVideoViewAttachment? = null
     @Volatile private var attachmentGeneration = 0
 
     private var playerView: PlayerView
@@ -238,10 +240,11 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
         get() = _adTagUrl
         set(value) {
             _adTagUrl = value
-            val engine = attachedEngine ?: return
+            val attachment = attachedVideoAttachment ?: return
             mainHandler.post {
-                if (attachedEngine === engine) {
-                    AviationVideoViewPluginRegistry.notifyAdTagUrlChanged(engine, value)
+                if (attachedVideoAttachment === attachment) {
+                    attachment.adTagUrl = value
+                    AviationVideoViewPluginRegistry.notifyAdTagUrlChanged(attachment)
                 }
             }
         }
@@ -365,12 +368,16 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
 
             // Notify plugins immediately so they can set up hooks on the
             // decoder adapter (ad overlay, IMA integration, etc.) BEFORE
-            // the first loadAndPlay() triggers ExoPlayer creation.
+            // the first loadAndPlay() triggers ExoPlayer creation. Plugins
+            // bind through the attachment and never see the engine.
+            val attachment = hybridEngine.createVideoViewAttachment(
+                container = container,
+                adTagUrl = _adTagUrl
+            )
+            attachedVideoAttachment = attachment
             AviationVideoViewPluginRegistry.notifyAttached(
-                playerView,
-                container,
-                hybridEngine,
-                _adTagUrl
+                attachment,
+                container
             )
 
             // Attach ExoPlayer to the PlayerView if already built,
@@ -411,6 +418,7 @@ class HybridVideoView(context: Context? = null) : HybridVideoViewSpec(), Recycla
     override fun detachEngine() {
         val oldEngine = attachedEngine
         attachedEngine = null
+        attachedVideoAttachment = null
         attachmentGeneration++
         mainHandler.post {
             oldEngine?.underlyingPlayer?.removeListener(pipPlaybackListener)

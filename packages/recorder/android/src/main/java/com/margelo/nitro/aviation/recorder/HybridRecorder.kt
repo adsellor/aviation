@@ -7,7 +7,7 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.StatFs
 import androidx.core.content.ContextCompat
-import com.margelo.nitro.aviation.AviationEngineRegistry
+import com.margelo.nitro.aviation.bridge.AviationEngineRegistry
 import com.margelo.nitro.aviation.ContextHolder
 import com.margelo.nitro.aviation.bridge.CommandGuard
 import com.margelo.nitro.core.ArrayBuffer

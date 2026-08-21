@@ -2,8 +2,7 @@ package com.margelo.nitro.aviation
 
 import android.util.Log
 import android.view.ViewGroup
-import androidx.media3.ui.PlayerView
-import com.margelo.nitro.aviation.bridge.HybridPlaybackEngine
+import com.margelo.nitro.aviation.bridge.AviationVideoViewAttachment
 
 private const val TAG = "AV.VideoPluginRegistry"
 
@@ -17,34 +16,30 @@ private const val TAG = "AV.VideoPluginRegistry"
  *
  * Register via [AviationVideoViewPluginRegistry.register].
  *
- * Note: The ExoPlayer instance may not exist yet when onVideoViewAttached
- * fires (deferred creation). Plugins should set up hooks on the engine's
- * decoder adapter on the engine passed to the callback. The player is built
- * later on the first handleLoad() call.
+ * Plugins bind through the [AviationVideoViewAttachment] only: it carries the
+ * decoder seam, ad hooks, and subscriptions, and never exposes the engine.
+ * The ExoPlayer instance may not exist yet when onVideoViewAttached fires
+ * (deferred creation); decoder hooks set now are applied before the player
+ * is built on the first load.
  */
 interface AviationVideoViewPlugin {
     /**
      * Called when a VideoView attaches an engine.
      *
-     * The ExoPlayer may not exist yet (deferred creation). Use
-     * @param playerView The Media3 PlayerView rendering the player.
+     * @param attachment Engine-scoped binding surface for this attach cycle.
      * @param container The root ViewGroup of the VideoView. Plugins may add child views.
-     * @param engine The playback engine attached to this VideoView.
-     * @param adTagUrl Optional VAST/VMAP tag configured on this VideoView.
      */
     fun onVideoViewAttached(
-        playerView: PlayerView,
-        container: ViewGroup,
-        engine: HybridPlaybackEngine,
-        adTagUrl: String
+        attachment: AviationVideoViewAttachment,
+        container: ViewGroup
     )
 
     /**
      * Called when a VideoView's ad tag changes after an engine is already attached.
+     * [attachment.adTagUrl] already carries the new value.
      */
     fun onVideoViewAdTagUrlChanged(
-        engine: HybridPlaybackEngine,
-        adTagUrl: String
+        attachment: AviationVideoViewAttachment
     ) = Unit
 
     /**
@@ -76,15 +71,13 @@ object AviationVideoViewPluginRegistry {
     }
 
     internal fun notifyAttached(
-        playerView: PlayerView,
-        container: ViewGroup,
-        engine: HybridPlaybackEngine,
-        adTagUrl: String
+        attachment: AviationVideoViewAttachment,
+        container: ViewGroup
     ) {
         val snapshot = synchronized(plugins) { plugins.toList() }
         for (plugin in snapshot) {
             try {
-                plugin.onVideoViewAttached(playerView, container, engine, adTagUrl)
+                plugin.onVideoViewAttached(attachment, container)
             } catch (error: Throwable) {
                 Log.w(TAG, "VideoView plugin attach callback failed", error)
             }
@@ -102,14 +95,11 @@ object AviationVideoViewPluginRegistry {
         }
     }
 
-    internal fun notifyAdTagUrlChanged(
-        engine: HybridPlaybackEngine,
-        adTagUrl: String
-    ) {
+    internal fun notifyAdTagUrlChanged(attachment: AviationVideoViewAttachment) {
         val snapshot = synchronized(plugins) { plugins.toList() }
         for (plugin in snapshot) {
             try {
-                plugin.onVideoViewAdTagUrlChanged(engine, adTagUrl)
+                plugin.onVideoViewAdTagUrlChanged(attachment)
             } catch (error: Throwable) {
                 Log.w(TAG, "VideoView plugin ad tag update callback failed", error)
             }

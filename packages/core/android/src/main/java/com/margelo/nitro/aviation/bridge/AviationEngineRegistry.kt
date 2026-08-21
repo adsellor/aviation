@@ -1,7 +1,5 @@
-package com.margelo.nitro.aviation
+package com.margelo.nitro.aviation.bridge
 
-import com.margelo.nitro.aviation.bridge.AviationEngineAttachment
-import com.margelo.nitro.aviation.bridge.HybridPlaybackEngine
 import java.lang.ref.WeakReference
 
 /**

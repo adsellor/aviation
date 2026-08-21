@@ -10,9 +10,9 @@ import com.margelo.nitro.aviation.ports.PlaybackOutputPort
  * plugin packages observe transitions and guard commands through this surface
  * rather than reaching into [HybridPlaybackEngine] internals.
  */
-class AviationEngineAttachment internal constructor(
+open class AviationEngineAttachment internal constructor(
     val engineId: String,
-    private val engine: HybridPlaybackEngine
+    internal val engine: HybridPlaybackEngine
 ) {
     fun installCommandGuard(owner: Any, guard: CommandGuard) {
         engine.installCommandGuard(owner, guard)
@@ -28,6 +28,18 @@ class AviationEngineAttachment internal constructor(
 
     fun clearPlaybackOutput(owner: Any) {
         engine.clearPlaybackOutput(owner)
+    }
+
+    /**
+     * Subscribes to every domain event the C coordinator emits, mirroring
+     * iOS subscribeToDomainEvents. Returns an id for
+     * [unsubscribeFromDomainEvents]; 0 when the bus refused the subscription.
+     */
+    fun subscribeToDomainEvents(callback: (type: Int, queueIndex: Int) -> Unit): Int =
+        engine.subscribeToDomainEvents(callback)
+
+    fun unsubscribeFromDomainEvents(subscriptionId: Int) {
+        engine.unsubscribeFromDomainEvents(subscriptionId)
     }
 
     fun subscribeToStateChanges(callback: (PlaybackState) -> Unit): () -> Unit =
