@@ -89,7 +89,17 @@ class HybridRecorder : HybridRecorderSpec() {
 
     override fun start(options: RecordingOptions): Promise<Unit> = Promise.async {
         requireMicrophonePermission()
-        runOnLifecycle { beginCapture(options) }
+        // Capture competes with playback for the microphone; library policy
+        // is pause-on-record, resume-on-stop (policy-gated per receipt).
+        val receipts = AviationEngineRegistry.pausePlayingEngines()
+        try {
+            runOnLifecycle { beginCapture(options) }
+        } catch (t: Throwable) {
+            // Capture never began — hand the transports straight back.
+            AviationEngineRegistry.resumeEngines(receipts)
+            throw t
+        }
+        pendingResumeReceipts = receipts
     }
 
     override fun stop(): Promise<Recording> = Promise.async {
@@ -314,7 +324,28 @@ class HybridRecorder : HybridRecorderSpec() {
      * The single finalize path. Whoever arrives first finishes the recording;
      * everyone after gets the same result rather than a second finalize.
      */
+    @Volatile private var pendingResumeReceipts: List<com.margelo.nitro.aviation.bridge.EnginePauseReceipt> = emptyList()
+
+    private fun resumePendingReceipts() {
+        val receipts = pendingResumeReceipts
+        pendingResumeReceipts = emptyList()
+        if (receipts.isNotEmpty()) AviationEngineRegistry.resumeEngines(receipts)
+    }
+
+    /**
+     * Thin wrapper so EVERY teardown path — stop, error finalize, device
+     * failure — hands the paused transports back. The inner body's control
+     * flow is untouched; finally() can neither swallow nor reorder throws.
+     */
     private fun finishCapture(reason: RecordingEndReason): Recording {
+        try {
+            return finishCaptureInternal(reason)
+        } finally {
+            resumePendingReceipts()
+        }
+    }
+
+    private fun finishCaptureInternal(reason: RecordingEndReason): Recording {
         if (_state == RecorderState.IDLE) {
             lastResult?.let { return it }
             throw lastFailure ?: RecorderErrors.busy("idle")

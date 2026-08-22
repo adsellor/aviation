@@ -13,7 +13,6 @@
     "@react-native-aviation/core": "workspace:*",
     "@react-native-aviation/ima-ads": "workspace:*",
     "@react-native-aviation/recorder": "workspace:*",
-    "@react-native-aviation/video": "workspace:*",
     "react": "19.2.3",
     "react-native": "0.84.0",
     "react-native-nitro-modules": "0.33.9",

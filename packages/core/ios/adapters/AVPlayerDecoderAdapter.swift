@@ -153,10 +153,22 @@ class AVPlayerDecoderAdapter: NSObject, DecoderPort {
     ///
     /// The decoder has zero knowledge of caching or DRM — it simply plays
     /// whatever asset it receives (PURE-01).
-    func handleLoad(asset: AVURLAsset,
-                    startPositionMs: Double? = nil, endPositionMs: Double? = nil,
-                    contentKeySession: AVContentKeySession? = nil)
-    {
+    func handleLoad(_ request: DecoderLoadRequest) {
+        // A prepared asset (cache interceptor / warm pool) supersedes
+        // building one from the URI.
+        let asset: AVURLAsset
+        if let prepared = request.preparedAsset {
+            asset = prepared
+        } else {
+            // Plain asset: non-cached content (DRM, live, or cache disabled).
+            guard let url = URL(string: request.uri) else { return }
+            var opts: [String: Any]? = nil
+            if let headers = request.headers, !headers.isEmpty {
+                opts = ["AVURLAssetHTTPHeaderFieldsKey": headers]
+            }
+            asset = opts != nil ? AVURLAsset(url: url, options: opts!) : AVURLAsset(url: url)
+        }
+
         // Pause current playback immediately
         avPlayer?.pause()
 
@@ -178,7 +190,7 @@ class AVPlayerDecoderAdapter: NSObject, DecoderPort {
 
         // Attach DRM session if provided by pipeline interceptor
         // Must happen BEFORE AVPlayerItem creation for FairPlay
-        if let keySession = contentKeySession {
+        if let keySession = request.contentKeySession {
             keySession.addContentKeyRecipient(asset)
         }
 
@@ -191,11 +203,11 @@ class AVPlayerDecoderAdapter: NSObject, DecoderPort {
         }
 
         // Apply clipping
-        if let startMs = startPositionMs {
+        if let startMs = request.startPositionMs {
             let startTime = CMTime(seconds: startMs / 1000.0, preferredTimescale: 600)
             playerItem.seek(to: startTime, completionHandler: nil)
         }
-        if let endMs = endPositionMs {
+        if let endMs = request.endPositionMs {
             let endTime = CMTime(seconds: endMs / 1000.0, preferredTimescale: 600)
             playerItem.forwardPlaybackEndTime = endTime
         }
@@ -534,6 +546,7 @@ class AVPlayerDecoderAdapter: NSObject, DecoderPort {
 
         case .failed:
             let errorMsg = error?.localizedDescription ?? "AVPlayerItem failed"
+            NSLog("[Aviation][ERR] item failed: %@ | %@" , errorMsg, String(describing: error))
             callbacks.onError?(errorMsg, "ITEM_FAILED")
             callbacks.onStateChanged?(.error)
 
@@ -730,6 +743,26 @@ class AVPlayerDecoderAdapter: NSObject, DecoderPort {
             ) { [weak self] notification in
                 guard let self, item === avPlayerItem else { return }
                 let error = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+
+                // Category/route switches (recorder start/stop, config
+                // changes) abort the current item spuriously. Within a short
+                // window after such a mutation this is noise: recover by
+                // resuming instead of failing the app's error UI. Only while
+                // the item itself is healthy — play() cannot recover a
+                // failed item, and swallowing its error would leave the
+                // consumer buffering forever. Genuinely failed items are
+                // still reported through the item-status KVO path, so the
+                // wall-clock window can no longer mask them.
+                if avPlayerItem?.status != .failed,
+                   Date().timeIntervalSince(HybridAudioSession.lastCategoryChangeAt) < 1.5
+                {
+                    #if DEBUG
+                        NSLog("[Aviation] suppressing transient playback failure; recovering")
+                    #endif
+                    avPlayer?.play()
+                    return
+                }
+
                 callbacks.onError?(
                     error?.localizedDescription ?? "Playback failed",
                     "PLAYBACK_FAILED"

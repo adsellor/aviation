@@ -6,7 +6,7 @@
  * here.
  */
 import { AviationError, mapNativeErrorCode } from './errors';
-import { noopLogger, type AviationLogger } from './logger';
+import { devWarn, noopLogger, type AviationLogger } from './logger';
 import { IDLE_POSITION } from './snapshots';
 import type { MediaItem as MediaItemHybrid } from './specs/MediaItem.nitro';
 import type {
@@ -130,6 +130,46 @@ export interface AviationStore {
   resetSnapshotsForSetupFailure(): void;
 }
 
+/**
+ * Read-only projection of the store for consumers that must observe but
+ * never mutate playback state — plugin contexts, primarily. Structural
+ * typing lets the full store stand in for it; no runtime wrapper needed.
+ */
+export interface AviationStoreReader {
+  readonly isReady: boolean;
+  readonly playbackState: PlaybackState;
+  readonly mediaPosition: MediaPosition;
+  readonly currentItem: MediaItemHybrid | undefined;
+  readonly currentItemSource: ItemSource;
+  readonly queueIndex: number;
+  readonly queueRevision: number;
+  readonly error: AviationError | undefined;
+  readonly isPlayingAd: boolean;
+  readonly currentAdBreak: AdBreakInfo | undefined;
+  readonly currentAd: AdInfo | undefined;
+  readonly lastCacheEvent: AviationCacheEvent | undefined;
+  readonly lastPlaybackMetric: PlaybackMetricEvent | undefined;
+  readonly lastInterruption: DomainEvent | undefined;
+  readonly lastRouteChange: AudioRouteChangeEvent | undefined;
+
+  getCastStateSnapshot(): CastStateSnapshot;
+
+  subscribeReady(cb: Listener): () => void;
+  subscribeState(cb: Listener): () => void;
+  subscribePosition(cb: Listener): () => void;
+  subscribeCurrentItem(cb: Listener): () => void;
+  subscribeError(cb: Listener): () => void;
+  subscribeQueue(cb: Listener): () => void;
+  subscribeAdState(cb: Listener): () => void;
+  subscribeCacheEvent(cb: CacheEventListener): () => void;
+  subscribePlaybackMetric(cb: MetricListener): () => void;
+  subscribeInterruption(cb: DomainEventListener): () => void;
+  subscribeRouteChange(cb: RouteChangeListener): () => void;
+  subscribeDomainEvent(cb: DomainEventListener): () => void;
+  subscribeCastState(cb: Listener): () => void;
+  subscribePlaybackEnded(cb: Listener): () => void;
+}
+
 const IDLE_CAST: CastStateSnapshot = {
   state: 'disconnected',
   device: undefined,
@@ -223,9 +263,13 @@ export function createAviationStore(
     }
 
     if (firstError !== undefined) {
-      setTimeout(() => {
-        throw firstError;
-      }, 0);
+      // A throwing subscriber must never take the JS thread down —
+      // rethrowing here crashed the app. Surface it in dev regardless of
+      // logLevel (an internal bug is not diagnostic chatter) and keep
+      // serving others.
+      devWarn('store', 'listener threw during store notification', {
+        error: firstError,
+      });
     }
   }
 
@@ -254,9 +298,13 @@ export function createAviationStore(
       }
     }
     if (firstError !== undefined) {
-      setTimeout(() => {
-        throw firstError;
-      }, 0);
+      // A throwing subscriber must never take the JS thread down —
+      // rethrowing here crashed the app. Surface it in dev regardless of
+      // logLevel (an internal bug is not diagnostic chatter) and keep
+      // serving others.
+      devWarn('store', 'listener threw during store notification', {
+        error: firstError,
+      });
     }
   }
 

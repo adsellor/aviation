@@ -1,0 +1,88 @@
+appId: ${APP_ID}
+---
+- runFlow:
+    file: ../../lib/reset.yaml
+
+- tapOn: "Diagnostics"
+
+- tapOn:
+    id: "lab-next"
+- extendedWaitUntil:
+    visible: "lab-title:SoundHelix Song 1"
+    timeout: 20000
+- extendedWaitUntil:
+    visible: "lab:state:playing"
+    timeout: 25000
+
+- tapOn:
+    id: "lab-play"
+- extendedWaitUntil:
+    visible: "lab:state:playing"
+    timeout: 10000
+- extendedWaitUntil:
+    notVisible: "lab-pos:0s"
+    timeout: 15000
+
+- tapOn:
+    id: "lab-pause"
+- assertVisible: "lab:state:paused"
+- tapOn:
+    id: "lab-play"
+- assertVisible: "lab:state:playing"
+
+- tapOn:
+    id: "lab-next"
+- extendedWaitUntil:
+    visible: "lab-title:Tears of Steel"
+    timeout: 20000
+- tapOn:
+    id: "lab-prev"
+- extendedWaitUntil:
+    visible: "lab-title:SoundHelix Song 1"
+    timeout: 20000
+
+- tapOn:
+    id: "lab-seek-fwd"
+- assertVisible: "lab:state:playing"
+- tapOn:
+    id: "lab-seek-back"
+- assertVisible: "lab:state:playing"
+
+- tapOn:
+    id: "lab-vol-down"
+- tapOn:
+    id: "lab-vol-down"
+- assertVisible: "lab-vol:80% muted:no rate:1.00 loop:off"
+- tapOn:
+    id: "lab-vol-up"
+- tapOn:
+    id: "lab-vol-up"
+- assertVisible: "lab-vol:100% muted:no rate:1.00 loop:off"
+
+- tapOn:
+    id: "lab-mute"
+- assertVisible: "lab-vol:100% muted:yes rate:1.00 loop:off"
+- tapOn:
+    id: "lab-mute"
+- assertVisible: "lab-vol:100% muted:no rate:1.00 loop:off"
+
+- tapOn:
+    id: "lab-rate-up"
+- assertVisible: "lab-vol:100% muted:no rate:1.25 loop:off"
+- assertVisible: "lab:state:playing"
+
+- tapOn:
+    id: "lab-loop"
+- assertVisible: "lab-vol:100% muted:no rate:1.25 loop:on"
+- tapOn:
+    id: "lab-loop"
+- assertVisible: "lab-vol:100% muted:no rate:1.25 loop:off"
+
+- tapOn:
+    id: "lab-stop"
+- extendedWaitUntil:
+    visible: "lab:state:stopped"
+    timeout: 10000
+- waitForAnimationToEnd:
+    timeout: 4000
+- assertVisible: "lab:state:stopped"

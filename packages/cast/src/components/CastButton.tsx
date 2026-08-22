@@ -1,4 +1,4 @@
-import { createElement } from 'react';
+import { createElement, memo } from 'react';
 import type { ViewProps } from 'react-native';
 import { getHostComponent } from 'react-native-nitro-modules';
 import type {
@@ -23,7 +23,7 @@ export interface CastButtonProps extends ViewProps {
 }
 
 /** Native Google Cast device picker (GCKUICastButton iOS, MediaRouteButton Android). */
-export function CastButton({
+export const CastButton = memo(function CastButton({
   tintColor = '#FFFFFF',
   alwaysVisible = true,
   ...viewProps
@@ -33,4 +33,4 @@ export function CastButton({
     tintColor,
     alwaysVisible,
   });
-}
+});

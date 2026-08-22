@@ -121,9 +121,16 @@ export function mapNativeErrorCode(nativeCode: string): AviationErrorCode {
     case 'DRM_KEY_EXPIRED':
       return 'DRM_KEY_EXPIRED';
     default:
-      // Android ExoPlayer errors: "PLAYER_ERROR_${errorCode}"
+      // Android ExoPlayer errors: "PLAYER_ERROR_${errorCode}". The numeric
+      // suffix encodes the failure family (media3 PlaybackException):
+      // 1xxx playback-position, 2xxx source/IO, 3xxx DRM, 4xxx decoder,
+      // 5xxx audio track.
       if (nativeCode.startsWith('PLAYER_ERROR_')) {
-        return 'DECODE_ERROR';
+        const n = Number(nativeCode.slice('PLAYER_ERROR_'.length));
+        if (n >= 2000 && n < 3000) return 'NETWORK_ERROR';
+        if (n >= 3000 && n < 4000) return 'DRM_LICENSE_FAILED';
+        if (n >= 4000) return 'DECODE_ERROR';
+        return 'PLAYBACK_ERROR';
       }
       return 'UNKNOWN';
   }

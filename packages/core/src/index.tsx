@@ -58,6 +58,7 @@ export type { CastStateInfo } from './hooks/useCastState';
 export { PlaybackEngine } from './imperative/PlaybackEngine';
 export { AudioSession } from './imperative/AudioSession';
 export { MediaItem } from './imperative/MediaItem';
+export type { MediaSource } from './imperative/MediaItem';
 
 export type {
   PlaybackState,
@@ -123,3 +124,17 @@ export type {
   AirPlayButtonMethods,
 } from './specs/AirPlayButton.nitro';
 export { VideoViewConfig, AirPlayButtonConfig } from './nitrogen-configs';
+
+// ─── Video surface (folded from @react-native-aviation/video) ────────
+
+export { VideoPlugin } from './video/VideoPlugin';
+export { VideoView } from './video/components/VideoView';
+export type { VideoViewProps, VideoViewRef } from './video/components/VideoView';
+export { AirPlayButton } from './video/components/AirPlayButton';
+export type { AirPlayButtonProps } from './video/components/AirPlayButton';
+export type {
+  VideoSource,
+  ResizeMode,
+  SurfaceType,
+  FullscreenConfig,
+} from './video/types';

@@ -4,7 +4,6 @@
     "baseUrl": ".",
     "paths": {
       "@react-native-aviation/core": ["../packages/core/src/index.tsx"],
-      "@react-native-aviation/video": ["../packages/video/src/index.ts"],
       "@react-native-aviation/cast": ["../packages/cast/src/index.ts"],
       "@react-native-aviation/ima-ads": ["../packages/ima-ads/src/index.ts"]
     },

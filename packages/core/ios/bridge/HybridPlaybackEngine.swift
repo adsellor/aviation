@@ -78,6 +78,16 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
     /// set; the unplug pause honors an IGNORE interruption mode.
     var becomingNoisyPause = true
     var interruptionPolicyIgnoresTransport = false
+    // JS default mode is 'resume'; setInterruptionMode() only runs when the
+    // option is provided, so the default here must match it.
+    var interruptionAutoResumes = true
+    // Set when WE paused because headphones were removed; cleared by any
+    // newer transport change so replug-resume only follows its own pause.
+    var pausedByRouteChange = false
+    // Bumped on every user-visible transport command (play/pause/stop/load).
+    // Async route handlers capture it at schedule time and re-check before
+    // acting, so manual intent landing inside their windows wins.
+    var transportCommandGeneration: Int = 0
 
     // MARK: - Decoder adapter (injected via activateDefaultDecoder or registerDecoder)
 
@@ -642,36 +652,19 @@ class HybridPlaybackEngine: HybridPlaybackEngineSpec {
 
     // MARK: - TTFF event emission
 
-    /// Emit TTFF metrics through the C event bus.
+    /// Emit TTFF as adapter telemetry through the C event bus
+    /// (AVIATION_EXT_TTFF; slots in aviation_extension_events.h).
     func emitTtffEvent(totalMs: Int64, decoderMs _: Int64) {
         guard let coord = coordinator else { return }
         let bus = aviation_coordinator_get_event_bus(coord)
 
-        var event = AviationDomainEvent()
-        event.type = Int32(AVIATION_EVT_TTFF.rawValue)
-        event.ttffMs = totalMs
-
-        ttffSource.withCString { srcPtr in
-            withUnsafeMutablePointer(to: &event.ttffSource) { dest in
-                _ = strncpy(
-                    UnsafeMutableRawPointer(dest).assumingMemoryBound(to: CChar.self),
-                    srcPtr,
-                    31
-                )
-            }
-        }
-
-        ttffUri.withCString { uriPtr in
-            withUnsafeMutablePointer(to: &event.ttffUri) { dest in
-                _ = strncpy(
-                    UnsafeMutableRawPointer(dest).assumingMemoryBound(to: CChar.self),
-                    uriPtr,
-                    Int(AVIATION_MAX_URI_LEN) - 1
-                )
-            }
-        }
-
-        aviation_event_bus_emit_domain(bus, &event)
+        let event = AviationExt.event(
+            code: AviationExtCode.ttff,
+            values: [totalMs],
+            text: ttffUri,
+            detail: ttffSource
+        )
+        AviationExt.emit(event, on: bus)
     }
 
     // MARK: - C string helpers

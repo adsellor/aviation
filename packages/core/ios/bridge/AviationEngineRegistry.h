@@ -2,6 +2,10 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
+// Extension-event vocabulary for plugin packages that emit feature
+// telemetry (ads). Pure C, safe in this ObjC-only header.
+#import "aviation_extension_events.h"
+
 NS_ASSUME_NONNULL_BEGIN
 
 typedef void (^AviationVoidBlock)(void);
@@ -100,6 +104,13 @@ typedef void (^AviationReportOutputErrorBlock)(NSString *message, NSString *code
  * process-global "current engine" state. Subsystems observe transitions and
  * guard commands through here without sharing the engine's state vocabulary.
  */
+// Recorder pause/resume hooks (installed by the owning engine).
+// pause: returns @(shouldResume) after pausing a PLAYING transport, or nil
+// if the transport wasn't playing. resume: plays iff still paused; the
+// policy decision was already captured into the receipt at pause time.
+typedef NSNumber * _Nullable (^AviationRecorderPauseBlock)(void);
+typedef void (^AviationRecorderResumeBlock)(void);
+
 @interface AviationEngineAttachment : NSObject
 
 @property (nonatomic, copy) NSString *engineId;
@@ -114,6 +125,9 @@ typedef void (^AviationReportOutputErrorBlock)(NSString *message, NSString *code
 @property (nonatomic, copy, nullable) AviationDomainEventSubscribeBlock domainEventSubscribeBlock;
 @property (nonatomic, copy, nullable) AviationDomainEventUnsubscribeBlock domainEventUnsubscribeBlock;
 @property (nonatomic, copy, nullable) AviationStateChangeSubscribeBlock stateChangeSubscribeBlock;
+
+@property (nonatomic, copy, nullable) AviationRecorderPauseBlock recorderPauseBlock;
+@property (nonatomic, copy, nullable) AviationRecorderResumeBlock recorderResumeBlock;
 
 - (instancetype)initWithEngineId:(NSString *)engineId;
 
@@ -202,6 +216,16 @@ typedef void (^AviationReportOutputErrorBlock)(NSString *message, NSString *code
  * Plugin packages import this ObjC header directly because importing the
  * Aviation Swift module from plugin pods is not reliable with C++ headers.
  */
+/**
+ * One engine paused by the recorder. shouldResume snapshots that engine's
+ * interruption auto-resume policy at pause time; resumeEngines() replays it
+ * mechanically without consulting anyone.
+ */
+@interface AviationPauseReceipt : NSObject
+@property (nonatomic, readonly, copy) NSString *engineId;
+@property (nonatomic, readonly) BOOL shouldResume;
+@end
+
 @interface AviationEngineRegistry : NSObject
 
 + (void)registerVideoViewPlugin:(id<AviationVideoViewPlugin>)plugin;
@@ -219,6 +243,22 @@ typedef void (^AviationReportOutputErrorBlock)(NSString *message, NSString *code
 + (void)registerEngineAttachment:(AviationEngineAttachment *)attachment NS_SWIFT_NAME(register(engineAttachment:));
 + (void)unregisterEngineAttachmentForEngineId:(NSString *)engineId NS_SWIFT_NAME(unregisterEngineAttachment(engineId:));
 + (nullable AviationEngineAttachment *)attachmentForEngineId:(NSString *)engineId NS_SWIFT_NAME(attachment(engineId:));
+
+/// Pauses every PLAYING engine's transport for capture. Returns one receipt
+/// per engine actually paused; shouldResume snapshots that engine's current
+/// auto-resume policy. Already-idle engines are untouched and get no receipt
+/// (they must not be resumed later).
++ (NSArray<AviationPauseReceipt *> *)pausePlayingEngines NS_SWIFT_NAME(pausePlayingEngines());
+
+/// Mechanical replay of receipts: plays engines still alive and still
+/// paused. Policy was snapshotted at pause time and is not re-read here.
++ (void)resumeEngines:(NSArray<AviationPauseReceipt *> *)receipts NS_SWIFT_NAME(resumeEngines(_:));
+
+/// YES while a recorder-initiated pause batch is outstanding. The
+/// becoming-noisy 'ignore' counterattack checks this so the two features
+/// never fight over the same transport.
++ (BOOL)isRecorderPauseActive;
++ (void)setRecorderPauseActive:(BOOL)active;
 
 @end
 

@@ -576,28 +576,4 @@ export interface CastDevice {
   type: 'airplay' | 'chromecast' | 'unknown';
 }
 
-// ─── Track Selection ──────────────────────────────────────────────
-
-// Track selection types and interfaces are already defined earlier in the file
-
-export interface SubtitleTrack {
-  index: number;
-  language: string;
-  label: string;
-  isForced: boolean;
-  isClosedCaption: boolean;
-}
-
-export interface AudioTrack {
-  index: number;
-  language: string;
-  label: string;
-  channelCount: number;
-}
-
-export interface AvailableTracks {
-  subtitleTracks: SubtitleTrack[];
-  audioTracks: AudioTrack[];
-}
-
 // ─── Bitrate Configuration ────────────────────────────────────────

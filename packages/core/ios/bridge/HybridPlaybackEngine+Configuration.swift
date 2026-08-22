@@ -86,17 +86,76 @@ extension HybridPlaybackEngine {
         try audioSession.onInterruption(callback: { [weak self] began, shouldResume in
             self?.forwardInterruption(began: began, shouldResume: shouldResume)
         })
-        // Unplug-to-pause rides the session's structured route events. The
-        // session fans out, so JS route wiring listens independently.
+        // Route-loss policy — this handler is authoritative over the decoder
+        // for headphone removal. AVPlayer auto-pauses on disconnect at the
+        // platform level (see Apple's "Responding to audio route changes"),
+        // so aviation must act on the SAME event to honor its own contract:
+        //
+        //  - 'pause' (default): pause explicitly and remember it was
+        //    route-caused, so a later replug can resume under 'resume' mode.
+        //  - 'ignore': counteract the platform pause by resuming once, since
+        //    AVPlayer has no API to opt out of it.
         try audioSession.onRouteChange(callback: { [weak self] event in
             guard let self else { return }
-            guard becomingNoisyPause,
-                  !interruptionPolicyIgnoresTransport,
-                  event.reason == .olddeviceunavailable,
-                  event.removedOutput?.portType == .headphones,
-                  let coord = coordinator
+
+            // Bluetooth removals arrive as domain portType .bluetooth
+            // (HybridAudioSession folds .bluetoothA2DP/.bluetoothLE/.bluetoothHFP
+            // into it); treating only wired .headphones left those users
+            // without route-pause and therefore without replug-resume. The
+            // guard must admit every port type the switch below treats as
+            // headphone-class.
+            let removedPort = event.removedOutput?.portType
+            let removedIsHeadphoneOutput = removedPort == .headphones || removedPort == .bluetooth
+            guard let coord = coordinator,
+                  removedIsHeadphoneOutput || event.reason == .newdeviceavailable
             else { return }
-            aviation_coordinator_pause(coord)
+
+            switch (event.reason, becomingNoisyPause) {
+            case (.olddeviceunavailable, true)
+                where !interruptionPolicyIgnoresTransport && removedIsHeadphoneOutput:
+                pausedByRouteChange = true
+                aviation_coordinator_pause(coord)
+
+            case (.olddeviceunavailable, false):
+                // 'ignore': AVPlayer already paused itself; resume over it.
+                // The platform pause lands via KVO asynchronously relative to
+                // this notification, so a PLAYING state here means the user
+                // had NOT paused before the unplug. A pause issued before the
+                // unplug (or during the stagger window) is user intent and
+                // wins over the counterattack. Re-checks the policy each time
+                // so a runtime switch to 'pause' stops the counterattack.
+                let wasPlayingBeforeRouteLoss =
+                    aviation_coordinator_get_state(coord) == AVIATION_STATE_PLAYING
+                let transportGenerationAtLoss = transportCommandGeneration
+                for delayMs in [100.0, 300.0, 700.0] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delayMs / 1000) { [weak self] in
+                        guard let self,
+                              !AviationEngineRegistry.isRecorderPauseActive(),
+                              !self.becomingNoisyPause,
+                              wasPlayingBeforeRouteLoss,
+                              transportCommandGeneration == transportGenerationAtLoss,
+                              let coord = coordinator,
+                              aviation_coordinator_get_state(coord) == AVIATION_STATE_PAUSED
+                        else { return }
+                        aviation_coordinator_play(coord)
+                    }
+                }
+
+            case (.newdeviceavailable, _):
+                // Replug resumes only what WE paused, and only when the
+                // user's interruption policy allows auto-resume.
+                guard pausedByRouteChange,
+                      interruptionAutoResumes,
+                      aviation_coordinator_get_state(coord) == AVIATION_STATE_PAUSED,
+                      event.output?.portType != .speaker,
+                      event.output?.portType != .receiver
+                else { return }
+                pausedByRouteChange = false
+                aviation_coordinator_play(coord)
+
+            default:
+                break
+            }
         })
     }
 
@@ -109,6 +168,7 @@ extension HybridPlaybackEngine {
 
     func setInterruptionMode(mode: AviationInterruptionMode) throws {
         interruptionPolicyIgnoresTransport = mode == .ignore
+        interruptionAutoResumes = mode == .resume
         guard let coord = coordinator else { return }
         let policy: AviationInterruptionPolicy = switch mode {
         case .resume: AVIATION_INTERRUPTION_RESUME

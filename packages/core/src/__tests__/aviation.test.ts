@@ -571,8 +571,9 @@ describe('Aviation', () => {
       ...blockBody.matchAll(/AVIATION_EVT_([A-Z_]+)\s*=\s*(\d+)/g),
     ].map(([, name, value]) => ({ name, value: Number(value) }));
 
-    // The JS union members, in ordinal order. Mirrored by the generated
-    // Kotlin DomainEvents.kt; this pins all three vocabularies together.
+    // Core event ordinals, in order. Feature telemetry (ads/cache/preload/
+    // ttff) rides under EXTENSION and is decoded per code — its JS names are
+    // pinned by the extension tests in crossLanguageParity.test.ts.
     const jsNames = [
       'stateChanged',
       'positionUpdated',
@@ -586,23 +587,9 @@ describe('Aviation', () => {
       'rateChanged',
       'volumeChanged',
       'mutedChanged',
-      'adBreakStarted',
-      'adBreakEnded',
-      'adStarted',
-      'adCompleted',
-      'adProgress',
-      'adSkipped',
-      'adTapped',
-      'adError',
-      'adBuffering',
-      'allAdsCompleted',
-      'cacheHit',
-      'cacheMiss',
-      'preloadStarted',
-      'preloadCompleted',
-      'ttff',
       'bitrateChanged',
       'interruption',
+      null, // EXTENSION — no direct JS name
     ];
 
     expect(ordinals.map((_, i) => i)).toEqual(
@@ -1349,5 +1336,59 @@ describe('React hooks', () => {
     await act(async () => {
       renderer?.unmount();
     });
+  });
+});
+
+describe('post-dispose tolerance', () => {
+  it('resolves transport commands as no-ops without touching the released engine', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    const engine = engineAt(0);
+    const playsBefore = engine.playCalls;
+    const loadsBefore = engine.load.mock.calls.length;
+
+    await player.dispose();
+
+    await expect(player.play()).resolves.toBeUndefined();
+    await expect(player.pause()).resolves.toBeUndefined();
+    await expect(player.stop()).resolves.toBeUndefined();
+    await expect(player.seekTo(1_000)).resolves.toBeUndefined();
+    await expect(player.skipToNext()).resolves.toBeUndefined();
+    await expect(player.skipToPrevious()).resolves.toBeUndefined();
+    await expect(player.skipToIndex(0)).resolves.toBeUndefined();
+    await expect(
+      player.load({ uri: 'x.mp3', mediaType: 'audioOnDemand' })
+    ).resolves.toBeUndefined();
+    await expect(player.setQueue({ items: [] })).resolves.toBeUndefined();
+
+    expect(engine.playCalls).toBe(playsBefore);
+    expect(engine.load.mock.calls.length).toBe(loadsBefore);
+    expect(engine.setQueue).not.toHaveBeenCalled();
+  });
+
+  it('returns neutral values from cache reads and resolves session calls', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    await player.dispose();
+
+    expect(player.getCacheSize()).toBe(0);
+    expect(player.isCached('https://example.com/a.mp3')).toBe(false);
+    await expect(player.clearCache()).resolves.toBeUndefined();
+    await expect(player.activateSession()).resolves.toBeUndefined();
+    await expect(player.deactivateSession()).resolves.toBeUndefined();
+  });
+
+  it('keeps the raw engine escape hatch throwing after disposal', async () => {
+    const aviation = createTestAviation();
+    const player = await aviation.createPlayer({ id: 'main' });
+    await player.dispose();
+
+    const getEngine = () => player.engine;
+    expect(getEngine).toThrow(AviationError);
+    try {
+      getEngine();
+    } catch (e) {
+      expect((e as AviationErrorType).code).toBe('NOT_READY');
+    }
   });
 });

@@ -18,6 +18,14 @@ import NitroModules
  * Observation: NotificationCenter only. No KVO.
  */
 class HybridAudioSession: HybridAudioSessionSpec {
+    /// Session category/mode mutations abort in-flight items spuriously;
+    /// decoders use this to tell transient route churn from real failures.
+    /// Consumers MUST gate recovery on item health (a failed item cannot
+    /// be recovered by re-playing), so unrelated sessions' config calls
+    /// never mask genuine errors. Process-wide by design: the category is
+    /// an app-global resource.
+    nonisolated(unsafe) static var lastCategoryChangeAt = Date.distantPast
+
     // MARK: - HybridObject
 
     var memorySize: Int {
@@ -73,10 +81,22 @@ class HybridAudioSession: HybridAudioSessionSpec {
             if config.allowBluetooth == true { categoryOptions.insert(.allowBluetoothA2DP) }
             if config.allowAirPlay == true { categoryOptions.insert(.allowAirPlay) }
 
+            Self.lastCategoryChangeAt = Date()
+
             let avCategory = mapCategory(config.category ?? .playback)
             let avMode = mapMode(config.mode ?? .default)
 
+            if avCategory == .playAndRecord {
+                // Without this, iOS routes ALL output to the receiver
+                // (earpiece) for as long as the session is record-capable —
+                // playback becomes near-silent even for newly started
+                // players. Apple's documented pairing for "record while the
+                // user still hears the speaker".
+                categoryOptions.insert(.defaultToSpeaker)
+            }
+
             try session.setCategory(avCategory, mode: avMode, options: categoryOptions)
+            Self.lastCategoryChangeAt = Date()
             currentCategory = config.category ?? .playback
             currentMode = config.mode ?? .default
         }

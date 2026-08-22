@@ -78,45 +78,30 @@ extension HybridPlaybackEngine {
                 // cache-aware assets reference deleted files. These stale items cause
                 // AVPlayer to fail with -12860 because the resource loader delegate
                 // can't serve data from a stale asset.
-                let useWarmPool: Bool
+                let request = DecoderLoadRequest(
+                    uri: ctx.uri,
+                    headers: ctx.nativeItem?.headers,
+                    startPositionMs: ctx.nativeItem?.startPositionMs,
+                    endPositionMs: ctx.nativeItem?.endPositionMs
+                )
                 if let warmItem = ctx.preloadedItem,
                    let warmAsset = warmItem.asset as? AVURLAsset,
                    cacheAdapter.isCached(uri: ctx.uri)
                 {
-                    decoder.handleLoad(
-                        asset: warmAsset,
-                        startPositionMs: ctx.nativeItem?.startPositionMs,
-                        endPositionMs: ctx.nativeItem?.endPositionMs,
-                        contentKeySession: ctx.contentKeySession
-                    )
-                    useWarmPool = true
-                } else {
-                    useWarmPool = false
+                    request.preparedAsset = warmAsset
                 }
-                if !useWarmPool {
-                    // Asset creation: use prepared asset from cache interceptor, or create plain
-                    let asset: AVURLAsset
-                    if let prepared = ctx.preparedAsset {
-                        asset = prepared
-                    } else {
-                        // Non-cached content (DRM, live, or cache disabled): create plain AVURLAsset
-                        guard let url = URL(string: ctx.uri) else { return }
-                        var opts: [String: Any]? = nil
-                        if let headers = ctx.nativeItem?.headers, !headers.isEmpty {
-                            opts = ["AVURLAssetHTTPHeaderFieldsKey": headers]
-                        }
-                        asset = opts != nil ? AVURLAsset(url: url, options: opts!) : AVURLAsset(url: url)
-                    }
-
-                    decoder.handleLoad(
-                        asset: asset,
-                        startPositionMs: ctx.nativeItem?.startPositionMs,
-                        endPositionMs: ctx.nativeItem?.endPositionMs,
-                        contentKeySession: ctx.contentKeySession
-                    )
+                // Cache interceptor's prepared asset (resource-loader-backed)
+                // applies when the warm pool didn't supply one.
+                if request.preparedAsset == nil {
+                    request.preparedAsset = ctx.preparedAsset
                 }
+                // DRM session applies on every path: FairPlay registration
+                // must precede player-item creation.
+                request.contentKeySession = ctx.contentKeySession
 
-                nowPlayingAdapter.setAVPlayerForAdMode(decoder.avPlayer)
+                decoder.handleLoad(request)
+
+                nowPlayingAdapter.setAVPlayerForAdMode(avDecoder?.avPlayer)
             }
 
         case AVIATION_CMD_DECODER_PLAY:
@@ -410,35 +395,34 @@ extension HybridPlaybackEngine {
                 entry.callback()
             }
 
-        case AVIATION_EVT_CACHE_HIT:
-            let uri = String(cCharArray: event.cacheUri)
-            let metric = PlaybackMetricEvent(type: .cachehit, uri: uri, bytes: Double(event.cacheBytes), layer: nil, durationMs: nil, source: nil, error: nil)
-            for entry in snapshot(\.playbackMetricEntries) {
-                entry.callback(metric)
-            }
-
-        case AVIATION_EVT_CACHE_MISS:
-            let uri = String(cCharArray: event.cacheUri)
-            let metric = PlaybackMetricEvent(type: .cachemiss, uri: uri, bytes: nil, layer: nil, durationMs: nil, source: nil, error: nil)
-            for entry in snapshot(\.playbackMetricEntries) {
-                entry.callback(metric)
-            }
-
-        case AVIATION_EVT_PRELOAD_STARTED:
-            let uri = String(cCharArray: event.preloadUri)
-            let layer = Double(event.preloadLayer)
-            let metric = PlaybackMetricEvent(type: .preloadstarted, uri: uri, bytes: nil, layer: layer, durationMs: nil, source: nil, error: nil)
-            for entry in snapshot(\.playbackMetricEntries) {
-                entry.callback(metric)
-            }
-
-        case AVIATION_EVT_PRELOAD_COMPLETED:
-            let uri = String(cCharArray: event.preloadUri)
-            let layer = Double(event.preloadLayer)
-            let durationMs = Double(event.preloadDurationMs)
-            let metric = PlaybackMetricEvent(type: .preloadcompleted, uri: uri, bytes: nil, layer: layer, durationMs: durationMs, source: nil, error: nil)
-            for entry in snapshot(\.playbackMetricEntries) {
-                entry.callback(metric)
+        case AVIATION_EVT_EXTENSION:
+            // Feature telemetry (cache/preload) also feeds the metric
+            // channel; ads flow through the generic forwarder only.
+            let ext = event.extension
+            let uri = String(cCharArray: ext.text)
+            switch ext.code {
+            case AviationExtCode.cacheHit:
+                let metric = PlaybackMetricEvent(type: .cachehit, uri: uri, bytes: Double(AviationExt.value(ext, 0)), layer: nil, durationMs: nil, source: nil, error: nil)
+                for entry in snapshot(\.playbackMetricEntries) {
+                    entry.callback(metric)
+                }
+            case AviationExtCode.cacheMiss:
+                let metric = PlaybackMetricEvent(type: .cachemiss, uri: uri, bytes: nil, layer: nil, durationMs: nil, source: nil, error: nil)
+                for entry in snapshot(\.playbackMetricEntries) {
+                    entry.callback(metric)
+                }
+            case AviationExtCode.preloadStarted:
+                let metric = PlaybackMetricEvent(type: .preloadstarted, uri: uri, bytes: nil, layer: Double(AviationExt.value(ext, 0)), durationMs: nil, source: nil, error: nil)
+                for entry in snapshot(\.playbackMetricEntries) {
+                    entry.callback(metric)
+                }
+            case AviationExtCode.preloadCompleted:
+                let metric = PlaybackMetricEvent(type: .preloadcompleted, uri: uri, bytes: nil, layer: Double(AviationExt.value(ext, 0)), durationMs: Double(AviationExt.value(ext, 1)), source: nil, error: nil)
+                for entry in snapshot(\.playbackMetricEntries) {
+                    entry.callback(metric)
+                }
+            default:
+                break
             }
 
         default:
@@ -449,7 +433,8 @@ extension HybridPlaybackEngine {
     // MARK: - Generic domain-event forwarder
 
     /// C ordinal -> JSI enum via the camelCase vocabulary shared with the
-    /// generated Kotlin DomainEvents table.
+    /// generated Kotlin DomainEvents table. Extension telemetry has no
+    /// direct JS name — it is decoded per code in buildJsExtensionEvent.
     private func jsDomainEventType(_ type: Int32) -> DomainEventType? {
         switch AviationDomainEventType(rawValue: UInt32(type)) {
         case AVIATION_EVT_STATE_CHANGED: DomainEventType(fromString: "stateChanged")
@@ -464,21 +449,6 @@ extension HybridPlaybackEngine {
         case AVIATION_EVT_RATE_CHANGED: DomainEventType(fromString: "rateChanged")
         case AVIATION_EVT_VOLUME_CHANGED: DomainEventType(fromString: "volumeChanged")
         case AVIATION_EVT_MUTED_CHANGED: DomainEventType(fromString: "mutedChanged")
-        case AVIATION_EVT_AD_BREAK_STARTED: DomainEventType(fromString: "adBreakStarted")
-        case AVIATION_EVT_AD_BREAK_ENDED: DomainEventType(fromString: "adBreakEnded")
-        case AVIATION_EVT_AD_STARTED: DomainEventType(fromString: "adStarted")
-        case AVIATION_EVT_AD_COMPLETED: DomainEventType(fromString: "adCompleted")
-        case AVIATION_EVT_AD_PROGRESS: DomainEventType(fromString: "adProgress")
-        case AVIATION_EVT_AD_SKIPPED: DomainEventType(fromString: "adSkipped")
-        case AVIATION_EVT_AD_TAPPED: DomainEventType(fromString: "adTapped")
-        case AVIATION_EVT_AD_ERROR: DomainEventType(fromString: "adError")
-        case AVIATION_EVT_AD_BUFFERING: DomainEventType(fromString: "adBuffering")
-        case AVIATION_EVT_ALL_ADS_COMPLETED: DomainEventType(fromString: "allAdsCompleted")
-        case AVIATION_EVT_CACHE_HIT: DomainEventType(fromString: "cacheHit")
-        case AVIATION_EVT_CACHE_MISS: DomainEventType(fromString: "cacheMiss")
-        case AVIATION_EVT_PRELOAD_STARTED: DomainEventType(fromString: "preloadStarted")
-        case AVIATION_EVT_PRELOAD_COMPLETED: DomainEventType(fromString: "preloadCompleted")
-        case AVIATION_EVT_TTFF: DomainEventType(fromString: "ttff")
         case AVIATION_EVT_BITRATE_CHANGED: DomainEventType(fromString: "bitrateChanged")
         case AVIATION_EVT_INTERRUPTION: DomainEventType(fromString: "interruption")
         default: nil
@@ -545,9 +515,90 @@ extension HybridPlaybackEngine {
         TtffSource(fromString: raw == "warm_pool" ? "warmPool" : (raw == "cache_hit" ? "cacheHit" : "cold"))
     }
 
+    /// Extension code -> JS type name. Must stay in step with ExtCodes.kt
+    /// (generated) and the DomainEventType union in types.nitro.ts.
+    private func jsExtensionType(_ code: Int32) -> DomainEventType? {
+        switch code {
+        case AviationExtCode.adBreakStarted: DomainEventType(fromString: "adBreakStarted")
+        case AviationExtCode.adBreakEnded: DomainEventType(fromString: "adBreakEnded")
+        case AviationExtCode.adStarted: DomainEventType(fromString: "adStarted")
+        case AviationExtCode.adCompleted: DomainEventType(fromString: "adCompleted")
+        case AviationExtCode.adProgress: DomainEventType(fromString: "adProgress")
+        case AviationExtCode.adSkipped: DomainEventType(fromString: "adSkipped")
+        case AviationExtCode.adTapped: DomainEventType(fromString: "adTapped")
+        case AviationExtCode.adError: DomainEventType(fromString: "adError")
+        case AviationExtCode.adBuffering: DomainEventType(fromString: "adBuffering")
+        case AviationExtCode.allAdsCompleted: DomainEventType(fromString: "allAdsCompleted")
+        case AviationExtCode.cacheHit: DomainEventType(fromString: "cacheHit")
+        case AviationExtCode.cacheMiss: DomainEventType(fromString: "cacheMiss")
+        case AviationExtCode.preloadStarted: DomainEventType(fromString: "preloadStarted")
+        case AviationExtCode.preloadCompleted: DomainEventType(fromString: "preloadCompleted")
+        case AviationExtCode.ttff: DomainEventType(fromString: "ttff")
+        default: nil
+        }
+    }
+
+    /// Decode adapter telemetry into its JS payload shape. Slot conventions
+    /// in aviation_extension_events.h; must mirror buildJsExtensionEvent on
+    /// Android (HybridPlaybackEngine.kt).
+    @discardableResult
+    private func buildJsExtensionEvent(_ ext: AviationExtensionEvent) -> DomainEvent? {
+        guard let eventType = jsExtensionType(ext.code) else { return nil }
+        let nonEmpty: (String) -> String? = { $0.isEmpty ? nil : $0 }
+        let double = { slot in Double(bitPattern: UInt64(bitPattern: AviationExt.value(ext, slot))) }
+
+        if ext.code >= AviationExtCode.adFamilyFirst,
+           ext.code <= AviationExtCode.adFamilyLast
+        {
+            return jsDomainEvent(
+                type: eventType,
+                queueIndex: 0,
+                error: nonEmpty(String(cCharArray: ext.aux)),
+                adBreakIndex: double(0),
+                adBreakTimeMs: double(1),
+                totalAdsInBreak: double(2),
+                adId: nonEmpty(String(cCharArray: ext.text)),
+                adTitle: nonEmpty(String(cCharArray: ext.detail)),
+                adDurationMs: double(3),
+                adCurrentMs: double(4),
+                adIndexInBreak: double(5),
+                isSkippable: ext.flags & AviationExtCode.flagAdSkippable != 0,
+                skipOffsetMs: double(6)
+            )
+        }
+
+        switch ext.code {
+        case AviationExtCode.cacheHit:
+            return jsDomainEvent(type: eventType, uri: String(cCharArray: ext.text), bytes: double(0))
+        case AviationExtCode.cacheMiss:
+            return jsDomainEvent(type: eventType, uri: String(cCharArray: ext.text))
+        case AviationExtCode.preloadStarted:
+            return jsDomainEvent(
+                type: eventType,
+                uri: String(cCharArray: ext.text),
+                layer: double(0)
+            )
+        case AviationExtCode.preloadCompleted:
+            return jsDomainEvent(
+                type: eventType,
+                uri: String(cCharArray: ext.text),
+                layer: double(0),
+                durationMs: double(1)
+            )
+        case AviationExtCode.ttff:
+            return jsDomainEvent(
+                type: eventType,
+                uri: String(cCharArray: ext.text),
+                durationMs: double(0),
+                source: jsTtffSource(String(cCharArray: ext.detail))
+            )
+        default:
+            return nil
+        }
+    }
+
     private func buildJsDomainEvent(_ event: AviationDomainEvent) -> DomainEvent? {
         guard let eventType = jsDomainEventType(event.type) else { return nil }
-        let nonEmpty: (String) -> String? = { $0.isEmpty ? nil : $0 }
         let sourceNames = ["none", "queue", "direct", "external"]
 
         switch AviationDomainEventType(rawValue: UInt32(event.type)) {
@@ -604,39 +655,6 @@ extension HybridPlaybackEngine {
         case AVIATION_EVT_MUTED_CHANGED:
             return jsDomainEvent(type: eventType, muted: event.muted)
 
-        case AVIATION_EVT_CACHE_HIT:
-            return jsDomainEvent(
-                type: eventType,
-                uri: String(cCharArray: event.cacheUri),
-                bytes: Double(event.cacheBytes)
-            )
-
-        case AVIATION_EVT_CACHE_MISS:
-            return jsDomainEvent(type: eventType, uri: String(cCharArray: event.cacheUri))
-
-        case AVIATION_EVT_PRELOAD_STARTED:
-            return jsDomainEvent(
-                type: eventType,
-                uri: String(cCharArray: event.preloadUri),
-                layer: Double(event.preloadLayer)
-            )
-
-        case AVIATION_EVT_PRELOAD_COMPLETED:
-            return jsDomainEvent(
-                type: eventType,
-                uri: String(cCharArray: event.preloadUri),
-                layer: Double(event.preloadLayer),
-                durationMs: Double(event.preloadDurationMs)
-            )
-
-        case AVIATION_EVT_TTFF:
-            return jsDomainEvent(
-                type: eventType,
-                uri: String(cCharArray: event.ttffUri),
-                durationMs: Double(event.ttffMs),
-                source: jsTtffSource(String(cCharArray: event.ttffSource))
-            )
-
         case AVIATION_EVT_BITRATE_CHANGED:
             return jsDomainEvent(
                 type: eventType,
@@ -657,22 +675,11 @@ extension HybridPlaybackEngine {
                 resumePolicy: AviationInterruptionMode(fromString: policyName)
             )
 
+        case AVIATION_EVT_EXTENSION:
+            return buildJsExtensionEvent(event.extension)
+
         default:
-            return jsDomainEvent(
-                type: eventType,
-                queueIndex: Double(event.queueIndex),
-                error: nonEmpty(String(cCharArray: event.adErrorMessage)),
-                adBreakIndex: Double(event.adBreakInfo.breakIndex),
-                adBreakTimeMs: event.adBreakInfo.breakTimeMs,
-                totalAdsInBreak: Double(event.adBreakInfo.totalAdsInBreak),
-                adId: nonEmpty(String(cCharArray: event.adInfo.adId)),
-                adTitle: nonEmpty(String(cCharArray: event.adInfo.title)),
-                adDurationMs: event.adInfo.durationMs,
-                adCurrentMs: event.adInfo.currentMs,
-                adIndexInBreak: Double(event.adInfo.adIndexInBreak),
-                isSkippable: event.adInfo.isSkippable,
-                skipOffsetMs: event.adInfo.skipOffsetMs
-            )
+            return nil
         }
     }
 

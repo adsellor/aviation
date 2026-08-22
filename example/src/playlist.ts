@@ -1,4 +1,5 @@
 import type { MediaItemConfig } from '@react-native-aviation/core';
+import { Platform } from 'react-native';
 
 export type PlaylistEntry = MediaItemConfig & {
   id: string;
@@ -20,7 +21,7 @@ export const PLAYLIST: PlaylistEntry[] = [
     artist: 'Blender Foundation',
     album: 'Open Movie Collection',
     artworkUri: 'https://picsum.photos/seed/aviation-bunny/900/900',
-    duration: 60000,
+    duration: 634000,
   },
   {
     id: 'helix-1',
@@ -91,6 +92,35 @@ export const PLAYLIST: PlaylistEntry[] = [
     album: 'Demo Signals',
     artworkUri: 'https://picsum.photos/seed/aviation-helix-three/900/900',
     duration: 343000,
+  },
+  {
+    id: 'live',
+    kind: 'video',
+    accent: '#5ad1ff',
+    energy: 'Video LIVE',
+    uri: 'https://dwamdstream102.akamaized.net/hls/live/2015525/dwstream102/index.m3u8',
+    mediaType: 'videoLive',
+    mimeType: 'application/x-mpegURL',
+    title: 'DW Live',
+    artist: 'Deutsche Welle',
+    album: 'Live',
+    artworkUri: 'https://picsum.photos/seed/aviation-live/900/900',
+  },
+  {
+    id: 'live-local',
+    kind: 'video',
+    accent: '#9ef0ff',
+    energy: 'Video LIVE (local fixture)',
+    uri:
+      Platform.OS === 'android'
+        ? 'http://10.0.2.2:9090/live/index.m3u8'
+        : 'http://localhost:9090/live/index.m3u8',
+    mediaType: 'videoLive',
+    mimeType: 'application/x-mpegURL',
+    title: 'Live (local fixture)',
+    artist: 'Aviation E2E',
+    album: 'Live',
+    artworkUri: 'https://picsum.photos/seed/aviation-live-local/900/900',
   },
 ];
 

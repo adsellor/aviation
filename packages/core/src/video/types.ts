@@ -1,6 +1,7 @@
-import type { DrmType } from '@react-native-aviation/core';
+import type { DrmType, VideoMediaType } from '../specs/types.nitro';
 
-export type VideoMediaType = 'videoOnDemand' | 'videoLive';
+export type { VideoMediaType };
+
 
 export interface VideoSource {
   uri: string;

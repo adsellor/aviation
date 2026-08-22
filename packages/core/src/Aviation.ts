@@ -1,6 +1,6 @@
 import { AudioSession } from './imperative/AudioSession';
 import { PlaybackEngine } from './imperative/PlaybackEngine';
-import { MediaItem, isMediaItem } from './imperative/MediaItem';
+import { toMediaItem, type MediaSource } from './imperative/MediaItem';
 import {
   createAviationStore,
   type AviationCacheEvent,
@@ -48,6 +48,7 @@ import {
 } from './services/audioFocus';
 import {
   createAviationLogger,
+  devWarn,
   type AviationLogger,
   type LogLevel,
 } from './logger';
@@ -118,6 +119,18 @@ export interface Aviation {
   dispose(): Promise<void>;
 }
 
+/**
+ * A single player instance: one engine, one store, one audio-focus claim.
+ *
+ * Lifecycle tolerance: once a player is disposed (or its setup failed),
+ * transport, queue, configuration, cache, and preload calls degrade to a
+ * dev-only warning plus a no-op instead of throwing. The typical caller is
+ * an async UI callback racing unmount/dispose; forcing every call site into
+ * try/catch turns one lifecycle fact into N error paths, so late commands
+ * are dropped exactly like stale native callbacks. Raw native access via
+ * `engine` / `session` still throws — that is an explicit escape hatch for
+ * plugins and view bindings, and callers there need the real object.
+ */
 export interface AviationPlayer {
   readonly id: string;
   readonly store: AviationStore;
@@ -131,6 +144,15 @@ export interface AviationPlayer {
   hasPlugin(name: string): boolean;
   getPluginStatus(name: string): PluginStatus;
   setQueue(options: SetQueueOptions): Promise<void>;
+  /** Load a media item without playing it. */
+  load(source: MediaSource): Promise<void>;
+  /** Load a media item and begin playback. */
+  loadAndPlay(source: MediaSource): Promise<void>;
+  /**
+   * Position the queue at `index`, playing immediately only when `autoPlay`
+   * is true (default). Resolves when the item has loaded.
+   */
+  skipToIndex(index: number, autoPlay?: boolean): Promise<void>;
   activateSession(): Promise<void>;
   deactivateSession(): Promise<void>;
   dispose(): Promise<void>;
@@ -234,7 +256,6 @@ class AviationPlayerImpl implements AviationPlayer {
   private lifecycleState: PlayerLifecycleState = 'idle';
   private setupPromise: Promise<void> | null = null;
   private teardownPromise: Promise<void> | null = null;
-  private sessionActivated = false;
   private readyWaiters: ReadyWaiter[] = [];
   private lastSetupError: Error | null = null;
   private autoDeactivateOnQueueEnd = true;
@@ -329,14 +350,11 @@ class AviationPlayerImpl implements AviationPlayer {
       const session = this.sessionRef;
       const engine = this.engineRef;
       const generation = this.nextNativeCallbackGeneration();
+      // Activation truth lives on the handle (handle.isActive) — no JS
+      // shadow copy that can drift from it.
       this.audioFocusHandle = this.services.audioFocus.createHandle({
         playerId: this.id,
         session,
-        onActiveChanged: (active) => {
-          if (this.sessionRef === session) {
-            this.sessionActivated = active;
-          }
-        },
       });
 
       if (!deferActivation) {
@@ -352,9 +370,10 @@ class AviationPlayerImpl implements AviationPlayer {
       if (options.interruptionMode) {
         engine.setInterruptionMode(options.interruptionMode);
       }
-      if (options.becomingNoisyBehavior) {
-        engine.setBecomingNoisyBehavior(options.becomingNoisyBehavior);
-      }
+      // Always sent, not just when overridden: the documented 'pause' default
+      // must come from one place (here), not from per-platform native
+      // defaults that can drift from it.
+      engine.setBecomingNoisyBehavior(options.becomingNoisyBehavior ?? 'pause');
 
       this.wireNativeCallbacks(engine, generation);
       this.remoteCommands.wire(engine, () =>
@@ -432,7 +451,6 @@ class AviationPlayerImpl implements AviationPlayer {
     this.engineRef = null;
     this.sessionRef = null;
     this.audioFocusHandle = null;
-    this.sessionActivated = false;
     this.autoDeactivateOnQueueEnd = true;
     this.ads.releaseController();
     this.outputs.resetState();
@@ -488,7 +506,6 @@ class AviationPlayerImpl implements AviationPlayer {
     this.engineRef = null;
     this.sessionRef = null;
     this.audioFocusHandle = null;
-    this.sessionActivated = false;
     this.autoDeactivateOnQueueEnd = true;
     this.remoteCommands.reset();
     this.outputs.resetState();
@@ -544,23 +561,15 @@ class AviationPlayerImpl implements AviationPlayer {
   }
 
   async activateSession(): Promise<void> {
-    if (!this.audioFocusHandle) {
-      throw new AviationError(
-        'INVALID_STATE',
-        `[Aviation:${this.id}] Player has no audio session.`
-      );
-    }
-    await this.audioFocusHandle.request();
+    const handle = this.liveOrWarn('activateSession', this.audioFocusHandle);
+    if (!handle) return;
+    await handle.request();
   }
 
   async deactivateSession(): Promise<void> {
-    if (!this.audioFocusHandle) {
-      throw new AviationError(
-        'INVALID_STATE',
-        `[Aviation:${this.id}] Player has no audio session.`
-      );
-    }
-    await this.audioFocusHandle.release();
+    const handle = this.liveOrWarn('deactivateSession', this.audioFocusHandle);
+    if (!handle) return;
+    await handle.release();
   }
 
   private async releaseAudioFocus(tag: string, message: string): Promise<void> {
@@ -600,22 +609,40 @@ class AviationPlayerImpl implements AviationPlayer {
     return this.remoteCommands.observe(command, callback);
   }
 
-  clearCache(): Promise<void> {
+  /**
+   * Guard for public commands on resources that die with the player.
+   * Returns the live resource, or null (with a dev-only warning) once the
+   * player is disposed or its setup failed. Late commands are lifecycle
+   * races, not usage errors, so they drop instead of throwing.
+   */
+  private liveOrWarn<T>(tag: string, resource: T | null): T | null {
+    if (resource !== null) return resource;
+    devWarn(
+      'player',
+      `${tag}() ignored — player '${this.id}' is ${this.lifecycleState}.`
+    );
+    return null;
+  }
+
+  async clearCache(): Promise<void> {
+    const engine = this.liveOrWarn('clearCache', this.engineRef);
+    if (!engine) return;
     this.log.debug('cache', 'clearing cache');
-    return this.getEngineOrThrow().clearCache();
+    await engine.clearCache();
   }
 
   getCacheSize(): number {
-    return this.getEngineOrThrow().getCacheSize();
+    return this.liveOrWarn('getCacheSize', this.engineRef)?.getCacheSize() ?? 0;
   }
 
   isCached(uri: string): boolean {
-    return this.getEngineOrThrow().isCached(uri);
+    return this.liveOrWarn('isCached', this.engineRef)?.isCached(uri) ?? false;
   }
 
   setCacheEnabled(enabled: boolean): void {
-    this.log.debug('cache', 'cache enabled changed', { enabled });
-    this.getEngineOrThrow().setCacheEnabled(enabled);
+    const engine = this.liveOrWarn('setCacheEnabled', this.engineRef);
+    engine?.setCacheEnabled(enabled);
+    if (engine) this.log.debug('cache', 'cache enabled changed', { enabled });
   }
 
   onCacheEvent(callback: (event: AviationCacheEvent) => void): () => void {
@@ -627,8 +654,9 @@ class AviationPlayerImpl implements AviationPlayer {
   }
 
   setInterruptionMode(mode: AviationInterruptionMode): void {
-    this.log.debug('interruption', 'interruption mode changed', { mode });
-    this.getEngineOrThrow().setInterruptionMode(mode);
+    const engine = this.liveOrWarn('setInterruptionMode', this.engineRef);
+    engine?.setInterruptionMode(mode);
+    if (engine) this.log.debug('interruption', 'interruption mode changed', { mode });
   }
 
   onInterruption(callback: (event: DomainEvent) => void): () => void {
@@ -640,10 +668,13 @@ class AviationPlayerImpl implements AviationPlayer {
   }
 
   setBecomingNoisyBehavior(behavior: BecomingNoisyBehavior): void {
-    this.log.debug('interruption', 'becoming-noisy behavior changed', {
-      behavior,
-    });
-    this.getEngineOrThrow().setBecomingNoisyBehavior(behavior);
+    const engine = this.liveOrWarn('setBecomingNoisyBehavior', this.engineRef);
+    engine?.setBecomingNoisyBehavior(behavior);
+    if (engine) {
+      this.log.debug('interruption', 'becoming-noisy behavior changed', {
+        behavior,
+      });
+    }
   }
 
   onDomainEvent(
@@ -664,21 +695,24 @@ class AviationPlayerImpl implements AviationPlayer {
   }
 
   preload(items: MediaItemHybrid[]): void {
+    const engine = this.liveOrWarn('preload', this.engineRef);
+    if (!engine) return;
     this.log.debug('preload', 'preloading items', { count: items.length });
-    this.getEngineOrThrow().preload(items);
+    engine.preload(items);
   }
 
   setPreloadConfig(config: PreloadConfig): void {
-    this.getEngineOrThrow().setPreloadConfig(config);
+    this.liveOrWarn('setPreloadConfig', this.engineRef)?.setPreloadConfig(config);
   }
 
   setPreloadEnabled(enabled: boolean): void {
-    this.log.debug('preload', 'preload enabled changed', { enabled });
-    this.getEngineOrThrow().setPreloadEnabled(enabled);
+    const engine = this.liveOrWarn('setPreloadEnabled', this.engineRef);
+    engine?.setPreloadEnabled(enabled);
+    if (engine) this.log.debug('preload', 'preload enabled changed', { enabled });
   }
 
   setBufferConfig(config: BufferConfig): void {
-    this.getEngineOrThrow().setBufferConfig(config);
+    this.liveOrWarn('setBufferConfig', this.engineRef)?.setBufferConfig(config);
   }
 
   setAdsController(controller: AdsController): void {
@@ -697,35 +731,60 @@ class AviationPlayerImpl implements AviationPlayer {
     return this.outputs.registerOutput(name, this.engineRef);
   }
 
+  async load(source: MediaSource): Promise<void> {
+    const engine = this.liveOrWarn('load', this.engineRef);
+    if (!engine) return;
+    await engine.load(toMediaItem(source));
+  }
+
+  async loadAndPlay(source: MediaSource): Promise<void> {
+    const engine = this.liveOrWarn('loadAndPlay', this.engineRef);
+    if (!engine) return;
+    await engine.loadAndPlay(toMediaItem(source));
+  }
+
+  async skipToIndex(index: number, autoPlay?: boolean): Promise<void> {
+    const engine = this.liveOrWarn('skipToIndex', this.engineRef);
+    if (!engine) return;
+    // The native primitive positions and loads the item, playing only when
+    // asked; either way the promise settles on the loading -> ready transition.
+    await engine.skipToIndex(index, autoPlay ?? true);
+  }
+
   async play(): Promise<void> {
-    await this.getEngineOrThrow().play();
+    const engine = this.liveOrWarn('play', this.engineRef);
+    if (engine) await engine.play();
   }
 
   async pause(): Promise<void> {
-    await this.getEngineOrThrow().pause();
+    const engine = this.liveOrWarn('pause', this.engineRef);
+    if (engine) await engine.pause();
   }
 
   async stop(): Promise<void> {
-    await this.getEngineOrThrow().stop();
+    const engine = this.liveOrWarn('stop', this.engineRef);
+    if (engine) await engine.stop();
   }
 
   async seekTo(positionMs: number): Promise<void> {
-    await this.getEngineOrThrow().seekTo(positionMs);
+    const engine = this.liveOrWarn('seekTo', this.engineRef);
+    if (engine) await engine.seekTo(positionMs);
   }
 
   async skipToNext(): Promise<void> {
-    await this.getEngineOrThrow().skipToNext();
+    const engine = this.liveOrWarn('skipToNext', this.engineRef);
+    if (engine) await engine.skipToNext();
   }
 
   async skipToPrevious(): Promise<void> {
-    await this.getEngineOrThrow().skipToPrevious();
+    const engine = this.liveOrWarn('skipToPrevious', this.engineRef);
+    if (engine) await engine.skipToPrevious();
   }
 
   private async applyQueue(options: SetQueueOptions): Promise<void> {
-    const engine = this.getEngineOrThrow();
-    const hybrids = options.items.map((item) =>
-      isMediaItem(item) ? item : MediaItem.create(item)
-    );
+    const engine = this.liveOrWarn('setQueue', this.engineRef);
+    if (!engine) return;
+    const hybrids = options.items.map(toMediaItem);
     engine.setQueue(hybrids);
 
     const autoPlay = options.autoPlay ?? false;
@@ -753,22 +812,20 @@ class AviationPlayerImpl implements AviationPlayer {
     engine.onStateChange((state) => {
       if (!this.isCurrentNativeCallback(engine, generation)) return;
 
+      const focusHandle = this.audioFocusHandle;
       if (
-        !this.sessionActivated &&
-        this.audioFocusHandle &&
+        focusHandle &&
+        !focusHandle.isActive &&
         (state === 'loading' || state === 'playing' || state === 'buffering')
       ) {
-        const handle = this.audioFocusHandle;
-        this.sessionActivated = true;
-        handle.request().catch((e) => {
+        focusHandle.request().catch((e) => {
           if (
             !this.isCurrentNativeCallback(engine, generation) ||
-            this.audioFocusHandle !== handle
+            this.audioFocusHandle !== focusHandle
           ) {
             return;
           }
 
-          this.sessionActivated = false;
           this.log.warn('engine', 'lazy audio session activation failed', {
             error: e,
           });
@@ -820,8 +877,7 @@ class AviationPlayerImpl implements AviationPlayer {
 
       if (
         this.autoDeactivateOnQueueEnd &&
-        this.sessionActivated &&
-        this.audioFocusHandle
+        this.audioFocusHandle?.isActive
       ) {
         const handle = this.audioFocusHandle;
         handle.release().catch((e) => {

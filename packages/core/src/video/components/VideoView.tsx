@@ -1,13 +1,21 @@
 import { createElement, useEffect, useState, type RefObject } from 'react';
-import { Modal, StyleSheet, View, type ViewProps } from 'react-native';
-import { getHostComponent } from 'react-native-nitro-modules';
-import { devWarn, useAviationPlayer } from '@react-native-aviation/core';
+import type { ViewProps } from 'react-native';
+type ReactNative = typeof import('react-native');
+
+// react-native and react-native-nitro-modules are required lazily so the
+// package barrel stays importable in non-RN test environments.
+function rn(): ReactNative {
+  // biome-ignore lint: no ESM interop for these packages under bun test
+  return require('react-native') as ReactNative;
+}
+import { devWarn } from '../../logger';
+import { useAviationPlayer } from '../../AviationContext';
 import type {
-  AviationPlayer,
   VideoTrackSelection,
   SubtitleTrackSelection,
   AudioTrackSelection,
-} from '@react-native-aviation/core';
+} from '../../specs/types.nitro';
+import type { AviationPlayer } from '../../Aviation';
 import type {
   ResizeMode,
   SurfaceType,
@@ -15,16 +23,28 @@ import type {
   VideoSource,
 } from '../types';
 import type {
-  NitroVideoViewProps,
+  VideoViewProps as NitroVideoViewProps,
   VideoViewMethods,
-} from '@react-native-aviation/core';
-import { VideoViewConfig } from '@react-native-aviation/core';
+} from '../../specs/VideoView.nitro';
+import { VideoViewConfig } from '../../nitrogen-configs';
 import { useVideoViewCallbacks } from './useVideoViewCallbacks';
 
-const NativeVideoView = getHostComponent<NitroVideoViewProps, VideoViewMethods>(
-  'VideoView',
-  () => VideoViewConfig
-);
+type NativeVideoHost = ReturnType<
+  typeof import('react-native-nitro-modules').getHostComponent<
+    NitroVideoViewProps,
+    VideoViewMethods
+  >
+>;
+let nativeVideoViewHost: NativeVideoHost | null = null;
+function nativeVideoView(): NativeVideoHost {
+  nativeVideoViewHost ??= (
+    require('react-native-nitro-modules') as typeof import('react-native-nitro-modules')
+  ).getHostComponent<NitroVideoViewProps, VideoViewMethods>(
+    'VideoView',
+    () => VideoViewConfig
+  );
+  return nativeVideoViewHost;
+}
 
 export interface VideoViewRef {
   startPictureInPicture(): void;
@@ -117,7 +137,7 @@ export function VideoView({
         'video',
         `VideoView attached to player '${player.id}' without VideoPlugin.`,
         {
-          hint: "Add VideoPlugin from '@react-native-aviation/video' to createPlayer({ plugins }) for video-capable players.",
+          hint: "Add VideoPlugin from '@react-native-aviation/core' to createPlayer({ plugins }) for video-capable players.",
         }
       );
     }
@@ -132,6 +152,8 @@ export function VideoView({
     setIsFullscreen(false);
     onFullscreenExit?.();
   };
+
+  const RN = rn();
 
   const {
     pipStartCb,
@@ -150,7 +172,7 @@ export function VideoView({
 
   return (
     <>
-      {createElement(NativeVideoView, {
+      {createElement(nativeVideoView(), {
         ...viewProps,
         resizeMode,
         pipEnabled,
@@ -169,7 +191,7 @@ export function VideoView({
         hybridRef: hybridRefCb,
       })}
       {fullscreenControls != null && (
-        <Modal
+        <RN.Modal
           visible={isFullscreen}
           transparent
           animationType="none"
@@ -182,15 +204,20 @@ export function VideoView({
           ]}
           onRequestClose={() => {}}
         >
-          <View style={styles.fullscreenOverlay}>{fullscreenControls}</View>
-        </Modal>
+          <RN.View style={styles(RN).fullscreenOverlay}>
+            {fullscreenControls}
+          </RN.View>
+        </RN.Modal>
       )}
     </>
   );
 }
 
-const styles = StyleSheet.create({
-  fullscreenOverlay: {
-    flex: 1,
-  },
-});
+type FullscreenStyles = ReturnType<ReactNative['StyleSheet']['create']>;
+let fullscreenStyles: FullscreenStyles | null = null;
+function styles(rnModule: ReactNative): FullscreenStyles {
+  fullscreenStyles ??= rnModule.StyleSheet.create({
+    fullscreenOverlay: { flex: 1 },
+  });
+  return fullscreenStyles;
+}

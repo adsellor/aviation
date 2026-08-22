@@ -6,11 +6,17 @@ import {
   useRef,
   type RefObject,
 } from 'react';
-import { Platform } from 'react-native';
-import { callback } from 'react-native-nitro-modules';
-import type { PlaybackEngineInstance as PlaybackEngineHybrid } from '@react-native-aviation/core';
+type ReactNative = typeof import('react-native');
+function rn(): ReactNative {
+  return require('react-native') as ReactNative;
+}
+type NitroModules = typeof import('react-native-nitro-modules');
+function nitro(): NitroModules {
+  return require('react-native-nitro-modules') as NitroModules;
+}
+import type { PlaybackEngine as PlaybackEngineHybrid } from '../../specs/PlaybackEngine.nitro';
 import type { FullscreenConfig } from '../types';
-import type { NitroVideoView } from '@react-native-aviation/core';
+import type { VideoView as NitroVideoView } from '../../specs/VideoView.nitro';
 import type { VideoViewRef } from './VideoView';
 import {
   createVideoViewAttachmentState,
@@ -18,7 +24,7 @@ import {
   syncVideoViewAttachment,
 } from './videoViewAttachment';
 
-const NOOP_CALLBACK = callback(() => {});
+const makeNoopCallback = () => nitro().callback(() => {});
 
 type NitroVideoViewWithPipProbe = NitroVideoView & {
   isPipSupported?: () => boolean;
@@ -109,7 +115,7 @@ export function useVideoViewCallbacks(args: UseVideoViewCallbacksArgs) {
         hybridViewRef.current?.enterNativeFullscreen();
       },
       isPipSupported() {
-        if (Platform.OS === 'ios') return true;
+        if (rn().Platform.OS === 'ios') return true;
         const ref = hybridViewRef.current;
         return hasPipProbe(ref) ? ref.isPipSupported() : false;
       },
@@ -120,25 +126,25 @@ export function useVideoViewCallbacks(args: UseVideoViewCallbacksArgs) {
   // Memoize callback wrappers; without this every re-render (e.g. useMediaPosition at 10Hz)
   // creates new refs → Fabric updateProps loop.
   const pipStartCb = useMemo(
-    () => (onPipStart ? callback(onPipStart) : NOOP_CALLBACK),
+    () => (onPipStart ? nitro().callback(onPipStart) : makeNoopCallback()),
     [onPipStart]
   );
   const pipStopCb = useMemo(
-    () => (onPipStop ? callback(onPipStop) : NOOP_CALLBACK),
+    () => (onPipStop ? nitro().callback(onPipStop) : makeNoopCallback()),
     [onPipStop]
   );
   const fullscreenEnterCb = useMemo(
-    () => (onFullscreenEnter ? callback(onFullscreenEnter) : NOOP_CALLBACK),
+    () => (onFullscreenEnter ? nitro().callback(onFullscreenEnter) : makeNoopCallback()),
     [onFullscreenEnter]
   );
   const fullscreenExitCb = useMemo(
-    () => (onFullscreenExit ? callback(onFullscreenExit) : NOOP_CALLBACK),
+    () => (onFullscreenExit ? nitro().callback(onFullscreenExit) : makeNoopCallback()),
     [onFullscreenExit]
   );
 
   const hybridRefCb = useMemo(
     () =>
-      callback((ref: NitroVideoView | null) => {
+      nitro().callback((ref: NitroVideoView | null) => {
         if (hybridViewRef.current != null && hybridViewRef.current !== ref) {
           detachAttachedView();
         }

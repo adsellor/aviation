@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.annotation.OptIn
 import com.margelo.nitro.aviation.BuildConfig
+import com.margelo.nitro.aviation.bridge.ExtCodes
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
@@ -44,14 +45,12 @@ class CacheAdapter(private val appContext: Context, private val okHttpClient: Ok
     @Volatile
     var cacheEnabled: Boolean = false
 
-    /** Callback for emitting cache events through C event bus. Set by bridge. */
-    var cacheEventEmitter: ((type: Int, uri: String, bytes: Long) -> Unit)? = null
+    /** Callback for emitting cache events as extension telemetry. Set by bridge. */
+    var cacheEventEmitter: ((code: Int, uri: String, bytes: Long) -> Unit)? = null
 
     companion object {
         private const val CACHE_DIR_NAME = "aviation_media_cache"
         private const val DEFAULT_MAX_SIZE_BYTES = 256L * 1024 * 1024 // 256MB
-        private const val EVT_CACHE_HIT = 22  // AVIATION_EVT_CACHE_HIT
-        private const val EVT_CACHE_MISS = 23 // AVIATION_EVT_CACHE_MISS
 
         @Volatile
         private var simpleCache: SimpleCache? = null
@@ -115,9 +114,9 @@ class CacheAdapter(private val appContext: Context, private val okHttpClient: Ok
             val cachedBytes = try {
                 cache.getCachedBytes(contentUri, 0, Long.MAX_VALUE - 1)
             } catch (_: Exception) { 0L }
-            cacheEventEmitter?.invoke(EVT_CACHE_HIT, contentUri, cachedBytes)
+            cacheEventEmitter?.invoke(ExtCodes.CACHE_HIT, contentUri, cachedBytes)
         } else {
-            cacheEventEmitter?.invoke(EVT_CACHE_MISS, contentUri, 0)
+            cacheEventEmitter?.invoke(ExtCodes.CACHE_MISS, contentUri, 0)
         }
 
         // Create cache-aware upstream with per-request headers, wrap with cache factory

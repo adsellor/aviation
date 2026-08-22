@@ -26,6 +26,15 @@ Recommended defaults:
   interruption must not move your transport at all (the recorder package
   pairs well with this).
 
+Independent of interruption mode: **starting a recording always pauses
+playing aviation players** — capture competes with playback for the
+microphone, so the recorder's native start path pauses every live engine
+before it begins. This is not configurable. When the recording stops, each
+paused player resumes only if its own policy allows it: players in
+`'resume'` mode come back, `'pause'` and `'ignore'` players stay paused.
+The decision snapshots at record-start time, so switching modes mid-recording
+does not change the outcome.
+
 Every transition emits an event **regardless of mode** — even `'ignore'` — so
 telemetry and UI observe symmetrically.
 

@@ -1,4 +1,4 @@
-import type { AviationStore } from '../store';
+import type { AviationStoreReader } from '../store';
 import type { PlaybackEngine } from '../specs/PlaybackEngine.nitro';
 import type { AdsController } from '../specs/AdsController.nitro';
 import type { PlaybackOutputHandle } from '../ports/PlaybackOutput';
@@ -7,7 +7,6 @@ import type { RemoteCommand, RemoteCommandEvent } from '../specs/types.nitro';
 export interface PluginPlayer {
   readonly id: string;
   readonly engine: PlaybackEngine;
-  readonly store: AviationStore;
   /** Whether a plugin with the given name is registered (setup may still be running). */
   hasPlugin(name: string): boolean;
   getPluginStatus(name: string): PluginStatus;
@@ -25,7 +24,8 @@ export interface PluginPlayer {
 export interface PluginContext {
   readonly player: PluginPlayer;
   readonly engine: PlaybackEngine;
-  readonly store: AviationStore;
+  /** Read-only view: snapshots and subscriptions, never mutators. */
+  readonly store: AviationStoreReader;
 }
 
 export type PluginStatus = 'active' | 'failed' | 'absent';

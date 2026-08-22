@@ -61,6 +61,7 @@ class HybridAudioSession(private val context: Context) : HybridAudioSessionSpec(
     override val memorySize: Long get() = 128L
 
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        Log.d("Aviation.Focus", "focusChange=$focusChange hasCallback=${interruptionCallback != null}")
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {

@@ -1,9 +1,7 @@
 import { useMemo } from 'react';
 import { useAviationPlayer } from '../AviationContext';
-import { MediaItem, isMediaItem } from '../imperative/MediaItem';
 import { devWarn } from '../logger';
-import type { MediaItemConfig } from '../specs/types.nitro';
-import type { MediaItem as MediaItemInstance } from '../specs/MediaItem.nitro';
+import type { MediaSource } from '../imperative/MediaItem';
 import type { AviationPlayer } from '../Aviation';
 
 /**
@@ -12,16 +10,18 @@ import type { AviationPlayer } from '../Aviation';
  * This interface contains ONLY imperative action methods -- no reactive state.
  * Components that use only these actions will NOT re-render on playback state,
  * position, or current item changes.
+ *
+ * Every method routes through {@link AviationPlayer}; there is no second path
+ * to the native engine here.
  */
 export interface PlayerActions {
   /**
    * Start playback.
    *
    * - No arguments: resume current item.
-   * - String argument: create a MediaItem from the URI and play it.
-   * - Object argument: create a MediaItem from config and play it.
+   * - With a source argument: load it and start playing.
    */
-  play: (uriOrConfig?: string | MediaItemConfig) => Promise<void>;
+  play: (source?: MediaSource) => Promise<void>;
 
   /** Pause playback. No-op if not playing. */
   pause: () => Promise<void>;
@@ -57,35 +57,23 @@ export interface PlayerActions {
   skipToIndex: (index: number, autoPlay?: boolean) => Promise<void>;
 
   /**
-   * Load a MediaItem without starting playback.
+   * Load a media item without starting playback.
    *
-   * Accepts three forms — behavior differs between them:
-   * - `string` — treated as a bare URI. A `MediaItem` is created with no
-   *   metadata. Equivalent to `MediaItem.fromUri(uri)`.
-   * - `MediaItemConfig` — a plain config object with `uri`, `mediaType`,
-   *   and optional metadata. A `MediaItem` is created via the factory.
-   *   **`mediaType` is required** — omitting it causes undefined decoder
-   *   pipeline selection.
-   * - `MediaItemInstance` — a pre-created `MediaItem` HybridObject (e.g.
-   *   from `MediaItem.create()`). Used directly with no factory call.
-   *   Detected by the presence of a `dispose()` method.
+   * Accepts a bare URI string, a plain `MediaItemConfig`, or a pre-created
+   * MediaItem instance; see {@link MediaSource} for how each form is
+   * coerced.
    */
-  load: (
-    uriOrConfig: string | MediaItemConfig | MediaItemInstance
-  ) => Promise<void>;
+  load: (source: MediaSource) => Promise<void>;
 
   /**
-   * Load a MediaItem and begin playback.
+   * Load a media item and begin playback.
    *
    * Use this when you already have a MediaItem instance (e.g. from
    * the queue). For simple URI playback, prefer {@link play} instead.
    */
-  loadAndPlay: (item: MediaItemInstance) => Promise<void>;
+  loadAndPlay: (source: MediaSource) => Promise<void>;
 }
 
-// Returns a rejected promise with a dev warning when the engine isn't ready.
-// A fresh promise is created on each call so there is no module-level
-// unhandled rejection to suppress, and callers get a real stack trace.
 /**
  * React hook that returns ONLY imperative action methods for media playback.
  *
@@ -119,74 +107,43 @@ export function usePlayerActions(playerArg?: AviationPlayer): PlayerActions {
   // Return a stable actions object that never changes identity.
   const actions = useMemo<PlayerActions>(
     () => ({
-      play: async (uriOrConfig?: string | MediaItemConfig): Promise<void> => {
-        const engine = player.engine;
-        if (uriOrConfig === undefined) {
-          if (engine.state === 'idle') {
+      play: async (source?: MediaSource): Promise<void> => {
+        if (source === undefined) {
+          if (player.store.playbackState === 'idle') {
             devWarn(
               'actions',
-              'play() called with no arguments but engine is idle.',
+              'play() called with no arguments but the player is idle.',
               {
                 hint: 'Call load() first to load a media item, then play() to start playback.',
               }
             );
           }
-          // Player-level: routes to the receiver while casting.
           return player.play();
         }
 
         // No cast special-case here: a load goes to the engine, and the engine
         // redirects it to whichever output owns playback.
-        const item =
-          typeof uriOrConfig === 'string'
-            ? MediaItem.fromUri(uriOrConfig)
-            : MediaItem.create(uriOrConfig);
-        return engine.loadAndPlay(item);
+        return player.loadAndPlay(source);
       },
 
-      pause: async (): Promise<void> => {
-        return player.pause();
-      },
+      pause: (): Promise<void> => player.pause(),
 
-      stop: async (): Promise<void> => {
-        return player.stop();
-      },
+      stop: (): Promise<void> => player.stop(),
 
-      seekTo: async (positionMs: number): Promise<void> => {
-        return player.seekTo(positionMs);
-      },
+      seekTo: (positionMs: number): Promise<void> =>
+        player.seekTo(positionMs),
 
-      skipToNext: async (): Promise<void> => {
-        return player.skipToNext();
-      },
+      skipToNext: (): Promise<void> => player.skipToNext(),
 
-      skipToPrevious: async (): Promise<void> => {
-        return player.skipToPrevious();
-      },
+      skipToPrevious: (): Promise<void> => player.skipToPrevious(),
 
-      skipToIndex: async (index: number, autoPlay = true): Promise<void> => {
-        return player.engine.skipToIndex(index, autoPlay);
-      },
+      skipToIndex: (index: number, autoPlay?: boolean): Promise<void> =>
+        player.skipToIndex(index, autoPlay),
 
-      load: async (
-        uriOrConfig: string | MediaItemConfig | MediaItemInstance
-      ): Promise<void> => {
-        const engine = player.engine;
+      load: (source: MediaSource): Promise<void> => player.load(source),
 
-        if (isMediaItem(uriOrConfig)) {
-          return engine.load(uriOrConfig);
-        }
-
-        const item =
-          typeof uriOrConfig === 'string'
-            ? MediaItem.fromUri(uriOrConfig)
-            : MediaItem.create(uriOrConfig as MediaItemConfig);
-        return engine.load(item);
-      },
-
-      loadAndPlay: async (item: MediaItemInstance): Promise<void> => {
-        return player.engine.loadAndPlay(item);
-      },
+      loadAndPlay: (source: MediaSource): Promise<void> =>
+        player.loadAndPlay(source),
     }),
     [player]
   );

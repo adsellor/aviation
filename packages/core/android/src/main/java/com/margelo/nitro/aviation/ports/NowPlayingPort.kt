@@ -5,15 +5,17 @@ import com.margelo.nitro.aviation.NowPlayingInfo
 import com.margelo.nitro.aviation.RemoteCommand
 
 /**
- * NowPlayingPort — Hexagonal port interface for lock screen / notification
- * / Bluetooth now-playing display and remote command handling.
+ * NowPlayingPort — lock screen / notification / Bluetooth now-playing
+ * display and remote command handling.
  *
- * On Android, Media3's MediaSession handles most now-playing updates
- * automatically via the ForwardingPlayer. This port formalizes the
- * configuration and command interception interface.
+ * Unlike [DecoderPort], this is NOT a platform-agnostic port: its whole
+ * reason to exist is wrapping a Media3 session (ForwardingPlayer), so the
+ * `Player` parameter on attach() is deliberate. The engine reaches the
+ * player through its composition root, keeping every other layer free of
+ * Media3 types. If a second backend ever appears (e.g., legacy
+ * RemoteViews notifications), extract a narrower interface then.
  *
- * The default implementation is Media3SessionAdapter. This port can be
- * extracted to a separate package in the future.
+ * The default implementation is Media3SessionAdapter.
  */
 interface NowPlayingPort {
     // -- Remote Command Callback --

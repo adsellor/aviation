@@ -17,8 +17,16 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
+import androidx.media3.common.TrackSelectionOverride
 import com.margelo.nitro.aviation.SubtitleTrack
 import com.margelo.nitro.aviation.AudioTrack
+import com.margelo.nitro.aviation.AudioTrackSelection
+import com.margelo.nitro.aviation.AudioTrackSelectionType
+import com.margelo.nitro.aviation.SubtitleTrackSelection
+import com.margelo.nitro.aviation.SubtitleTrackSelectionType
+import com.margelo.nitro.aviation.VideoTrackSelection
+import com.margelo.nitro.aviation.VideoTrackSelectionType
+import com.margelo.nitro.aviation.ports.DecoderLoadRequest
 import androidx.media3.common.Player.REPEAT_MODE_OFF
 import androidx.media3.common.Player.REPEAT_MODE_ONE
 import androidx.media3.common.util.UnstableApi
@@ -105,7 +113,12 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
 
     // MARK: - ExoPlayer
 
-    override var exoPlayer: ExoPlayer? = null
+    /**
+     * The concrete player, exposed for the composition root's escape hatch
+     * (video surfaces, ads SDKs). Not part of [com.margelo.nitro.aviation.ports.DecoderPort]:
+     * the port speaks domain vocabulary only.
+     */
+    var exoPlayer: ExoPlayer? = null
         private set
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -260,11 +273,64 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
             }
         }
 
+        /** Stable, human-readable phrasing per PlaybackException family. */
+        private fun humanMessageFor(error: PlaybackException): String = when (error.errorCode) {
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "Network request failed"
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+            PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
+            PlaybackException.ERROR_CODE_IO_NO_PERMISSION,
+            PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED,
+            PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE -> "Media could not be read"
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+            PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE -> "Media server rejected the request"
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED -> "Video/audio decoding failed on this device"
+            PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED,
+            PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED -> "Audio output failed"
+            PlaybackException.ERROR_CODE_DRM_SCHEME_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_DRM_PROVISIONING_FAILED,
+            PlaybackException.ERROR_CODE_DRM_CONTENT_ERROR,
+            PlaybackException.ERROR_CODE_DRM_LICENSE_ACQUISITION_FAILED,
+            PlaybackException.ERROR_CODE_DRM_DISALLOWED_OPERATION,
+            PlaybackException.ERROR_CODE_DRM_SYSTEM_ERROR,
+            PlaybackException.ERROR_CODE_DRM_DEVICE_REVOKED,
+            PlaybackException.ERROR_CODE_DRM_LICENSE_EXPIRED -> "DRM license error"
+            else -> "Playback failed"
+        }
+
         override fun onPlayerError(error: PlaybackException) {
+            // A position behind the live window (stale back-seek, window
+            // shrunk by a manifest refresh) is transient by definition:
+            // Media3's documented remedy is to jump to the default position
+            // and re-prepare. playWhenReady is preserved, so in-flight
+            // playback resumes at the edge. Never surfaced as ERROR.
+            if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                val player = exoPlayer
+                if (player != null) {
+                    Log.i(TAG, "Behind live window — recovering to live edge")
+                    player.seekToDefaultPosition()
+                    player.prepare()
+                    callbackHandler.post {
+                        callbacks.onStateChanged?.invoke(DecoderState.BUFFERING)
+                    }
+                    startTimeUpdates()
+                    return
+                }
+            }
             syncCachedPositions()
             stopTimeUpdates()
-            val msg = error.localizedMessage ?: "Playback error"
+            // The API surface carries a concise, stable human message plus
+            // the machine code. ExoPlayer's own message is a renderer-level
+            // diagnostic dump (format tables, renderer indices) — valuable
+            // for debugging, hostile as a user-facing string — so it goes to
+            // the log, not across the bridge.
             val code = "PLAYER_ERROR_${error.errorCode}"
+            val msg = humanMessageFor(error)
+            Log.w(TAG, "Playback error $code: ${error.message} | media=${exoPlayer?.currentMediaItem?.localConfiguration?.uri}", error)
             callbackHandler.post {
                 callbacks.onError?.invoke(msg, code)
             }
@@ -334,6 +400,10 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
 
         val renderersFactory = DefaultRenderersFactory(context)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            // Retry the next registered decoder instance when one fails to
+            // initialize — emulator codecs occasionally claim support for
+            // profiles they then fail on.
+            .setEnableDecoderFallback(true)
             .setEnableDecoderFallback(true)
             .forceEnableMediaCodecAsynchronousQueueing()
         var builder = ExoPlayer.Builder(context, renderersFactory)
@@ -389,48 +459,36 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
     /**
      * DECODER_LOAD — Load a new media item.
      *
-     * Creates a Media3 MediaItem from the URI, applies headers/DRM/clipping/metadata,
-     * and prepares ExoPlayer. Does NOT start playback.
+     * Plays [DecoderLoadRequest.preparedMediaSource] verbatim when the warm
+     * pool supplied one (it already went through the full DRM+cache
+     * pipeline); otherwise builds a Media3 MediaItem from the URI, applies
+     * headers/DRM/clipping/metadata, and prepares ExoPlayer. Does NOT start
+     * playback either way.
      */
-    override fun handleLoad(
-        uri: String,
-        mimeType: String?,
-        headers: Map<String, String>?,
-        startPositionMs: Double?,
-        endPositionMs: Double?,
-        drmConfiguration: Media3MediaItem.DrmConfiguration?,
-        dataSourceFactory: DataSource.Factory?,
-        title: String?,
-        artist: String?,
-        album: String?,
-        artworkUri: String?
-    ) {
+    override fun handleLoad(request: DecoderLoadRequest) {
         mainHandler.post {
             if (released) return@post
+
+            request.preparedMediaSource?.let { source ->
+                ensurePlayerBuilt()
+                val player = exoPlayer ?: return@post
+                resetForNewSource(player)
+                player.setMediaSource(source)
+                player.prepare()
+                return@post
+            }
+
             ensurePlayerBuilt()
             val player = exoPlayer ?: return@post
-
-            // Reset ready flag
-            itemIsReady = false
-            stopTimeUpdates()
-
-            // Reset cached positions
-            cachedCurrentTimeMs = 0.0
-            cachedDurationMs = 0.0
-            cachedBufferedPositionMs = 0.0
-
-            // Reset ExoPlayer
-            if (player.playbackState == Player.STATE_ENDED || player.isPlaying) {
-                player.pause()
-            }
-            player.seekTo(0)
+            resetForNewSource(player)
 
             // Build Media3 MediaItem
             var media3Item = buildMedia3Item(
-                uri = uri, mimeType = mimeType,
-                startPositionMs = startPositionMs, endPositionMs = endPositionMs,
-                drmConfiguration = drmConfiguration,
-                title = title, artist = artist, album = album, artworkUri = artworkUri
+                uri = request.uri, mimeType = request.mimeType,
+                startPositionMs = request.startPositionMs, endPositionMs = request.endPositionMs,
+                drmConfiguration = request.drmConfiguration,
+                title = request.title, artist = request.artist, album = request.album,
+                artworkUri = request.artworkUri
             )
 
             // Allow ads adapters to attach AdsConfiguration to the MediaItem
@@ -440,10 +498,10 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
 
             // Build upstream OkHttp factory (always — headers may be present)
             val upstream = OkHttpDataSource.Factory(sharedOkHttpClient)
-            headers?.takeIf { it.isNotEmpty() }?.let { upstream.setDefaultRequestProperties(it) }
+            request.headers?.takeIf { it.isNotEmpty() }?.let { upstream.setDefaultRequestProperties(it) }
 
             // Use injected factory (cache-aware) or upstream directly
-            val effectiveFactory = dataSourceFactory ?: upstream
+            val effectiveFactory = request.dataSourceFactory ?: upstream
             val mediaSourceFactory = DefaultMediaSourceFactory(effectiveFactory)
             player.setMediaSource(mediaSourceFactory.createMediaSource(media3Item))
             player.prepare()
@@ -451,44 +509,22 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
     }
 
     /**
-     * Load a pre-constructed MediaSource directly (warm pool path).
-     * Skips item/source construction — the MediaSource is already prepared
-     * by PreloadAdapter through the full DRM+Cache pipeline.
+     * Shared prologue for every new source: drop ready state, time updates,
+     * cached positions, and any in-flight playback so the next prepare()
+     * starts from a clean slate.
      */
-    override fun handleLoadMediaSource(
-        mediaSource: Any,
-        startPositionMs: Double?,
-        endPositionMs: Double?,
-        title: String?,
-        artist: String?,
-        album: String?,
-        artworkUri: String?
-    ) {
-        mainHandler.post {
-            if (released) return@post
-            val source = mediaSource as? MediaSource ?: return@post
-            ensurePlayerBuilt()
-            val player = exoPlayer ?: return@post
+    private fun resetForNewSource(player: Player) {
+        itemIsReady = false
+        stopTimeUpdates()
 
-            // Reset ready flag
-            itemIsReady = false
-            stopTimeUpdates()
+        cachedCurrentTimeMs = 0.0
+        cachedDurationMs = 0.0
+        cachedBufferedPositionMs = 0.0
 
-            // Reset cached positions
-            cachedCurrentTimeMs = 0.0
-            cachedDurationMs = 0.0
-            cachedBufferedPositionMs = 0.0
-
-            // Reset ExoPlayer
-            if (player.playbackState == Player.STATE_ENDED || player.isPlaying) {
-                player.pause()
-            }
-            player.seekTo(0)
-
-            // Set the pre-built MediaSource directly
-            player.setMediaSource(source)
-            player.prepare()
+        if (player.playbackState == Player.STATE_ENDED || player.isPlaying) {
+            player.pause()
         }
+        player.seekTo(0)
     }
 
     /** DECODER_PLAY — Start or resume playback. */
@@ -514,7 +550,23 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
     override fun handleSeek(positionMs: Double) {
         mainHandler.post {
             if (released) return@post
-            exoPlayer?.seekTo(positionMs.toLong())
+            val player = exoPlayer ?: return@post
+            val target = positionMs.toLong()
+            val w = androidx.media3.common.Timeline.Window()
+            player.currentTimeline.getWindow(player.currentMediaItemIndex, w)
+            if (!w.isLive) {
+                player.seekTo(target)
+                return@post
+            }
+            // Live: seeking past the edge rides the edge; seeking behind
+            // the DVR span clamps into it. Raw out-of-window seeks are
+            // what ExoPlayer answers with BEHIND_LIVE_WINDOW.
+            val edge = w.defaultPositionMs
+            when {
+                target >= edge - 500 -> player.seekToDefaultPosition()
+                target < 0 -> player.seekTo(0)
+                else -> player.seekTo(target)
+            }
         }
     }
 
@@ -598,28 +650,56 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
 
     // MARK: - Sync property reads (for bridge getters)
 
-    /** Whether the current item is a live stream. */
+    /**
+     * Whether the current item is a live stream. `Window.isLive` is the
+     * platform truth — it is false for HLS VOD that merely carries
+     * program-date-time, which duration-based guesses misclassify as live
+     * and thereby break seek math (positions become edge-anchored).
+     */
     val isLiveStream: Boolean
         get() {
-            val dur = exoPlayer?.duration ?: return false
-            return dur == C.TIME_UNSET || dur == Long.MAX_VALUE
+            val player = exoPlayer ?: return false
+            val timeline = player.currentTimeline
+            if (timeline.isEmpty) return false
+            val w = androidx.media3.common.Timeline.Window()
+            timeline.getWindow(player.currentMediaItemIndex, w)
+            val dur = player.duration
+            return w.isLive || dur == C.TIME_UNSET
         }
 
-    /** Seekable range start in milliseconds. */
+    /**
+     * Seekable range start in milliseconds (window-relative).
+     *
+     * For live windows the live edge is `defaultPositionMs` and the DVR
+     * span is `windowDurationMs`, so the earliest seekable point is
+     * `edge - span` — NOT `defaultPositionMs` itself. Reporting the edge
+     * as the start made every back-seek compute a target behind the real
+     * window, which ExoPlayer rejects with BEHIND_LIVE_WINDOW.
+     */
     val seekableStartMs: Double
         get() {
             val player = exoPlayer ?: return 0.0
-            val window = player.currentTimeline
-            if (window.isEmpty) return 0.0
+            val timeline = player.currentTimeline
+            if (timeline.isEmpty) return 0.0
             val w = androidx.media3.common.Timeline.Window()
-            player.currentTimeline.getWindow(player.currentMediaItemIndex, w)
-            return if (w.isSeekable) (w.defaultPositionMs).toDouble() else 0.0
+            timeline.getWindow(player.currentMediaItemIndex, w)
+            // Window-relative coordinates start at the window's first
+            // seekable point, so 0 is the floor on both VOD and live;
+            // ExoPlayer clamps residual out-of-window seeks itself, and the
+            // adapter recovers BEHIND_LIVE_WINDOW if one slips through.
+            return 0.0
         }
 
-    /** Seekable range end in milliseconds. */
+    /** Seekable range end in milliseconds — the live edge for live windows. */
     val seekableEndMs: Double
         get() {
             val player = exoPlayer ?: return cachedDurationMs
+            val timeline = player.currentTimeline
+            if (!timeline.isEmpty) {
+                val w = androidx.media3.common.Timeline.Window()
+                timeline.getWindow(player.currentMediaItemIndex, w)
+                if (w.isLive) return w.defaultPositionMs.toDouble()
+            }
             val dur = player.duration
             return if (dur == C.TIME_UNSET) cachedDurationMs else dur.toDouble()
         }
@@ -935,5 +1015,119 @@ class ExoPlayerDecoderAdapter(private val context: Context) : com.margelo.nitro.
         builder.setMediaMetadata(metadata.build())
 
         return builder.build()
+    }
+
+    // ─── Track Selection ─────────────────────────────────────────────
+    //
+    // The policies below are what AUTO/DISABLED/LANGUAGE/INDEX *mean* on
+    // this decoder; the engine only forwards the JS-facing selection.
+
+    override fun handleSelectVideoTrack(selection: VideoTrackSelection) {
+        mainHandler.post {
+            val exo = exoPlayer ?: return@post
+            when (selection.type) {
+                VideoTrackSelectionType.AUTO -> {
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
+                        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                        .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                        .build()
+                }
+                VideoTrackSelectionType.DISABLED -> {
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+                        .build()
+                }
+                VideoTrackSelectionType.RESOLUTION -> {
+                    val height = selection.value?.toInt() ?: 0
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                        .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                        .setMaxVideoSize(Int.MAX_VALUE, height)
+                        .build()
+                }
+                VideoTrackSelectionType.INDEX -> {
+                    val flatIndex = selection.value?.toInt() ?: 0
+                    applyOverride(exo, C.TRACK_TYPE_VIDEO, flatIndex)
+                }
+            }
+        }
+    }
+
+    override fun handleSelectSubtitleTrack(selection: SubtitleTrackSelection) {
+        mainHandler.post {
+            val exo = exoPlayer ?: return@post
+            when (selection.type) {
+                SubtitleTrackSelectionType.AUTO -> {
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                        .build()
+                }
+                SubtitleTrackSelectionType.DISABLED -> {
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                        .build()
+                }
+                SubtitleTrackSelectionType.LANGUAGE -> {
+                    val lang = selection.value ?: return@post
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                        .setPreferredTextLanguage(lang)
+                        .build()
+                }
+                SubtitleTrackSelectionType.INDEX -> {
+                    val flatIndex = selection.value?.toIntOrNull() ?: 0
+                    applyOverride(exo, C.TRACK_TYPE_TEXT, flatIndex)
+                }
+            }
+        }
+    }
+
+    override fun handleSelectAudioTrack(selection: AudioTrackSelection) {
+        mainHandler.post {
+            val exo = exoPlayer ?: return@post
+            when (selection.type) {
+                AudioTrackSelectionType.AUTO -> {
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                        .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                        .setPreferredAudioLanguage(null)
+                        .build()
+                }
+                AudioTrackSelectionType.LANGUAGE -> {
+                    val lang = selection.value ?: return@post
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                        .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                        .setPreferredAudioLanguage(lang)
+                        .build()
+                }
+                AudioTrackSelectionType.INDEX -> {
+                    val flatIndex = selection.value?.toIntOrNull() ?: 0
+                    applyOverride(exo, C.TRACK_TYPE_AUDIO, flatIndex)
+                }
+            }
+        }
+    }
+
+    private fun applyOverride(exo: ExoPlayer, trackType: @C.TrackType Int, flatIndex: Int) {
+        val resolved = findTrackByFlatIndex(exo, trackType, flatIndex) ?: return
+        val (group, trackIndex) = resolved
+        exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(trackType, false)
+            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, trackIndex))
+            .build()
+    }
+
+    private fun findTrackByFlatIndex(exo: ExoPlayer, trackType: @C.TrackType Int, flatIndex: Int): Pair<Tracks.Group, Int>? {
+        var remaining = flatIndex
+        for (group in exo.currentTracks.groups) {
+            if (group.type != trackType) continue
+            if (remaining < group.length) return Pair(group, remaining)
+            remaining -= group.length
+        }
+        return null
     }
 }

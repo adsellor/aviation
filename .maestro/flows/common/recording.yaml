@@ -1,0 +1,27 @@
+appId: ${APP_ID}
+---
+- runFlow:
+    file: ../../lib/reset.yaml
+
+- tapOn: "Recording"
+
+- tapOn:
+    id: "record-toggle"
+
+- extendedWaitUntil:
+    visible: "0:12"
+    timeout: 30000
+
+- tapOn:
+    id: "record-toggle"
+
+- extendedWaitUntil:
+    visible: "Saved .*"
+    timeout: 15000
+
+- tapOn: ".*tap to play"
+
+- tapOn: "Player"
+- extendedWaitUntil:
+    visible: "state:playing"
+    timeout: 10000

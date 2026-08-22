@@ -29,6 +29,17 @@
 extern "C" {
 #endif
 
+/*
+ * State transitions enqueue their events while holding the coordinator
+ * mutex and fire them after release (see unlock_and_emit_pending). This
+ * bounds that deferral window: if a transition enqueues more events than
+ * fit, the newest are dropped and ONE AVIATION_EVT_ERROR_OCCURRED event
+ * with code "EVENT_OVERFLOW" is emitted once the backlog flushes. The cap
+ * lives here because both platforms size their callback plumbing against
+ * it; 16 comfortably covers any single transition's fan-out.
+ */
+#define AVIATION_COORDINATOR_MAX_PENDING_EVENTS 16
+
 /** Opaque handle to a coordinator instance. */
 typedef struct AviationCoordinator AviationCoordinator;
 

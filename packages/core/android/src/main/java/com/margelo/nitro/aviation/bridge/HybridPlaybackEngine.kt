@@ -6,11 +6,7 @@ import android.os.Looper
 import android.util.Log
 import androidx.annotation.Keep
 import androidx.annotation.OptIn
-import androidx.media3.common.C
-import androidx.media3.common.TrackSelectionOverride
-import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.ExoPlayer
 import com.facebook.proguard.annotations.DoNotStrip
 import com.margelo.nitro.aviation.ContextHolder
 import com.margelo.nitro.aviation.DomainEvent
@@ -28,15 +24,13 @@ import com.margelo.nitro.aviation.SubtitleTrack
 import com.margelo.nitro.aviation.AudioTrack
 import com.margelo.nitro.aviation.AvailableTracks
 import com.margelo.nitro.aviation.AudioTrackSelection
-import com.margelo.nitro.aviation.AudioTrackSelectionType
 import com.margelo.nitro.aviation.SubtitleTrackSelection
-import com.margelo.nitro.aviation.SubtitleTrackSelectionType
 import com.margelo.nitro.aviation.VideoTrackSelection
-import com.margelo.nitro.aviation.VideoTrackSelectionType
 import com.margelo.nitro.aviation.RemoteCommand
 import com.margelo.nitro.aviation.RemoteCommandEvent
 import com.margelo.nitro.aviation.RepeatMode
 import com.margelo.nitro.aviation.MediaType
+import com.margelo.nitro.aviation.ports.DecoderLoadRequest
 import android.content.ComponentCallbacks2
 import android.content.res.Configuration
 import android.os.SystemClock
@@ -226,8 +220,12 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     fun contentResumeRequested() = coordinator.contentResumeRequested()
 
+    /**
+     * Emit an ad lifecycle event as adapter telemetry ([ExtCodes] AD_* family).
+     * Slot conventions in aviation_extension_events.h.
+     */
     fun emitAdDomainEvent(
-        type: Int,
+        code: Int,
         breakIndex: Int,
         breakTimeMs: Double,
         totalAdsInBreak: Int,
@@ -236,25 +234,27 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         durationMs: Double,
         currentMs: Double,
         adIndexInBreak: Int,
-        adTotalAdsInBreak: Int,
+        @Suppress("UNUSED_PARAMETER") adTotalAdsInBreak: Int,
         isSkippable: Boolean,
         skipOffsetMs: Double,
         errorMessage: String?
     ) {
-        coordinator.emitDomainAdEvent(
-            type = type,
-            breakIndex = breakIndex,
-            breakTimeMs = breakTimeMs,
-            totalAdsInBreak = totalAdsInBreak,
-            adId = adId,
-            title = title,
-            durationMs = durationMs,
-            currentMs = currentMs,
-            adIndexInBreak = adIndexInBreak,
-            adTotalAdsInBreak = adTotalAdsInBreak,
-            isSkippable = isSkippable,
-            skipOffsetMs = skipOffsetMs,
-            errorMessage = errorMessage
+        val flags = if (isSkippable) ExtensionEventData.FLAG_AD_SKIPPABLE else 0
+        coordinator.emitExtensionEvent(
+            code = code,
+            values = longArrayOf(
+                breakIndex.toLong(),
+                breakTimeMs.toRawBits(),
+                totalAdsInBreak.toLong(),
+                durationMs.toRawBits(),
+                currentMs.toRawBits(),
+                adIndexInBreak.toLong(),
+                skipOffsetMs.toRawBits()
+            ),
+            text = adId ?: "",
+            detail = title ?: "",
+            aux = errorMessage ?: "",
+            flags = flags
         )
     }
 
@@ -267,6 +267,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     // MARK: - Domain state (cached from C domain events for sync reads)
 
     @Volatile private var _state: PlaybackState = PlaybackState.IDLE
+
+    /** Snapshot target for recorder pauses; JS default mode is 'resume'. */
+    @Volatile var interruptionAutoResumes = true
     @Volatile private var _currentItem: HybridMediaItemSpec? = null
     @Volatile private var _currentItemSource: ItemSource = ItemSource.NONE
     @Volatile private var _isLive: Boolean = false
@@ -358,13 +361,14 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     init {
         pipeline.addInterceptor(drmAdapter) // DRM is first in chain
         // Cache interceptor — after DRM so it can check ctx.hasDrm
-        cacheAdapter.cacheEventEmitter = { type, uri, bytes ->
-            coordinator.emitDomainCacheEvent(type, uri, bytes)
-            val metricType = if (type == DomainEvents.CACHE_HIT) PlaybackMetricType.CACHEHIT else PlaybackMetricType.CACHEMISS
+        cacheAdapter.cacheEventEmitter = { code, uri, bytes ->
+            coordinator.emitExtensionEvent(code = code, values = longArrayOf(bytes), text = uri)
+            val isHit = code == ExtCodes.CACHE_HIT
+            val metricType = if (isHit) PlaybackMetricType.CACHEHIT else PlaybackMetricType.CACHEMISS
             val metric = PlaybackMetricEvent(
                 type = metricType,
                 uri = uri,
-                bytes = if (type == DomainEvents.CACHE_HIT) bytes.toDouble() else null,
+                bytes = if (isHit) bytes.toDouble() else null,
                 layer = null,
                 durationMs = null,
                 source = null,
@@ -384,8 +388,13 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             drmAdapter = drmAdapter,
             pipeline = WeakReference(pipeline),
             okHttpClient = okHttpClient,
-            preloadEventEmitter = { type, uri, layer, durationMs, error ->
-                coordinator.emitDomainPreloadEvent(type, uri, layer, durationMs, error)
+            preloadEventEmitter = { code, uri, layer, durationMs, error ->
+                coordinator.emitExtensionEvent(
+                    code = code,
+                    values = longArrayOf(layer.toLong(), durationMs),
+                    text = uri,
+                    aux = error ?: ""
+                )
             },
             metricCallback = { metric ->
                 callbackHandler.post {
@@ -495,7 +504,9 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         }
 
         decoder.callbacks.onBitrateChange = { bitrateBps ->
-            coordinator.onDecoderBitrateChanged(bitrateBps)
+            // iOS cannot split combined ABR bitrate into tracks; report it
+            // as video bitrate so the JS surface stays symmetric.
+            coordinator.onDecoderBitrateChanged(bitrateBps, 0L)
         }
 
         decoder.callbacks.onTracksDiscovered = { subtitleTracks, audioTracks ->
@@ -537,30 +548,30 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 errorMessage: String, errorCode: String,
                 rate: Double, volume: Double, muted: Boolean,
                 videoBitrateBps: Long, audioBitrateBps: Long,
-                cacheUri: String, cacheBytes: Long,
-                preloadUri: String, preloadLayer: Int,
-                preloadDurationMs: Long, preloadError: String,
-                ttffMs: Long, ttffSource: String, ttffUri: String,
-                adBreakIndex: Int, adBreakTimeMs: Double, breakTotalAds: Int,
-                adId: String?, adTitle: String?,
-                adDurationMs: Double, adCurrentMs: Double,
-                adIndexInBreak: Int, adTotalAdsInBreak: Int,
-                isSkippable: Boolean, skipOffsetMs: Double,
-                adErrorMessage: String?,
                 interruptionBegan: Boolean, interruptionShouldResume: Boolean,
-                interruptionPolicy: Int
+                interruptionPolicy: Int,
+                extCode: Int, extFlags: Int, extValues: LongArray,
+                extText: String?, extDetail: String?, extAux: String?
             ) {
                 mainHandler.post {
-                    handleDomainEvent(type, oldState, newState,
-                        posCurrentMs, posDurationMs, posSeekableStartMs, posSeekableEndMs, posIsLive,
-                        itemSource, queueIndex, errorMessage, errorCode, rate, volume, muted,
-                        videoBitrateBps, audioBitrateBps,
-                        cacheUri, cacheBytes, preloadUri, preloadLayer, preloadDurationMs, preloadError,
-                        ttffMs, ttffSource, ttffUri,
-                        adBreakIndex, adBreakTimeMs, breakTotalAds, adId, adTitle,
-                        adDurationMs, adCurrentMs, adIndexInBreak, adTotalAdsInBreak,
-                        isSkippable, skipOffsetMs, adErrorMessage,
-                        interruptionBegan, interruptionShouldResume, interruptionPolicy)
+                    handleDomainEvent(
+                        DomainEventData(
+                            type = type, oldState = oldState, newState = newState,
+                            posCurrentMs = posCurrentMs, posDurationMs = posDurationMs,
+                            posSeekableStartMs = posSeekableStartMs, posSeekableEndMs = posSeekableEndMs,
+                            posIsLive = posIsLive, itemSource = itemSource, queueIndex = queueIndex,
+                            errorMessage = errorMessage, errorCode = errorCode,
+                            rate = rate, volume = volume, muted = muted,
+                            videoBitrateBps = videoBitrateBps, audioBitrateBps = audioBitrateBps,
+                            interruptionBegan = interruptionBegan,
+                            interruptionShouldResume = interruptionShouldResume,
+                            interruptionPolicy = interruptionPolicy
+                        ),
+                        ExtensionEventData(
+                            code = extCode, flags = extFlags, values = extValues,
+                            text = extText ?: "", detail = extDetail ?: "", aux = extAux ?: ""
+                        )
+                    )
                 }
             }
         })
@@ -717,31 +728,25 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                     _availableAudioTracks = emptyArray()
 
                     // Check for warm pool MediaSource first
-                    val preloadedMediaSource = ctx.preloadedMediaSource
-                    if (preloadedMediaSource != null) {
-                        decoder.handleLoadMediaSource(
-                            mediaSource = preloadedMediaSource,
-                            title = ctx.nativeItem?.title,
-                            artist = ctx.nativeItem?.artist,
-                            album = ctx.nativeItem?.album,
-                            artworkUri = ctx.nativeItem?.artworkUri
-                        )
-                    } else {
-                        // Existing path: build from URI + DRM config + dataSourceFactory
-                        decoder.handleLoad(
+                    // One request carries both paths; the decoder prefers the
+                    // warm-pool source when present and falls back to the URI.
+                    decoder.handleLoad(
+                        DecoderLoadRequest(
                             uri = ctx.uri,
                             mimeType = ctx.nativeItem?.mimeType,
                             headers = ctx.nativeItem?.headers,
                             startPositionMs = ctx.nativeItem?.startPositionMs,
                             endPositionMs = ctx.nativeItem?.endPositionMs,
-                            drmConfiguration = ctx.drmConfiguration,
-                            dataSourceFactory = ctx.dataSourceFactory,
                             title = ctx.nativeItem?.title,
                             artist = ctx.nativeItem?.artist,
                             album = ctx.nativeItem?.album,
                             artworkUri = ctx.nativeItem?.artworkUri
-                        )
-                    }
+                        ).apply {
+                            drmConfiguration = ctx.drmConfiguration
+                            dataSourceFactory = ctx.dataSourceFactory
+                            preparedMediaSource = ctx.preloadedMediaSource
+                        }
+                    )
                     ensureSessionAttached()
                 }
             }
@@ -759,44 +764,33 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     // MARK: - Domain Event Handler (from C coordinator via EventBus)
 
     /** Handle domain events from the C coordinator. */
-    private fun handleDomainEvent(
-        type: Int, oldState: Int, newState: Int,
-        posCurrentMs: Long, posDurationMs: Long,
-        posSeekableStartMs: Long, posSeekableEndMs: Long,
-        posIsLive: Boolean,
-        itemSource: Int, queueIndex: Int,
-        errorMessage: String, errorCode: String,
-        rate: Double, volume: Double, muted: Boolean,
-        videoBitrateBps: Long, audioBitrateBps: Long,
-        cacheUri: String, cacheBytes: Long,
-        preloadUri: String, preloadLayer: Int,
-        preloadDurationMs: Long, preloadError: String,
-        ttffMs: Long, ttffSource: String, ttffUri: String,
-        adBreakIndex: Int, adBreakTimeMs: Double, breakTotalAds: Int,
-        adId: String?, adTitle: String?,
-        adDurationMs: Double, adCurrentMs: Double,
-        adIndexInBreak: Int, adTotalAdsInBreak: Int,
-        isSkippable: Boolean, skipOffsetMs: Double,
-        adErrorMessage: String?,
-        interruptionBegan: Boolean, interruptionShouldResume: Boolean, interruptionPolicy: Int
-    ) {
+    private fun handleDomainEvent(data: DomainEventData, ext: ExtensionEventData) {
         if (released) return  // Guard: no event processing after release()
+        val type = data.type
+
+        // Flat aliases over the typed carrier keep the per-type logic below
+        // identical to its pre-extension form.
+        val oldState = data.oldState
+        val newState = data.newState
+        val posCurrentMs = data.posCurrentMs
+        val posDurationMs = data.posDurationMs
+        val posSeekableStartMs = data.posSeekableStartMs
+        val posSeekableEndMs = data.posSeekableEndMs
+        val posIsLive = data.posIsLive
+        val itemSource = data.itemSource
+        val queueIndex = data.queueIndex
+        val errorMessage = data.errorMessage
+        val errorCode = data.errorCode
+        val rate = data.rate
+        val volume = data.volume
+        val muted = data.muted
+        val videoBitrateBps = data.videoBitrateBps
+        val audioBitrateBps = data.audioBitrateBps
 
         // Generic lossless forwarder — every event reaches JS subscribers,
         // including types the per-type switch below does not handle (ads).
         if (domainEventCallbacks.isNotEmpty()) {
-            val jsEvent = buildJsDomainEvent(
-                type, oldState, newState,
-                posCurrentMs, posDurationMs, posSeekableStartMs, posSeekableEndMs, posIsLive,
-                itemSource, queueIndex, errorMessage, errorCode, rate, volume, muted,
-                videoBitrateBps, audioBitrateBps,
-                cacheUri, cacheBytes, preloadUri, preloadLayer, preloadDurationMs, preloadError,
-                ttffMs, ttffSource, ttffUri,
-                adBreakIndex, adBreakTimeMs, breakTotalAds, adId, adTitle,
-                adDurationMs, adCurrentMs, adIndexInBreak, adTotalAdsInBreak,
-                isSkippable, skipOffsetMs, adErrorMessage,
-                interruptionBegan, interruptionShouldResume, interruptionPolicy
-            )
+            val jsEvent = buildJsDomainEvent(data, ext)
             if (jsEvent != null) {
                 callbackHandler.post {
                     val snapshot: List<(DomainEvent) -> Unit>
@@ -806,10 +800,13 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             }
         }
 
+        if (type == DomainEvents.INTERRUPTION || type == DomainEvents.EXTENSION) {
+            if (BuildConfig.DEBUG) Log.d(TAG, "DomainEvent type=$type extCode=${ext.code} began=${data.interruptionBegan} policy=${data.interruptionPolicy}")
+        }
         when (type) {
             DomainEvents.STATE_CHANGED -> {
-                val newPlaybackState = intToPlaybackState(newState)
-                val oldPlaybackState = intToPlaybackState(oldState)
+                val newPlaybackState = intToPlaybackState(data.newState)
+                val oldPlaybackState = intToPlaybackState(data.oldState)
                 _state = newPlaybackState
                 if (BuildConfig.DEBUG) Log.d(TAG, "State: $oldPlaybackState -> $newPlaybackState")
 
@@ -820,8 +817,13 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                     val ttffDecoderMs = now - ttffDecoderStart
                     ttffPending = false
 
-                    // Emit via JNI to C event bus
-                    coordinator.emitDomainTtffEvent(ttffTotalMs, ttffSource, ttffUri)
+                    // Emit onto the C event bus as adapter telemetry
+                    coordinator.emitExtensionEvent(
+                        code = ExtCodes.TTFF,
+                        values = longArrayOf(ttffTotalMs),
+                        text = ttffUri,
+                        detail = ttffSource
+                    )
 
                     // Map source string to TtffSource enum
                     val sourceEnum = when (ttffSource) {
@@ -915,6 +917,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             }
 
             DomainEvents.CURRENT_ITEM_CHANGED -> {
+                if (BuildConfig.DEBUG) Log.d(TAG, "Item changed: idx=$queueIndex uri=${_queueItemRefs.getOrNull(queueIndex)?.uri}")
                 if (queueIndex >= 0) {
                     synchronized(_queueItemRefs) {
                         // A queue mutation can race this event, making the event's index
@@ -1074,130 +1077,144 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
         began, shouldResume, resumePolicy
     )
 
-    @Suppress("LongMethod", "LongParameterList")
-    private fun buildJsDomainEvent(
-        type: Int, oldState: Int, newState: Int,
-        posCurrentMs: Long, posDurationMs: Long,
-        posSeekableStartMs: Long, posSeekableEndMs: Long,
-        posIsLive: Boolean,
-        itemSource: Int, queueIndex: Int,
-        errorMessage: String, errorCode: String,
-        rate: Double, volume: Double, muted: Boolean,
-        videoBitrateBps: Long, audioBitrateBps: Long,
-        cacheUri: String, cacheBytes: Long,
-        preloadUri: String, preloadLayer: Int,
-        preloadDurationMs: Long, preloadError: String,
-        ttffMs: Long, ttffSource: String, ttffUri: String,
-        adBreakIndex: Int, adBreakTimeMs: Double, breakTotalAds: Int,
-        adId: String?, adTitle: String?,
-        adDurationMs: Double, adCurrentMs: Double,
-        adIndexInBreak: Int, adTotalAdsInBreak: Int,
-        isSkippable: Boolean, skipOffsetMs: Double,
-        adErrorMessage: String?,
-        interruptionBegan: Boolean, interruptionShouldResume: Boolean, interruptionPolicy: Int
-    ): DomainEvent? {
-        val eventType = domainEventTypeOf(type) ?: return null
-        return when (type) {
+    @Suppress("LongMethod")
+    private fun buildJsDomainEvent(data: DomainEventData, ext: ExtensionEventData): DomainEvent? {
+        val eventType = domainEventTypeOf(data.type) ?: return null
+
+        return when (data.type) {
             DomainEvents.STATE_CHANGED -> jsDomainEvent(
                 type = eventType,
-                oldState = intToPlaybackState(oldState),
-                newState = intToPlaybackState(newState)
+                oldState = intToPlaybackState(data.oldState),
+                newState = intToPlaybackState(data.newState)
             )
 
             DomainEvents.POSITION_UPDATED -> {
-                val progress = if (posIsLive || posDurationMs <= 0) 0.0
-                else (posCurrentMs.toDouble() / posDurationMs.toDouble()).coerceIn(0.0, 1.0)
+                val progress = if (data.posIsLive || data.posDurationMs <= 0) 0.0
+                else (data.posCurrentMs.toDouble() / data.posDurationMs.toDouble()).coerceIn(0.0, 1.0)
                 val liveEdgeOffset =
-                    if (posIsLive) maxOf(0.0, (posSeekableEndMs - posCurrentMs).toDouble()) else 0.0
+                    if (data.posIsLive) maxOf(0.0, (data.posSeekableEndMs - data.posCurrentMs).toDouble()) else 0.0
                 jsDomainEvent(
                     type = eventType,
                     position = MediaPosition(
-                        currentMs = posCurrentMs.toDouble(),
-                        durationMs = if (posIsLive) Double.POSITIVE_INFINITY else posDurationMs.toDouble(),
-                        seekableStartMs = posSeekableStartMs.toDouble(),
-                        seekableEndMs = posSeekableEndMs.toDouble(),
-                        isLive = posIsLive,
+                        currentMs = data.posCurrentMs.toDouble(),
+                        durationMs = if (data.posIsLive) Double.POSITIVE_INFINITY else data.posDurationMs.toDouble(),
+                        seekableStartMs = data.posSeekableStartMs.toDouble(),
+                        seekableEndMs = data.posSeekableEndMs.toDouble(),
+                        isLive = data.posIsLive,
                         progress = progress,
                         liveEdgeOffsetMs = liveEdgeOffset,
-                        isAtLiveEdge = posIsLive && liveEdgeOffset < 15000
+                        isAtLiveEdge = data.posIsLive && liveEdgeOffset < 15000
                     )
                 )
             }
 
             DomainEvents.CURRENT_ITEM_CHANGED -> jsDomainEvent(
                 type = eventType,
-                queueIndex = queueIndex.toDouble(),
-                itemSource = ItemSource.entries.getOrNull(itemSource)
+                queueIndex = data.queueIndex.toDouble(),
+                itemSource = ItemSource.entries.getOrNull(data.itemSource)
             )
 
             DomainEvents.ERROR_OCCURRED -> jsDomainEvent(
                 type = eventType,
-                errorMessage = errorMessage,
-                errorCode = errorCode
+                errorMessage = data.errorMessage,
+                errorCode = data.errorCode
             )
 
-            DomainEvents.RATE_CHANGED -> jsDomainEvent(type = eventType, rate = rate)
-            DomainEvents.VOLUME_CHANGED -> jsDomainEvent(type = eventType, volume = volume)
-            DomainEvents.MUTED_CHANGED -> jsDomainEvent(type = eventType, muted = muted)
-
-            DomainEvents.CACHE_HIT, DomainEvents.CACHE_MISS ->
-                jsDomainEvent(
-                    type = eventType,
-                    uri = cacheUri,
-                    bytes = cacheBytes.takeIf { it > 0 }?.toDouble()
-                )
-
-            DomainEvents.PRELOAD_STARTED, DomainEvents.PRELOAD_COMPLETED ->
-                jsDomainEvent(
-                    type = eventType,
-                    uri = preloadUri,
-                    layer = preloadLayer.toDouble(),
-                    durationMs = preloadDurationMs.takeIf { it > 0 }?.toDouble()
-                )
-
-            DomainEvents.TTFF -> jsDomainEvent(
-                type = eventType,
-                uri = ttffUri,
-                durationMs = ttffMs.toDouble(),
-                source = when (ttffSource) {
-                    "warm_pool" -> TtffSource.WARMPOOL
-                    "cache_hit" -> TtffSource.CACHEHIT
-                    else -> TtffSource.COLD
-                }
-            )
+            DomainEvents.RATE_CHANGED -> jsDomainEvent(type = eventType, rate = data.rate)
+            DomainEvents.VOLUME_CHANGED -> jsDomainEvent(type = eventType, volume = data.volume)
+            DomainEvents.MUTED_CHANGED -> jsDomainEvent(type = eventType, muted = data.muted)
 
             DomainEvents.BITRATE_CHANGED -> jsDomainEvent(
                 type = eventType,
-                videoBitrateBps = videoBitrateBps.takeIf { it > 0 }?.toDouble(),
-                audioBitrateBps = audioBitrateBps.takeIf { it > 0 }?.toDouble()
+                videoBitrateBps = data.videoBitrateBps.takeIf { it > 0 }?.toDouble(),
+                audioBitrateBps = data.audioBitrateBps.takeIf { it > 0 }?.toDouble()
             )
 
             DomainEvents.INTERRUPTION -> jsDomainEvent(
                 type = eventType,
-                began = interruptionBegan,
-                shouldResume = interruptionShouldResume,
-                resumePolicy = when (interruptionPolicy) {
+                began = data.interruptionBegan,
+                shouldResume = data.interruptionShouldResume,
+                resumePolicy = when (data.interruptionPolicy) {
                     0 -> AviationInterruptionMode.RESUME
                     1 -> AviationInterruptionMode.PAUSE
                     else -> AviationInterruptionMode.IGNORE
                 }
             )
 
-            else -> jsDomainEvent(
+            DomainEvents.EXTENSION -> buildJsExtensionEvent(eventType, ext, data.queueIndex)
+
+            else -> null
+        }
+    }
+
+    /** Decode adapter telemetry into its JS payload shape (see ExtCodes). */
+    @Suppress("LongMethod", "CyclomaticComplexMethod")
+    private fun buildJsExtensionEvent(
+        eventType: DomainEventType,
+        ext: ExtensionEventData,
+        queueIndex: Int
+    ): DomainEvent? {
+        return when (ext.code) {
+            ExtCodes.CACHE_HIT -> jsDomainEvent(
+                type = eventType,
+                uri = ext.text,
+                bytes = ext.value(ExtensionEventData.V0).takeIf { it > 0 }?.toDouble()
+            )
+
+            ExtCodes.CACHE_MISS -> jsDomainEvent(type = eventType, uri = ext.text)
+
+            ExtCodes.PRELOAD_STARTED -> jsDomainEvent(
+                type = eventType,
+                uri = ext.text,
+                layer = ext.value(ExtensionEventData.V0).toDouble()
+            )
+
+            ExtCodes.PRELOAD_COMPLETED -> jsDomainEvent(
+                type = eventType,
+                uri = ext.text,
+                layer = ext.value(ExtensionEventData.V0).toDouble(),
+                durationMs = ext.value(ExtensionEventData.V1).takeIf { it > 0 }?.toDouble()
+            )
+
+            ExtCodes.TTFF -> jsDomainEvent(
+                type = eventType,
+                uri = ext.text,
+                durationMs = ext.value(ExtensionEventData.V0).toDouble(),
+                source = when (ext.detail) {
+                    "warm_pool" -> TtffSource.WARMPOOL
+                    "cache_hit" -> TtffSource.CACHEHIT
+                    else -> TtffSource.COLD
+                }
+            )
+
+            // Ad family shares one payload shape.
+            ExtCodes.AD_BREAK_STARTED,
+            ExtCodes.AD_BREAK_ENDED,
+            ExtCodes.AD_STARTED,
+            ExtCodes.AD_COMPLETED,
+            ExtCodes.AD_PROGRESS,
+            ExtCodes.AD_SKIPPED,
+            ExtCodes.AD_TAPPED,
+            ExtCodes.AD_ERROR,
+            ExtCodes.AD_BUFFERING,
+            ExtCodes.ALL_ADS_COMPLETED
+            -> jsDomainEvent(
                 type = eventType,
                 queueIndex = queueIndex.toDouble(),
-                adBreakIndex = adBreakIndex.toDouble(),
-                adBreakTimeMs = adBreakTimeMs,
-                totalAdsInBreak = breakTotalAds.toDouble(),
-                adId = adId?.takeIf { it.isNotEmpty() },
-                adTitle = adTitle?.takeIf { it.isNotEmpty() },
-                adDurationMs = adDurationMs,
-                adCurrentMs = adCurrentMs,
-                adIndexInBreak = adIndexInBreak.toDouble(),
-                isSkippable = isSkippable,
-                skipOffsetMs = skipOffsetMs,
-                error = adErrorMessage?.takeIf { it.isNotEmpty() }
+                adBreakIndex = ext.value(ExtensionEventData.V0).toDouble(),
+                adBreakTimeMs = Double.fromBits(ext.value(ExtensionEventData.V1)),
+                totalAdsInBreak = ext.value(ExtensionEventData.V2).toDouble(),
+                adId = ext.text.takeIf { it.isNotEmpty() },
+                adTitle = ext.detail.takeIf { it.isNotEmpty() },
+                adDurationMs = Double.fromBits(ext.value(ExtensionEventData.V3)),
+                adCurrentMs = Double.fromBits(ext.value(ExtensionEventData.V4)),
+                adIndexInBreak = ext.value(ExtensionEventData.V5).toDouble(),
+                isSkippable = ext.flags and ExtensionEventData.FLAG_AD_SKIPPABLE != 0,
+                skipOffsetMs = Double.fromBits(ext.value(ExtensionEventData.V6)),
+                error = ext.aux.takeIf { it.isNotEmpty() }
             )
+
+            else -> null
         }
     }
 
@@ -1216,7 +1233,13 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
             newState == PlaybackState.ERROR -> {
                 val desc = lastErrorMessage ?: "Playback error"
                 val errCode = lastErrorCode ?: "UNKNOWN"
-                val error = RuntimeException("$desc [$errCode]")
+                // Nitro flattens a rejected Throwable's class name and Java
+                // stack into the JS error message. A bare RuntimeException
+                // therefore handed consumers "java.lang.RuntimeException:
+                // <dump> at com..." — platform noise as API surface. The
+                // no-stack subclass keeps the rejection to the contract:
+                // "<human message> [CODE]".
+                val error = PlaybackRejection("$desc [$errCode]")
                 lastErrorMessage = null
                 lastErrorCode = null
                 loadPromise?.safeReject(error)
@@ -1853,18 +1876,10 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
                 errorMessage: String, errorCode: String,
                 rate: Double, volume: Double, muted: Boolean,
                 videoBitrateBps: Long, audioBitrateBps: Long,
-                cacheUri: String, cacheBytes: Long,
-                preloadUri: String, preloadLayer: Int,
-                preloadDurationMs: Long, preloadError: String,
-                ttffMs: Long, ttffSource: String, ttffUri: String,
-                adBreakIndex: Int, adBreakTimeMs: Double, breakTotalAds: Int,
-                adId: String?, adTitle: String?,
-                adDurationMs: Double, adCurrentMs: Double,
-                adIndexInBreak: Int, adTotalAdsInBreak: Int,
-                isSkippable: Boolean, skipOffsetMs: Double,
-                adErrorMessage: String?,
                 interruptionBegan: Boolean, interruptionShouldResume: Boolean,
-                interruptionPolicy: Int
+                interruptionPolicy: Int,
+                extCode: Int, extFlags: Int, extValues: LongArray,
+                extText: String?, extDetail: String?, extAux: String?
             ) {
                 mainHandler.post { callback(type, queueIndex) }
             }
@@ -1939,6 +1954,8 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     }
 
     override fun setInterruptionMode(mode: AviationInterruptionMode) {
+        if (BuildConfig.DEBUG) Log.d(TAG, "setInterruptionMode $mode")
+        interruptionAutoResumes = mode == AviationInterruptionMode.RESUME
         coordinator.setInterruptionMode(mode)
     }
 
@@ -1960,131 +1977,32 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
     }
 
     // MARK: - Track Selection
+    //
+    // Pure delegation: what AUTO/DISABLED/RESOLUTION mean is decoder policy
+    // and lives in the adapter; the engine only carries the JS-facing value.
 
-    @OptIn(UnstableApi::class)
     override fun selectVideoTrack(selection: VideoTrackSelection) {
-        val exo = decoder?.exoPlayer ?: return
-        when (selection.type) {
-            VideoTrackSelectionType.AUTO -> {
-                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-                    .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
-                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
-                    .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
-                    .build()
-            }
-            VideoTrackSelectionType.DISABLED -> {
-                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
-                    .build()
-            }
-            VideoTrackSelectionType.RESOLUTION -> {
-                val height = selection.value?.toInt() ?: 0
-                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
-                    .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
-                    .setMaxVideoSize(Int.MAX_VALUE, height)
-                    .build()
-            }
-            VideoTrackSelectionType.INDEX -> {
-                val flatIndex = selection.value?.toInt() ?: 0
-                val resolved = findTrackByFlatIndex(exo, C.TRACK_TYPE_VIDEO, flatIndex)
-                if (resolved != null) {
-                    val (group, trackIndex) = resolved
-                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-                        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
-                        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, trackIndex))
-                        .build()
-                }
-            }
-        }
+        decoder?.handleSelectVideoTrack(selection)
     }
 
-    @OptIn(UnstableApi::class)
     override fun selectSubtitleTrack(selection: SubtitleTrackSelection) {
-        val exo = decoder?.exoPlayer ?: return
-        when (selection.type) {
-            SubtitleTrackSelectionType.AUTO -> {
-                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                    .build()
-            }
-            SubtitleTrackSelectionType.DISABLED -> {
-                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                    .build()
-            }
-            SubtitleTrackSelectionType.LANGUAGE -> {
-                val lang = selection.value ?: return
-                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                    .setPreferredTextLanguage(lang)
-                    .build()
-            }
-            SubtitleTrackSelectionType.INDEX -> {
-                val flatIndex = selection.value?.toIntOrNull() ?: 0
-                val resolved = findTrackByFlatIndex(exo, C.TRACK_TYPE_TEXT, flatIndex)
-                if (resolved != null) {
-                    val (group, trackIndex) = resolved
-                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, trackIndex))
-                        .build()
-                }
-            }
-        }
+        decoder?.handleSelectSubtitleTrack(selection)
     }
 
-    @OptIn(UnstableApi::class)
     override fun selectAudioTrack(selection: AudioTrackSelection) {
-        val exo = decoder?.exoPlayer ?: return
-        when (selection.type) {
-            AudioTrackSelectionType.AUTO -> {
-                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
-                    .setPreferredAudioLanguage(null)
-                    .build()
-            }
-            AudioTrackSelectionType.LANGUAGE -> {
-                val lang = selection.value ?: return
-                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
-                    .setPreferredAudioLanguage(lang)
-                    .build()
-            }
-            AudioTrackSelectionType.INDEX -> {
-                val flatIndex = selection.value?.toIntOrNull() ?: 0
-                val resolved = findTrackByFlatIndex(exo, C.TRACK_TYPE_AUDIO, flatIndex)
-                if (resolved != null) {
-                    val (group, trackIndex) = resolved
-                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-                        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, trackIndex))
-                        .build()
-                }
-            }
-        }
-    }
-
-    @OptIn(UnstableApi::class)
-    private fun findTrackByFlatIndex(exo: ExoPlayer, trackType: @C.TrackType Int, flatIndex: Int): Pair<Tracks.Group, Int>? {
-        var remaining = flatIndex
-        for (group in exo.currentTracks.groups) {
-            if (group.type != trackType) continue
-            if (remaining < group.length) return Pair(group, remaining)
-            remaining -= group.length
-        }
-        return null
+        decoder?.handleSelectAudioTrack(selection)
     }
 
     // MARK: - Public: Player access (for VideoView and ads adapters)
 
-    /** Expose the underlying ExoPlayer so VideoView can attach
-     *  and ads adapters (e.g., IMA) can integrate. */
-    val underlyingPlayer get() = decoder?.exoPlayer
+    /**
+     * The composition root may couple to the concrete decoder (video
+     * surfaces, ads SDKs, Media3 session); the port stays platform-free.
+     */
+    val underlyingPlayer get() = exoDecoder?.exoPlayer
+
+    /** The concrete Media3 decoder when the default adapter is installed. */
+    val exoDecoder get() = decoder as? ExoPlayerDecoderAdapter
 
     /** Expose the decoder adapter for ads integration (e.g., to set playerBuilderCustomizer). */
     val decoderAdapter get() = decoder
@@ -2207,7 +2125,7 @@ class HybridPlaybackEngine : HybridPlaybackEngineSpec() {
 
     private fun ensureSessionAttached() {
         if (sessionAttached) return
-        val exoPlayer = decoder?.exoPlayer ?: return
+        val exoPlayer = exoDecoder?.exoPlayer ?: return
         sessionAttached = true
 
         sessionAdapter.attach(

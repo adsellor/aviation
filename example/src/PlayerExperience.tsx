@@ -31,18 +31,18 @@ import {
   type SubtitleTrackSelection,
   type VideoTrackSelection,
 } from '@react-native-aviation/core';
+import { AirPlayButton } from '@react-native-aviation/core';
 import {
-  AirPlayButton,
   VideoView,
   type ResizeMode,
   type SurfaceType,
   type VideoViewRef,
-} from '@react-native-aviation/video';
+} from '@react-native-aviation/core';
 import {
-  CastButton,
   getCastController,
   type CastController,
 } from '@react-native-aviation/cast';
+import { CastButton } from '@react-native-aviation/cast';
 import { RecorderPanel } from './RecorderPanel';
 import { DiagnosticsPanel } from './DiagnosticsPanel';
 import { DEMO_AD_TAG } from './aviation';
@@ -533,6 +533,7 @@ export function PlayerExperience(): React.JSX.Element {
               <PositionReadout playbackState={playback.state} />
               <View style={styles.buttonRow}>
                 <Button
+                  testID="seek-back"
                   title="-30s"
                   onPress={() =>
                     run('Seeked backward', () =>
@@ -546,6 +547,7 @@ export function PlayerExperience(): React.JSX.Element {
                   }
                 />
                 <Button
+                  testID="play-toggle"
                   title={playback.isPlaying ? 'Pause' : 'Play'}
                   tone="primary"
                   onPress={() =>
@@ -555,6 +557,7 @@ export function PlayerExperience(): React.JSX.Element {
                   }
                 />
                 <Button
+                  testID="seek-fwd"
                   title="+30s"
                   onPress={() =>
                     run('Seeked forward', () =>
@@ -624,14 +627,17 @@ export function PlayerExperience(): React.JSX.Element {
           <Section title="Playback">
             <View style={styles.buttonGrid}>
               <Button
+                testID="btn-previous"
                 title="Previous"
                 onPress={() => run('Previous item', actions.skipToPrevious)}
               />
               <Button
+                testID="btn-next"
                 title="Next"
                 onPress={() => run('Next item', actions.skipToNext)}
               />
               <Button
+                testID="btn-stop"
                 title="Stop"
                 onPress={() => run('Stopped', actions.stop)}
               />
@@ -698,6 +704,7 @@ export function PlayerExperience(): React.JSX.Element {
                 onPress={() => videoRef.current?.stopPictureInPicture()}
               />
               <Button
+                testID="btn-fullscreen"
                 title="Fullscreen"
                 disabled={!showVideo}
                 onPress={() =>
@@ -928,11 +935,14 @@ export function PlayerExperience(): React.JSX.Element {
               <Stat label="Loop" value={loop ? 'yes' : 'no'} />
             </View>
             <View style={styles.buttonGrid}>
-              <Button title="Vol -" onPress={() => setVolume(volume - 0.1)} />
-              <Button title="Vol +" onPress={() => setVolume(volume + 0.1)} />
+              <Button testID="vol-down"
+              title="Vol -" onPress={() => setVolume(volume - 0.1)} />
+              <Button testID="vol-up"
+              title="Vol +" onPress={() => setVolume(volume + 0.1)} />
               <Button title="Rate -" onPress={() => setRate(rate - 0.25)} />
               <Button title="Rate +" onPress={() => setRate(rate + 0.25)} />
               <Button
+                testID="mute-toggle"
                 title={muted ? 'Unmute' : 'Mute'}
                 onPress={() => setMuted(!muted)}
               />

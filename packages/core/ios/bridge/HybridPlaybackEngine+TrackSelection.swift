@@ -31,7 +31,7 @@ extension HybridPlaybackEngine {
     }
 
     private func applyVideoTrackToCurrentItem() {
-        guard let item = decoder?.avPlayer?.currentItem else { return }
+        guard let item = avDecoder?.avPlayer?.currentItem else { return }
         switch _videoTrackSelection.type {
         case .auto:
             item.preferredMaximumResolution = .zero
@@ -46,7 +46,7 @@ extension HybridPlaybackEngine {
     }
 
     private func applySubtitleTrackToCurrentItem() {
-        guard let item = decoder?.avPlayer?.currentItem,
+        guard let item = avDecoder?.avPlayer?.currentItem,
               item.status == .readyToPlay,
               let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) else { return }
         switch _subtitleTrackSelection.type {
@@ -66,7 +66,7 @@ extension HybridPlaybackEngine {
     }
 
     private func applyAudioTrackToCurrentItem() {
-        guard let item = decoder?.avPlayer?.currentItem,
+        guard let item = avDecoder?.avPlayer?.currentItem,
               item.status == .readyToPlay,
               let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible) else { return }
         switch _audioTrackSelection.type {

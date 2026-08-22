@@ -23,6 +23,10 @@ extension HybridPlaybackEngine {
 
             resolvePendingPromises() // superseded by this newer load
 
+            // A newer transport change supersedes any route-caused pause.
+            pausedByRouteChange = false
+            transportCommandGeneration += 1
+
             // Update Swift-side item tracking
             _currentItem = item
             _currentItemSource = .direct
@@ -60,6 +64,10 @@ extension HybridPlaybackEngine {
             }
 
             resolvePendingPromises() // superseded by this newer loadAndPlay
+
+            // A newer transport change supersedes any route-caused pause.
+            pausedByRouteChange = false
+            transportCommandGeneration += 1
 
             // Update Swift-side item tracking
             _currentItem = item
@@ -113,11 +121,15 @@ extension HybridPlaybackEngine {
             safeResolve(playPromise) // superseded by this newer play()
             playPromise = promise
 
+            // A newer transport change supersedes any route-caused pause.
+            pausedByRouteChange = false
+            transportCommandGeneration += 1
+
             // Route through C coordinator — it will emit DECODER_PLAY command
             aviation_coordinator_play(coord)
 
             // Fallback: if decoder is already playing, resolve immediately
-            if decoder?.avPlayer?.timeControlStatus == .playing {
+            if avDecoder?.avPlayer?.timeControlStatus == .playing {
                 _state = .playing
                 playPromise = nil
                 safeResolve(promise)
@@ -136,6 +148,10 @@ extension HybridPlaybackEngine {
                                                    userInfo: [NSLocalizedDescriptionKey: "Engine released"]))
                 return
             }
+            // A newer transport change supersedes any route-caused pause.
+            pausedByRouteChange = false
+            transportCommandGeneration += 1
+
             aviation_coordinator_pause(coord)
             safeResolve(promise)
         }
@@ -152,6 +168,11 @@ extension HybridPlaybackEngine {
                 return
             }
             rejectPendingPromises(reason: "Player stopped")
+
+            // A newer transport change supersedes any route-caused pause.
+            pausedByRouteChange = false
+            transportCommandGeneration += 1
+
             aviation_coordinator_stop(coord)
             _currentItem = nil
             _currentItemSource = .none

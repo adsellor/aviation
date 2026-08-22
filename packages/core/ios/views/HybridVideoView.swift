@@ -344,7 +344,7 @@ class HybridVideoView: HybridVideoViewSpec, RecyclableView {
         engine.configureEngineHooks(on: attachment)
         attachment.emitAdDomainEventBlock = { [weak engine] type, breakIndex, breakTimeMs, totalAdsInBreak, adId, title, durationMs, currentMs, adIndexInBreak, adTotalAdsInBreak, isSkippable, skipOffsetMs, errorMessage in
             engine?.emitAdDomainEvent(
-                type: type,
+                code: type,
                 breakIndex: breakIndex,
                 breakTimeMs: breakTimeMs,
                 totalAdsInBreak: totalAdsInBreak,

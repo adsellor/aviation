@@ -1,0 +1,43 @@
+appId: com.aviation.example
+---
+- runFlow:
+    file: /Users/zaven/Developer/aviation/react-native-aviation/.maestro/lib/reset.yaml
+- tapOn: "Diagnostics"
+- tapOn:
+    id: "lab-next"
+- tapOn:
+    id: "lab-next"
+- tapOn:
+    id: "lab-next"
+- tapOn:
+    id: "lab-next"
+- tapOn:
+    id: "lab-next"
+- tapOn:
+    id: "lab-next"
+- tapOn:
+    id: "lab-next"
+- extendedWaitUntil:
+    visible: "lab-title:Live (local fixture)"
+    timeout: 20000
+- tapOn:
+    id: "lab-play"
+- extendedWaitUntil:
+    visible: "lab:state:playing"
+    timeout: 25000
+
+- tapOn:
+    id: "lab-seek-back"
+- extendedWaitUntil:
+    visible: "lab:state:playing"
+    timeout: 25000
+- assertNotVisible: "lab:state:error"
+- assertNotVisible: "lab:state:stopped"
+
+- tapOn:
+    id: "lab-seek-fwd"
+- extendedWaitUntil:
+    visible: "lab:state:playing"
+    timeout: 25000
+- assertNotVisible: "lab:state:error"
+- assertNotVisible: "lab:state:stopped"

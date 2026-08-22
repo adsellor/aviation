@@ -8,7 +8,7 @@ import {
   type AviationPlayer,
   type RemoteCommand,
 } from '@react-native-aviation/core';
-import { VideoPlugin } from '@react-native-aviation/video';
+import { VideoPlugin } from '@react-native-aviation/core';
 import { CastPlugin } from '@react-native-aviation/cast';
 import { IMAdsPlugin } from '@react-native-aviation/ima-ads';
 import { PLAYLIST } from './playlist';

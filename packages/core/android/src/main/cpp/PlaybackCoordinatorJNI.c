@@ -43,6 +43,13 @@ static JNIEnv *attachAndGetEnv(void) {
 /*
  * Track JNI GlobalRefs for event callbacks to prevent leaks.
  * Simple fixed-size array since we have a known maximum.
+ *
+ * This pool must stay >= AVIATION_MAX_LISTENERS (aviation_types.h): every
+ * event-bus subscription the Kotlin side makes consumes one slot here, so
+ * the bus's own per-channel cap of 64 is what actually bounds usage. When
+ * either bound is hit, nativeSubscribe* fails fast with 0 — callers see an
+ * explicit failure, never a silently-dropped callback or a leaked GlobalRef
+ * (the subId == 0 paths below release the ref and the slot).
  */
 #define MAX_JNI_SUBSCRIPTIONS 64
 
@@ -571,7 +578,7 @@ JNIEXPORT void JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinato
 }
 
 JNIEXPORT void JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeOnDecoderBitrateChanged(
-    JNIEnv *env, jclass clazz, jlong ptr, jlong bitrateBps) {
+    JNIEnv *env, jclass clazz, jlong ptr, jlong videoBitrateBps, jlong audioBitrateBps) {
     (void)env;
     (void)clazz;
     AviationCoordinator *coord = toCoordinator(ptr);
@@ -580,7 +587,8 @@ JNIEXPORT void JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinato
     AviationDecoderEvent event;
     memset(&event, 0, sizeof(event));
     event.type = AVIATION_DECODER_EVT_BITRATE_CHANGE;
-    event.bitrateBps = (int64_t)bitrateBps;
+    event.videoBitrateBps = (int64_t)videoBitrateBps;
+    event.audioBitrateBps = (int64_t)audioBitrateBps;
     aviation_coordinator_on_decoder_event(coord, &event);
 }
 
@@ -732,6 +740,15 @@ JNIEXPORT jint JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinato
     AviationEventBus *bus = aviation_coordinator_get_event_bus(coord);
     uint32_t subId = aviation_event_bus_subscribe_commands(bus, commandCallbackTrampoline, (void *)(intptr_t)slot);
 
+    /* The bus returns 0 when at capacity (or on a bad argument). Release the
+     * GlobalRef and leave the slot free instead of leaking both until destroy. */
+    if (subId == 0) {
+        pthread_mutex_unlock(&gSubMutex);
+        LOGE("Command subscription refused: event bus at capacity");
+        (*env)->DeleteGlobalRef(env, globalCallback);
+        return 0;
+    }
+
     gSubscriptions[slot].callbackRef = globalCallback;
     gSubscriptions[slot].methodId = methodId;
     gSubscriptions[slot].cSubId = subId;
@@ -767,6 +784,10 @@ JNIEXPORT void JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinato
 
 /**
  * Domain event callback trampoline.
+ *
+ * Core events pass their typed fields; feature telemetry arrives as a single
+ * EXTENSION slot (code + flags + fixed value vector + three strings) that the
+ * Kotlin bridge decodes per AviationExtensionCode.
  */
 static void domainCallbackTrampoline(const AviationDomainEvent *event, void *user_data) {
     int slotIndex = (int)(intptr_t)user_data;
@@ -783,39 +804,43 @@ static void domainCallbackTrampoline(const AviationDomainEvent *event, void *use
 
     jstring jErrorMsg = (*env)->NewStringUTF(env, event->errorMessage);
     jstring jErrorCode = (*env)->NewStringUTF(env, event->errorCode);
-    jstring jCacheUri = (*env)->NewStringUTF(env, event->cacheUri);
-    jstring jPreloadUri = (*env)->NewStringUTF(env, event->preloadUri);
-    jstring jPreloadError = (*env)->NewStringUTF(env, event->preloadError);
-    jstring jTtffSource = (*env)->NewStringUTF(env, event->ttffSource);
-    jstring jTtffUri = (*env)->NewStringUTF(env, event->ttffUri);
-    jstring jAdId = (*env)->NewStringUTF(env, event->adInfo.adId);
-    jstring jAdTitle = (*env)->NewStringUTF(env, event->adInfo.title);
-    jstring jAdErrorMsg = (*env)->NewStringUTF(env, event->adErrorMessage);
+
+    jint extCode = 0;
+    jint extFlags = 0;
+    jlong extValues[AVIATION_EXT_VALUE_COUNT] = {0};
+    jstring jExtText = NULL;
+    jstring jExtDetail = NULL;
+    jstring jExtAux = NULL;
+    if (event->type == AVIATION_EVT_EXTENSION) {
+        extCode = event->extension.code;
+        extFlags = event->extension.flags;
+        memcpy(extValues, event->extension.values, sizeof(extValues));
+        jExtText = (*env)->NewStringUTF(env, event->extension.text);
+        jExtDetail = (*env)->NewStringUTF(env, event->extension.detail);
+        jExtAux = (*env)->NewStringUTF(env, event->extension.aux);
+    }
+
+    jlongArray jExtValues = (*env)->NewLongArray(env, AVIATION_EXT_VALUE_COUNT);
+    if (jExtValues) {
+        (*env)->SetLongArrayRegion(env, jExtValues, 0, AVIATION_EXT_VALUE_COUNT, extValues);
+    }
 
     (*env)->CallVoidMethod(
         env, sub->callbackRef, sub->methodId, (jint)event->type, (jint)event->oldState, (jint)event->newState,
         (jlong)event->position.currentMs, (jlong)event->position.durationMs, (jlong)event->position.seekableStartMs,
         (jlong)event->position.seekableEndMs, (jboolean)event->position.isLive, (jint)event->itemSource,
         (jint)event->queueIndex, jErrorMsg, jErrorCode, (jdouble)event->rate, (jdouble)event->volume,
-        (jboolean)event->muted, (jlong)event->videoBitrateBps, (jlong)event->audioBitrateBps, jCacheUri,
-        (jlong)event->cacheBytes, jPreloadUri, (jint)event->preloadLayer, (jlong)event->preloadDurationMs,
-        jPreloadError, (jlong)event->ttffMs, jTtffSource, jTtffUri, (jint)event->adBreakInfo.breakIndex,
-        (jdouble)event->adBreakInfo.breakTimeMs, (jint)event->adBreakInfo.totalAdsInBreak, jAdId, jAdTitle,
-        (jdouble)event->adInfo.durationMs, (jdouble)event->adInfo.currentMs, (jint)event->adInfo.adIndexInBreak,
-        (jint)event->adInfo.totalAdsInBreak, (jboolean)event->adInfo.isSkippable, (jdouble)event->adInfo.skipOffsetMs,
-        jAdErrorMsg, (jboolean)event->interruptionBegan, (jboolean)event->interruptionShouldResume,
-        (jint)event->interruptionResumePolicy);
+        (jboolean)event->muted, (jlong)event->videoBitrateBps, (jlong)event->audioBitrateBps,
+        (jboolean)event->interruptionBegan, (jboolean)event->interruptionShouldResume,
+        (jint)event->interruptionResumePolicy,
+        extCode, extFlags, jExtValues, jExtText, jExtDetail, jExtAux);
 
     (*env)->DeleteLocalRef(env, jErrorMsg);
     (*env)->DeleteLocalRef(env, jErrorCode);
-    (*env)->DeleteLocalRef(env, jCacheUri);
-    (*env)->DeleteLocalRef(env, jPreloadUri);
-    (*env)->DeleteLocalRef(env, jPreloadError);
-    (*env)->DeleteLocalRef(env, jTtffSource);
-    (*env)->DeleteLocalRef(env, jTtffUri);
-    (*env)->DeleteLocalRef(env, jAdId);
-    (*env)->DeleteLocalRef(env, jAdTitle);
-    (*env)->DeleteLocalRef(env, jAdErrorMsg);
+    if (jExtValues) (*env)->DeleteLocalRef(env, jExtValues);
+    if (jExtText) (*env)->DeleteLocalRef(env, jExtText);
+    if (jExtDetail) (*env)->DeleteLocalRef(env, jExtDetail);
+    if (jExtAux) (*env)->DeleteLocalRef(env, jExtAux);
 }
 
 JNIEXPORT jint JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeSubscribeDomain(
@@ -830,25 +855,24 @@ JNIEXPORT jint JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinato
     jclass callbackClass = (*env)->GetObjectClass(env, globalCallback);
     jmethodID methodId =
         (*env)->GetMethodID(env, callbackClass, "onDomainEvent",
-                            /* 1-17: type, old/new state, position x4+live, item source, queue idx,
-                               error msg/code, rate/volume/muted, bitrates */
-                            "(IIIJJJJZIILjava/lang/String;Ljava/lang/String;DDZJJ"
-                            /* 18-19: cache uri + bytes */
-                            "Ljava/lang/String;J"
-                            /* 20-23: preload uri, layer, duration, error */
-                            "Ljava/lang/String;IJLjava/lang/String;"
-                            /* 24-26: ttff ms, source, uri */
-                            "JLjava/lang/String;Ljava/lang/String;"
-                            /* 27-29: ad break index, time, total ads */
-                            "IDI"
-                            /* 30-31: ad id, title */
+                            /* 1-3: type, old/new state */
+                            "(III"
+                            /* 4-8: position x4 + live */
+                            "JJJJZ"
+                            /* 9-10: item source, queue index */
+                            "II"
+                            /* 11-12: error msg/code */
                             "Ljava/lang/String;Ljava/lang/String;"
-                            /* 32-37: ad duration/current, index in break, pod total, skippable, offset */
-                            "DDIIZD"
-                            /* 38: ad error message */
-                            "Ljava/lang/String;"
-                            /* 39-41: interruption began, OS resume hint, policy in effect */
+                            /* 13-15: rate/volume/muted */
+                            "DDZ"
+                            /* 16-17: bitrates */
+                            "JJ"
+                            /* 18-20: interruption began, OS resume hint, policy */
                             "ZZI"
+                            /* 21-23: extension code, flags, value vector */
+                            "II[J"
+                            /* 24-26: extension text/detail/aux */
+                            "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
                             ")V");
     (*env)->DeleteLocalRef(env, callbackClass);
 
@@ -869,6 +893,15 @@ JNIEXPORT jint JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinato
 
     AviationEventBus *bus = aviation_coordinator_get_event_bus(coord);
     uint32_t subId = aviation_event_bus_subscribe_domain(bus, domainCallbackTrampoline, (void *)(intptr_t)slot);
+
+    /* Same contract as the command channel: 0 means the bus refused, so
+     * release the GlobalRef and slot rather than leaking them. */
+    if (subId == 0) {
+        pthread_mutex_unlock(&gSubMutex);
+        LOGE("Domain subscription refused: event bus at capacity");
+        (*env)->DeleteGlobalRef(env, globalCallback);
+        return 0;
+    }
 
     gSubscriptions[slot].callbackRef = globalCallback;
     gSubscriptions[slot].methodId = methodId;
@@ -903,10 +936,16 @@ JNIEXPORT void JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinato
     pthread_mutex_unlock(&gSubMutex);
 }
 
-/* ─── Cache event emission ─────────────────────────────────────────── */
+/* ─── Extension event emission ─────────────────────────────────────── */
 
-JNIEXPORT void JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeEmitDomainCacheEvent(
-    JNIEnv *env, jclass clazz, jlong ptr, jint type, jstring uri, jlong bytes) {
+/*
+ * Single entry point for adapter-layer feature telemetry (ads, cache,
+ * preload, metrics). The code table and payload slot conventions live in
+ * aviation_extension_events.h; the Kotlin side mirrors it as ExtCodes.
+ */
+JNIEXPORT void JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeEmitDomainExtensionEvent(
+    JNIEnv *env, jclass clazz, jlong ptr, jint code, jint flags, jlongArray values,
+    jstring text, jstring detail, jstring aux) {
     (void)clazz;
     AviationCoordinator *coord = toCoordinator(ptr);
     if (!coord)
@@ -915,100 +954,20 @@ JNIEXPORT void JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinato
     AviationEventBus *bus = aviation_coordinator_get_event_bus(coord);
     AviationDomainEvent evt;
     memset(&evt, 0, sizeof(evt));
-    evt.type = (int32_t)type;
-    evt.cacheBytes = (int64_t)bytes;
+    evt.type = AVIATION_EVT_EXTENSION;
+    evt.extension.code = (int32_t)code;
+    evt.extension.flags = (int32_t)flags;
 
-    const char *uriChars = (*env)->GetStringUTFChars(env, uri, NULL);
-    if (uriChars) {
-        strncpy(evt.cacheUri, uriChars, AVIATION_MAX_URI_LEN - 1);
-        (*env)->ReleaseStringUTFChars(env, uri, uriChars);
+    if (values) {
+        jsize len = (*env)->GetArrayLength(env, values);
+        if (len > AVIATION_EXT_VALUE_COUNT)
+            len = AVIATION_EXT_VALUE_COUNT;
+        (*env)->GetLongArrayRegion(env, values, 0, len, evt.extension.values);
     }
 
-    aviation_event_bus_emit_domain(bus, &evt);
-}
-
-/* ─── Preload event emission ───────────────────────────────────────── */
-
-JNIEXPORT void JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeEmitDomainPreloadEvent(
-    JNIEnv *env, jclass clazz, jlong ptr, jint type, jstring uri, jint layer, jlong durationMs, jstring error) {
-    (void)clazz;
-    AviationCoordinator *coord = toCoordinator(ptr);
-    if (!coord)
-        return;
-
-    AviationEventBus *bus = aviation_coordinator_get_event_bus(coord);
-    AviationDomainEvent evt;
-    memset(&evt, 0, sizeof(evt));
-    evt.type = (int32_t)type;
-    evt.preloadLayer = (int32_t)layer;
-    evt.preloadDurationMs = (int64_t)durationMs;
-
-    jstring_to_cstr(env, uri, evt.preloadUri, AVIATION_MAX_URI_LEN);
-
-    if (error) {
-        jstring_to_cstr(env, error, evt.preloadError, AVIATION_MAX_ERROR_LEN);
-    }
-
-    aviation_event_bus_emit_domain(bus, &evt);
-}
-
-/* ─── TTFF event emission ──────────────────────────────────────────── */
-
-JNIEXPORT void JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeEmitDomainTtffEvent(
-    JNIEnv *env, jclass clazz, jlong ptr, jlong ttffMs, jstring source, jstring uri) {
-    (void)clazz;
-    AviationCoordinator *coord = toCoordinator(ptr);
-    if (!coord)
-        return;
-
-    AviationEventBus *bus = aviation_coordinator_get_event_bus(coord);
-    AviationDomainEvent evt;
-    memset(&evt, 0, sizeof(evt));
-    evt.type = AVIATION_EVT_TTFF;
-    evt.ttffMs = (int64_t)ttffMs;
-
-    jstring_to_cstr(env, source, evt.ttffSource, 32);
-    jstring_to_cstr(env, uri, evt.ttffUri, AVIATION_MAX_URI_LEN);
-
-    aviation_event_bus_emit_domain(bus, &evt);
-}
-
-/* ─── Ad event emission ────────────────────────────────────────────── */
-
-JNIEXPORT void JNICALL Java_com_margelo_nitro_aviation_bridge_PlaybackCoordinatorJNI_nativeEmitDomainAdEvent(
-    JNIEnv *env, jclass clazz, jlong ptr, jint type, jint breakIndex, jdouble breakTimeMs, jint totalAdsInBreak,
-    jstring adId, jstring title, jdouble durationMs, jdouble currentMs, jint adIndexInBreak, jint adTotalAdsInBreak,
-    jboolean isSkippable, jdouble skipOffsetMs, jstring errorMessage) {
-    (void)clazz;
-    AviationCoordinator *coord = toCoordinator(ptr);
-    if (!coord)
-        return;
-
-    AviationEventBus *bus = aviation_coordinator_get_event_bus(coord);
-    AviationDomainEvent evt;
-    memset(&evt, 0, sizeof(evt));
-    evt.type = (int32_t)type;
-
-    evt.adBreakInfo.breakIndex = (int32_t)breakIndex;
-    evt.adBreakInfo.breakTimeMs = breakTimeMs;
-    evt.adBreakInfo.totalAdsInBreak = (int32_t)totalAdsInBreak;
-
-    if (adId) {
-        jstring_to_cstr(env, adId, evt.adInfo.adId, AVIATION_MAX_AD_ID_LEN);
-    }
-    if (title) {
-        jstring_to_cstr(env, title, evt.adInfo.title, AVIATION_MAX_TITLE_LEN);
-    }
-    evt.adInfo.durationMs = durationMs;
-    evt.adInfo.currentMs = currentMs;
-    evt.adInfo.adIndexInBreak = (int32_t)adIndexInBreak;
-    evt.adInfo.totalAdsInBreak = (int32_t)adTotalAdsInBreak;
-    evt.adInfo.isSkippable = (bool)isSkippable;
-    evt.adInfo.skipOffsetMs = skipOffsetMs;
-
-    if (errorMessage) {
-        jstring_to_cstr(env, errorMessage, evt.adErrorMessage, AVIATION_MAX_ERROR_LEN);
-    }
+    jstring_to_cstr(env, text, evt.extension.text, AVIATION_EXT_STR_LEN);
+    jstring_to_cstr(env, detail, evt.extension.detail, AVIATION_EXT_STR_LEN);
+    jstring_to_cstr(env, aux, evt.extension.aux, AVIATION_EXT_STR_LEN);
 
     aviation_event_bus_emit_domain(bus, &evt);
 }

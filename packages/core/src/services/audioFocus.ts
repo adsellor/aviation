@@ -19,7 +19,8 @@ export interface AudioFocusArbiter {
 export interface AudioFocusOwner {
   readonly playerId: string;
   readonly session: AudioSessionHybrid;
-  onActiveChanged(active: boolean): void;
+  /** Optional mirror of handle.isActive; consumers usually just read that. */
+  onActiveChanged?(active: boolean): void;
 }
 
 interface AudioFocusArbiterOptions {
@@ -33,9 +34,18 @@ export function createAudioFocusArbiter(
 }
 
 class DefaultAudioFocusArbiter implements AudioFocusArbiter {
+  // Two levels of "active" live here, and keeping them apart is the whole
+  // design. `logicallyActiveHandles` is the arbiter's answer to "who owns
+  // playback": exactly one handle under 'exclusive', several under
+  // 'mixWithOthers'. `nativeActivatedHandles` records every handle whose OS
+  // session was actually activated; under 'mixWithOthers' a released handle
+  // stays in it until the LAST logical owner releases, at which point the
+  // sweep below deactivates everyone else's session. A disposed handle can
+  // therefore still sit in `nativeActivatedHandles` after leaving `handles`
+  // — which is why dispose() unions both sets instead of iterating handles.
   private readonly handles = new Set<AudioFocusHandleImpl>();
-  private readonly activeHandles = new Set<AudioFocusHandleImpl>();
-  private readonly nativeActiveHandles = new Set<AudioFocusHandleImpl>();
+  private readonly logicallyActiveHandles = new Set<AudioFocusHandleImpl>();
+  private readonly nativeActivatedHandles = new Set<AudioFocusHandleImpl>();
   private activeOwner: AudioFocusHandleImpl | undefined;
   private disposed = false;
 
@@ -63,11 +73,11 @@ class DefaultAudioFocusArbiter implements AudioFocusArbiter {
     this.disposed = true;
 
     const handles = Array.from(
-      new Set([...this.handles, ...this.nativeActiveHandles])
+      new Set([...this.handles, ...this.nativeActivatedHandles])
     );
     this.handles.clear();
-    this.activeHandles.clear();
-    this.nativeActiveHandles.clear();
+    this.logicallyActiveHandles.clear();
+    this.nativeActivatedHandles.clear();
     this.activeOwner = undefined;
     await Promise.all(handles.map((handle) => handle.disposeFromArbiter()));
   }
@@ -79,14 +89,14 @@ class DefaultAudioFocusArbiter implements AudioFocusArbiter {
       const previous = this.activeOwner;
       if (previous && previous !== handle) {
         await previous.releaseFromArbiter({ deactivateNative: true });
-        this.activeHandles.delete(previous);
-        this.nativeActiveHandles.delete(previous);
+        this.logicallyActiveHandles.delete(previous);
+        this.nativeActivatedHandles.delete(previous);
       }
     }
 
     await handle.activateFromArbiter();
-    this.activeHandles.add(handle);
-    this.nativeActiveHandles.add(handle);
+    this.logicallyActiveHandles.add(handle);
+    this.nativeActivatedHandles.add(handle);
     this.activeOwner = handle;
   }
 
@@ -98,7 +108,7 @@ class DefaultAudioFocusArbiter implements AudioFocusArbiter {
   async disposeHandle(handle: AudioFocusHandleImpl): Promise<void> {
     if (this.disposed || !this.handles.has(handle)) {
       await handle.disposeFromArbiter();
-      this.nativeActiveHandles.delete(handle);
+      this.nativeActivatedHandles.delete(handle);
       return;
     }
 
@@ -106,40 +116,45 @@ class DefaultAudioFocusArbiter implements AudioFocusArbiter {
     handle.markDisposedFromArbiter();
     this.handles.delete(handle);
     if (!handle.isNativeActive) {
-      this.nativeActiveHandles.delete(handle);
+      this.nativeActivatedHandles.delete(handle);
     }
   }
 
   private async releaseHandle(handle: AudioFocusHandleImpl): Promise<void> {
-    this.activeHandles.delete(handle);
+    this.logicallyActiveHandles.delete(handle);
 
+    // Deactivate the OS session only when nobody else could be relying on
+    // shared output: exclusive policy never shares, and the last logical
+    // owner of a mixing group must not leave its session dangling.
     const shouldDeactivateNative =
-      this.policy === 'exclusive' || this.activeHandles.size === 0;
+      this.policy === 'exclusive' || this.logicallyActiveHandles.size === 0;
     await handle.releaseFromArbiter({
       deactivateNative: shouldDeactivateNative,
     });
 
     if (!handle.isNativeActive) {
-      this.nativeActiveHandles.delete(handle);
+      this.nativeActivatedHandles.delete(handle);
     }
 
+    // Fall back to the most recently activated remaining owner so
+    // getActiveOwnerId() keeps naming whoever is playing now.
     if (this.activeOwner === handle) {
-      this.activeOwner = getLast(this.activeHandles);
+      this.activeOwner = getLast(this.logicallyActiveHandles);
     }
 
-    if (this.policy === 'mixWithOthers' && this.activeHandles.size === 0) {
+    if (this.policy === 'mixWithOthers' && this.logicallyActiveHandles.size === 0) {
       await this.deactivateInactiveNativeHandles();
     }
   }
 
   private async deactivateInactiveNativeHandles(): Promise<void> {
-    const inactiveNativeHandles = Array.from(this.nativeActiveHandles).filter(
-      (handle) => !this.activeHandles.has(handle)
+    const inactiveNativeHandles = Array.from(this.nativeActivatedHandles).filter(
+      (handle) => !this.logicallyActiveHandles.has(handle)
     );
 
     for (const handle of inactiveNativeHandles) {
       await handle.deactivateNativeFromArbiter();
-      this.nativeActiveHandles.delete(handle);
+      this.nativeActivatedHandles.delete(handle);
     }
   }
 
@@ -210,7 +225,7 @@ class AudioFocusHandleImpl implements AudioFocusHandle {
       this.nativeActive = true;
     }
     this.active = true;
-    this.owner.onActiveChanged(true);
+    this.owner.onActiveChanged?.(true);
   }
 
   async releaseFromArbiter(options: {
@@ -226,7 +241,7 @@ class AudioFocusHandleImpl implements AudioFocusHandle {
 
     if (wasActive) {
       this.active = false;
-      this.owner.onActiveChanged(false);
+      this.owner.onActiveChanged?.(false);
     }
   }
 

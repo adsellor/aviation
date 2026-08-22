@@ -131,6 +131,23 @@ extension HybridPlaybackEngine {
         attachment.reportOutputErrorBlock = { [weak self] message, code in
             self?.playbackOutput?.callbacks.onError?(message, code)
         }
+        // Recorder integration: policy is snapshotted INTO the receipt at
+        // pause time (interruptionAutoResumes); resume stays mechanical.
+        attachment.recorderPauseBlock = { [weak self] in
+            guard let self,
+                  let coord = coordinator,
+                  aviation_coordinator_get_state(coord) == AVIATION_STATE_PLAYING
+            else { return nil }
+            aviation_coordinator_pause(coord)
+            return NSNumber(value: interruptionAutoResumes)
+        }
+        attachment.recorderResumeBlock = { [weak self] in
+            guard let self,
+                  let coord = coordinator,
+                  aviation_coordinator_get_state(coord) == AVIATION_STATE_PAUSED
+            else { return }
+            aviation_coordinator_play(coord)
+        }
     }
 
     func registerEngineAttachment() {
@@ -151,7 +168,12 @@ extension HybridPlaybackEngine {
 
     /// Expose the underlying AVPlayer so VideoView can attach its AVPlayerLayer
     /// and ads adapters (e.g., IMA) can create content playhead trackers.
-    var underlyingPlayer: AVPlayer? { decoder?.avPlayer }
+    var underlyingPlayer: AVPlayer? { avDecoder?.avPlayer }
+
+    /// The concrete AVFoundation decoder when the default adapter is
+    /// installed. The composition root may couple to it; the DecoderPort
+    /// protocol stays platform-free.
+    var avDecoder: AVPlayerDecoderAdapter? { decoder as? AVPlayerDecoderAdapter }
 
     /// Expose the coordinator pointer for ads adapters that need direct C API access.
     var coordinatorPtr: OpaquePointer? { coordinator }
@@ -184,62 +206,36 @@ extension HybridPlaybackEngine {
         nowPlayingAdapter.clearAdMode()
     }
 
-    /// Emit an ad lifecycle event through the C domain event bus.
+    /// Emit an ad lifecycle event as adapter telemetry (AVIATION_EXT_AD_*
+    /// family; slot conventions in aviation_extension_events.h).
     /// Called from the IMA attachment bridge.
     func emitAdDomainEvent(
-        type: Int32, breakIndex: Int32, breakTimeMs: Double, totalAdsInBreak: Int32,
+        code: Int32, breakIndex: Int32, breakTimeMs: Double, totalAdsInBreak: Int32,
         adId: String?, title: String?, durationMs: Double, currentMs: Double,
-        adIndexInBreak: Int32, adTotalAdsInBreak: Int32,
+        adIndexInBreak: Int32, adTotalAdsInBreak _: Int32,
         isSkippable: Bool, skipOffsetMs: Double, errorMessage: String?
     ) {
         guard let coord = coordinator else { return }
         let bus = aviation_coordinator_get_event_bus(coord)
 
-        var event = AviationDomainEvent()
-        memset(&event, 0, MemoryLayout<AviationDomainEvent>.size)
-        event.type = type
-        event.adBreakInfo.breakIndex = breakIndex
-        event.adBreakInfo.breakTimeMs = breakTimeMs
-        event.adBreakInfo.totalAdsInBreak = totalAdsInBreak
-
-        if let adId {
-            adId.withCString { ptr in
-                withUnsafeMutablePointer(to: &event.adInfo.adId) { dest in
-                    _ = strncpy(
-                        UnsafeMutableRawPointer(dest).assumingMemoryBound(to: CChar.self),
-                        ptr, Int(AVIATION_MAX_AD_ID_LEN) - 1
-                    )
-                }
-            }
-        }
-        if let title {
-            title.withCString { ptr in
-                withUnsafeMutablePointer(to: &event.adInfo.title) { dest in
-                    _ = strncpy(
-                        UnsafeMutableRawPointer(dest).assumingMemoryBound(to: CChar.self),
-                        ptr, Int(AVIATION_MAX_TITLE_LEN) - 1
-                    )
-                }
-            }
-        }
-        event.adInfo.durationMs = durationMs
-        event.adInfo.currentMs = currentMs
-        event.adInfo.adIndexInBreak = adIndexInBreak
-        event.adInfo.totalAdsInBreak = adTotalAdsInBreak
-        event.adInfo.isSkippable = isSkippable
-        event.adInfo.skipOffsetMs = skipOffsetMs
-
-        if let errorMessage {
-            errorMessage.withCString { ptr in
-                withUnsafeMutablePointer(to: &event.adErrorMessage) { dest in
-                    _ = strncpy(
-                        UnsafeMutableRawPointer(dest).assumingMemoryBound(to: CChar.self),
-                        ptr, Int(AVIATION_MAX_ERROR_LEN) - 1
-                    )
-                }
-            }
-        }
-
-        aviation_event_bus_emit_domain(bus, &event)
+        var flags: Int32 = 0
+        if isSkippable { flags |= AviationExtCode.flagAdSkippable }
+        let event = AviationExt.event(
+            code: code,
+            flags: flags,
+            values: [
+                Int64(breakIndex),
+                AviationExt.bits(breakTimeMs),
+                Int64(totalAdsInBreak),
+                AviationExt.bits(durationMs),
+                AviationExt.bits(currentMs),
+                Int64(adIndexInBreak),
+                AviationExt.bits(skipOffsetMs),
+            ],
+            text: adId ?? "",
+            detail: title ?? "",
+            aux: errorMessage ?? ""
+        )
+        AviationExt.emit(event, on: bus)
     }
 }

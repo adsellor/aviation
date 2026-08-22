@@ -37,11 +37,29 @@ export const MediaItem = {
  * {@link MediaItemConfig}. HybridObjects created by Nitro carry a `dispose()`
  * method from the HybridObject base interface; plain config objects do not.
  */
-export function isMediaItem(value: unknown): value is MediaItemHybrid {
+function isMediaItem(value: unknown): value is MediaItemHybrid {
   return (
     typeof value === 'object' &&
     value !== null &&
     'uri' in value &&
     typeof (value as Record<string, unknown>).dispose === 'function'
   );
+}
+
+/** Any source form accepted by player.load / player.loadAndPlay. */
+export type MediaSource = string | MediaItemConfig | MediaItemHybrid;
+
+/**
+ * Coerce any accepted source form into a native MediaItem.
+ *
+ * The single normalization point for string/config/instance dispatch —
+ * load(), loadAndPlay(), and queue application all route through here so
+ * the coercion rules (bare URI → no metadata; config → factory; instance →
+ * used as-is) are defined once.
+ */
+export function toMediaItem(source: MediaSource): MediaItemHybrid {
+  if (isMediaItem(source)) return source;
+  return typeof source === 'string'
+    ? MediaItem.fromUri(source)
+    : MediaItem.create(source);
 }

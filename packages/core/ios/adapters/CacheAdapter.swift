@@ -713,9 +713,9 @@ extension CacheAdapter: CommandInterceptor {
             let entry = metadata[cacheKey]
             metadataLock.unlock()
             let sizeBytes = entry?.sizeBytes ?? 0
-            emitCacheEvent(type: AVIATION_EVT_CACHE_HIT, uri: context.uri, bytes: sizeBytes)
+            emitCacheEvent(code: AviationExtCode.cacheHit, uri: context.uri, bytes: sizeBytes)
         } else {
-            emitCacheEvent(type: AVIATION_EVT_CACHE_MISS, uri: context.uri, bytes: 0)
+            emitCacheEvent(code: AviationExtCode.cacheMiss, uri: context.uri, bytes: 0)
         }
 
         // Create cache-aware asset and store in context
@@ -751,23 +751,13 @@ extension CacheAdapter {
 // MARK: - Cache Event Emission
 
 extension CacheAdapter {
-    /// Emit a cache hit/miss event through the C event bus.
-    private func emitCacheEvent(type: AviationDomainEventType, uri: String, bytes: Int64) {
+    /// Emit a cache hit/miss as adapter telemetry through the C event bus
+    /// (AVIATION_EXT_CACHE_*; slots in aviation_extension_events.h).
+    private func emitCacheEvent(code: Int32, uri: String, bytes: Int64) {
         guard let bus = eventBusPtr else { return }
-        var event = AviationDomainEvent()
-        event.type = Int32(type.rawValue)
-        event.cacheBytes = bytes
-
-        uri.withCString { uriPtr in
-            withUnsafeMutablePointer(to: &event.cacheUri) { dest in
-                _ = strncpy(
-                    UnsafeMutableRawPointer(dest).assumingMemoryBound(to: CChar.self),
-                    uriPtr,
-                    Int(AVIATION_MAX_URI_LEN) - 1
-                )
-            }
-        }
-
-        aviation_event_bus_emit_domain(bus, &event)
+        AviationExt.emit(
+            AviationExt.event(code: code, values: [bytes], text: uri),
+            on: bus
+        )
     }
 }

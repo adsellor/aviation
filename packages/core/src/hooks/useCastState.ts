@@ -21,8 +21,9 @@ const IDLE_CAST_STATE: CastStateInfo = {
 /**
  * Subscribe to AirPlay/cast connection state changes.
  *
- * On iOS, this detects AirPlay output routes via AVAudioSession route changes.
- * On Android, this returns 'disconnected' (Chromecast support requires @react-native-aviation/cast).
+ * Reflects whichever playback output currently owns the session: AirPlay
+ * presence on iOS, a Cast session on either platform (Chromecast requires
+ * @react-native-aviation/cast).
  *
  * Uses a ref-memoized snapshot so identical state does not trigger re-renders.
  *

@@ -350,7 +350,7 @@ class PreloadAdapter: NSObject, CommandInterceptor {
         guard ext != "m3u8", ext != "mpd" else { return }
 
         let startTime = CFAbsoluteTimeGetCurrent()
-        emitPreloadEvent(type: AVIATION_EVT_PRELOAD_STARTED, uri: uri, layer: 1)
+        emitPreloadEvent(code: AviationExtCode.preloadStarted, uri: uri, layer: 1)
 
         // Background download with low priority
         var request = URLRequest(url: url)
@@ -418,7 +418,7 @@ class PreloadAdapter: NSObject, CommandInterceptor {
                     let mimeType = (response as? HTTPURLResponse)?.mimeType
                     self.cacheAdapter.registerCachedFile(for: url, sizeBytes: bytes, mimeType: mimeType)
                     let durationMs = Int64((CFAbsoluteTimeGetCurrent() - startTime) * 1000)
-                    self.emitPreloadEvent(type: AVIATION_EVT_PRELOAD_COMPLETED, uri: uri, layer: 1, durationMs: durationMs)
+                    self.emitPreloadEvent(code: AviationExtCode.preloadCompleted, uri: uri, layer: 1, durationMs: durationMs)
                     #if DEBUG
                         NSLog("[Aviation.Preload] L1 cached %@ (%lld bytes, %lldms)", uri, bytes, durationMs)
                     #endif
@@ -445,7 +445,7 @@ class PreloadAdapter: NSObject, CommandInterceptor {
         guard !isLive else { return }
 
         let startTime = CFAbsoluteTimeGetCurrent()
-        emitPreloadEvent(type: AVIATION_EVT_PRELOAD_STARTED, uri: uri, layer: 2)
+        emitPreloadEvent(code: AviationExtCode.preloadStarted, uri: uri, layer: 2)
 
         // Create synthetic command event and load context
         var syntheticEvent = AviationCommandEvent()
@@ -495,7 +495,7 @@ class PreloadAdapter: NSObject, CommandInterceptor {
                 self.warmPoolTimestamps[uri] = Date()
 
                 let durationMs = Int64((CFAbsoluteTimeGetCurrent() - startTime) * 1000)
-                self.emitPreloadEvent(type: AVIATION_EVT_PRELOAD_COMPLETED, uri: uri, layer: 2, durationMs: durationMs)
+                self.emitPreloadEvent(code: AviationExtCode.preloadCompleted, uri: uri, layer: 2, durationMs: durationMs)
                 #if DEBUG
                     NSLog("[Aviation.Preload] L2 warm pool ready for %@ (%lldms)", uri, durationMs)
                 #endif
@@ -543,37 +543,19 @@ class PreloadAdapter: NSObject, CommandInterceptor {
 
     // MARK: - Preload Event Emission via C Event Bus
 
-    /// Emit a preload event through the C event bus.
-    private func emitPreloadEvent(type: AviationDomainEventType, uri: String, layer: Int32, durationMs: Int64 = 0, error: String? = nil) {
+    /// Emit a preload lifecycle event as adapter telemetry through the C
+    /// event bus (AVIATION_EXT_PRELOAD_*; slots in aviation_extension_events.h).
+    private func emitPreloadEvent(code: Int32, uri: String, layer: Int32, durationMs: Int64 = 0, error: String? = nil) {
         guard let bus = eventBusPtr else { return }
-        var event = AviationDomainEvent()
-        event.type = Int32(type.rawValue)
-        event.preloadLayer = layer
-        event.preloadDurationMs = durationMs
-
-        uri.withCString { uriPtr in
-            withUnsafeMutablePointer(to: &event.preloadUri) { dest in
-                _ = strncpy(
-                    UnsafeMutableRawPointer(dest).assumingMemoryBound(to: CChar.self),
-                    uriPtr,
-                    Int(AVIATION_MAX_URI_LEN) - 1
-                )
-            }
-        }
-
-        if let error {
-            error.withCString { errPtr in
-                withUnsafeMutablePointer(to: &event.preloadError) { dest in
-                    _ = strncpy(
-                        UnsafeMutableRawPointer(dest).assumingMemoryBound(to: CChar.self),
-                        errPtr,
-                        Int(AVIATION_MAX_ERROR_LEN) - 1
-                    )
-                }
-            }
-        }
-
-        aviation_event_bus_emit_domain(bus, &event)
+        AviationExt.emit(
+            AviationExt.event(
+                code: code,
+                values: [Int64(layer), durationMs],
+                text: uri,
+                aux: error ?? ""
+            ),
+            on: bus
+        )
     }
 
     // MARK: - Teardown

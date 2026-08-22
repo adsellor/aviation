@@ -4,7 +4,7 @@ import {
   createVideoViewAttachmentState,
   detachVideoView,
   syncVideoViewAttachment,
-} from '../components/videoViewAttachment';
+} from '../video/components/videoViewAttachment';
 
 type Engine = object;
 

@@ -11,7 +11,7 @@ Pod::Spec.new do |s|
   s.authors      = "adsellor"
 
   s.platforms    = { :ios => min_ios_version_supported }
-  s.source       = { :git => "https://github.com/adsellor/react-native-aviation.git", :tag => "#{s.version}" }
+  s.source       = { :git => "https://github.com/adsellor/react-native-aviation.git", :tag => "v#{s.version}" }
 
   # Override the module name so it matches what Nitrogen expects.
   # CocoaPods would default to "Aviation_IMA" (hyphen → underscore),

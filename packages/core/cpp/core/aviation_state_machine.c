@@ -164,9 +164,13 @@ static AviationStateResult loading_on_decoder(const AviationDecoderEvent *event,
             return aviation_state_transition(AVIATION_STATE_ERROR);
         }
         case AVIATION_DECODER_ENDED: {
-            AviationDomainEvent de = evt_playback_ended();
-            aviation_context_emit_domain(ctx, &de);
-            return aviation_state_transition(AVIATION_STATE_STOPPED);
+            /* An item cannot end before it has been READY, so an ENDED
+             * while LOADING is a stale dispatch from the SUPERSEDED item
+             * (its end notification racing the skip that replaced it).
+             * Emitting PLAYBACK_ENDED here makes the bridge auto-advance
+             * past the item that was just loaded. Drop it; if the NEW item
+             * truly ends, its own READY→…→ENDED sequence reports that. */
+            return aviation_state_noop();
         }
         case AVIATION_DECODER_BUFFERING:
             return aviation_state_noop(); /* Stay in Loading */

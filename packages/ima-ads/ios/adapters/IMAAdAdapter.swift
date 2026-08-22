@@ -427,7 +427,7 @@ class IMAAdAdapter: NSObject {
         currentAdInfo = info
 
         onAdProgress?(info)
-        emitAdDomainEvent(type: 16, breakInfo: currentAdBreakInfo, adInfo: info)
+        emitAdDomainEvent(code: Int32(AVIATION_EXT_AD_PROGRESS.rawValue), breakInfo: currentAdBreakInfo, adInfo: info)
     }
 
     // MARK: - Domain Event Subscription
@@ -515,12 +515,12 @@ class IMAAdAdapter: NSObject {
 
     // MARK: - Domain Event Emission
 
-    // C domain event types (aviation_types.h): 12=AD_BREAK_STARTED, 13=AD_BREAK_ENDED,
-    // 14=AD_STARTED, 15=AD_COMPLETED, 16=AD_PROGRESS, 17=AD_SKIPPED,
-    // 18=AD_TAPPED, 19=AD_ERROR, 20=AD_BUFFERING, 21=ALL_ADS_COMPLETED.
+    // Codes are core's extension vocabulary (aviation_extension_events.h,
+    // mirrored by ExtCodes.kt) — the engine bridge decodes them into the
+    // JS ad payload shapes.
 
     private func emitAdDomainEvent(
-        type: Int32,
+        code: Int32,
         breakInfo: AdBreakInfoSnapshot? = nil,
         adInfo: AdInfoSnapshot? = nil,
         errorMessage: String? = nil
@@ -528,7 +528,7 @@ class IMAAdAdapter: NSObject {
         guard !isReleased else { return }
 
         attachment?.emitAdDomainEvent(
-            withType: type,
+            withType: code,
             breakIndex: Int32(breakInfo?.breakIndex ?? 0),
             breakTimeMs: breakInfo?.breakTimeMs ?? 0.0,
             totalAdsInBreak: Int32(breakInfo?.totalAdsInBreak ?? 0),
@@ -574,7 +574,7 @@ extension IMAAdAdapter: IMAAdsLoaderDelegate {
         hasActiveAdSession = false
 
         onAdError?(message)
-        emitAdDomainEvent(type: 19, errorMessage: message)
+        emitAdDomainEvent(code: Int32(AVIATION_EXT_AD_ERROR.rawValue), errorMessage: message)
 
         // Resume content playback on ad load failure
         onContentResumeRequested?()
@@ -610,7 +610,7 @@ extension IMAAdAdapter: IMAAdsManagerDelegate {
                 // Only fire ad break started for the first ad in the pod
                 if ad.adPodInfo.adPosition == 1 {
                     onAdBreakStarted?(breakInfo)
-                    emitAdDomainEvent(type: 12, breakInfo: breakInfo)
+                    emitAdDomainEvent(code: Int32(AVIATION_EXT_AD_BREAK_STARTED.rawValue), breakInfo: breakInfo)
                 }
 
                 let adInfo = AdInfoSnapshot(
@@ -625,7 +625,7 @@ extension IMAAdAdapter: IMAAdsManagerDelegate {
                 )
                 currentAdInfo = adInfo
                 onAdStarted?(adInfo)
-                emitAdDomainEvent(type: 14, breakInfo: breakInfo, adInfo: adInfo)
+                emitAdDomainEvent(code: Int32(AVIATION_EXT_AD_STARTED.rawValue), breakInfo: breakInfo, adInfo: adInfo)
 
                 // Update now playing info to show ad metadata
                 attachment?.setNowPlayingAdMode(
@@ -643,7 +643,7 @@ extension IMAAdAdapter: IMAAdsManagerDelegate {
                 var completedInfo = info
                 completedInfo.currentMs = info.durationMs
                 onAdCompleted?(completedInfo)
-                emitAdDomainEvent(type: 15, breakInfo: currentAdBreakInfo, adInfo: completedInfo)
+                emitAdDomainEvent(code: Int32(AVIATION_EXT_AD_COMPLETED.rawValue), breakInfo: currentAdBreakInfo, adInfo: completedInfo)
             }
 
             currentAdInfo = nil
@@ -658,7 +658,7 @@ extension IMAAdAdapter: IMAAdsManagerDelegate {
 
                 if let breakInfo = currentAdBreakInfo {
                     onAdBreakEnded?(breakInfo)
-                    emitAdDomainEvent(type: 13, breakInfo: breakInfo)
+                    emitAdDomainEvent(code: Int32(AVIATION_EXT_AD_BREAK_ENDED.rawValue), breakInfo: breakInfo)
                     adBreakCount += 1
                 }
 
@@ -673,13 +673,13 @@ extension IMAAdAdapter: IMAAdsManagerDelegate {
             stopProgressTimer()
             if let info = currentAdInfo {
                 onAdSkipped?(info)
-                emitAdDomainEvent(type: 17, breakInfo: currentAdBreakInfo, adInfo: info)
+                emitAdDomainEvent(code: Int32(AVIATION_EXT_AD_SKIPPED.rawValue), breakInfo: currentAdBreakInfo, adInfo: info)
             }
 
         case .TAPPED, .CLICKED:
             if let info = currentAdInfo {
                 onAdTapped?(info)
-                emitAdDomainEvent(type: 18, breakInfo: currentAdBreakInfo, adInfo: info)
+                emitAdDomainEvent(code: Int32(AVIATION_EXT_AD_TAPPED.rawValue), breakInfo: currentAdBreakInfo, adInfo: info)
             }
 
         case .ALL_ADS_COMPLETED:
@@ -687,7 +687,7 @@ extension IMAAdAdapter: IMAAdsManagerDelegate {
             hasActiveAdSession = false
             stopProgressTimer()
             onAllAdsCompleted?()
-            emitAdDomainEvent(type: 21)
+            emitAdDomainEvent(code: Int32(AVIATION_EXT_ALL_ADS_COMPLETED.rawValue))
 
             // Restore content metadata in now playing
             attachment?.clearNowPlayingAdMode()
@@ -713,7 +713,7 @@ extension IMAAdAdapter: IMAAdsManagerDelegate {
         stopProgressTimer()
 
         onAdError?(message)
-        emitAdDomainEvent(type: 19, errorMessage: message)
+        emitAdDomainEvent(code: Int32(AVIATION_EXT_AD_ERROR.rawValue), errorMessage: message)
 
         // Restore content metadata in now playing
         attachment?.clearNowPlayingAdMode()
@@ -749,7 +749,7 @@ extension IMAAdAdapter: IMAAdsManagerDelegate {
 
             if let breakInfo = currentAdBreakInfo {
                 onAdBreakEnded?(breakInfo)
-                emitAdDomainEvent(type: 13, breakInfo: breakInfo)
+                emitAdDomainEvent(code: Int32(AVIATION_EXT_AD_BREAK_ENDED.rawValue), breakInfo: breakInfo)
                 adBreakCount += 1
             }
 

@@ -19,15 +19,18 @@ export function Button({
   onPress,
   tone = 'default',
   disabled = false,
+  testID,
 }: {
   title: string;
   onPress: () => void;
   tone?: 'default' | 'primary' | 'danger' | 'muted';
   disabled?: boolean;
+  testID?: string;
 }) {
   return (
     <Pressable
       accessibilityRole="button"
+      testID={testID}
       disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => [
@@ -100,10 +103,16 @@ export function Section({
 }
 
 export function Stat({ label, value }: { label: string; value: string }) {
+  // Rendered as "label:value" so Maestro can assert exact pairs like
+  // 'Volume:80%' without depending on layout.
   return (
     <View style={styles.stat}>
       <Text style={styles.statLabel}>{label}</Text>
-      <Text style={styles.statValue} numberOfLines={1}>
+      <Text
+        testID={`stat-${label.toLowerCase()}`}
+        style={styles.statValue}
+        numberOfLines={1}
+      >
         {value}
       </Text>
     </View>
@@ -139,8 +148,12 @@ export const PositionReadout = memo(function PositionReadout({
     <>
       <Meter progress={position.progress} />
       <View style={styles.timeRow}>
-        <Text style={styles.secondaryText}>{progressText}</Text>
-        <Text style={styles.secondaryText}>{playbackState}</Text>
+        <Text testID="position-text" style={styles.secondaryText}>
+          {progressText}
+        </Text>
+        <Text testID="state-text" style={styles.secondaryText}>
+          state:{playbackState}
+        </Text>
       </View>
     </>
   );

@@ -17,8 +17,6 @@ export interface OutputWiring {
     name: string,
     engine: PlaybackEngine | null
   ): PlaybackOutputHandle;
-  /** Whether any registered output currently owns playback. */
-  hasClaim(): boolean;
   resetState(): void;
 }
 
@@ -68,10 +66,6 @@ export function createOutputWiring(
           generation++;
         },
       };
-    },
-
-    hasClaim(): boolean {
-      return claimedBy !== null;
     },
 
     resetState(): void {

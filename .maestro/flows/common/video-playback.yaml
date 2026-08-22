@@ -1,0 +1,36 @@
+appId: ${APP_ID}
+---
+- runFlow:
+    file: ../../lib/reset.yaml
+
+- assertVisible: "Video surface"
+- runFlow:
+    when:
+      platform: Android
+    commands:
+      - tapOn: "Diagnostics"
+      - tapOn:
+          id: "lab-next"
+      - tapOn:
+          id: "lab-next"
+      - tapOn:
+          id: "lab-next"
+      - tapOn:
+          id: "lab-next"
+      - tapOn: "Player"
+      - assertVisible: "Sintel (trailer)"
+      - assertVisible: "state:playing"
+
+- runFlow:
+    when:
+      notVisible: "state:playing"
+    commands:
+      - tapOn:
+          id: "play-toggle"
+- extendedWaitUntil:
+    visible: "state:playing"
+    timeout: 15000
+
+- extendedWaitUntil:
+    notVisible: "0:00 /"
+    timeout: 15000

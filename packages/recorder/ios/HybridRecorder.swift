@@ -24,6 +24,18 @@ final class HybridRecorder: HybridRecorderSpec {
     @Guarded private var finalizing = false
 
     @Guarded private var _state: RecorderState = .idle
+
+    // Session snapshot taken at capture start and restored at teardown.
+    // AVAudioEngine's input tap only produces data in a record-capable
+    // category, but leaving that category installed after capture silently
+    // changes routing/volume for every player in the process — the app's
+    // pre-recording configuration must win once we're done.
+    private var savedCategory: AVAudioSession.Category?
+    private var savedOptions: AVAudioSession.CategoryOptions = []
+    private var savedMode: AVAudioSession.Mode?
+
+    // Engines this recorder paused at start; resumed on every stop path.
+    @Guarded private var pausedReceipts: [AviationPauseReceipt] = []
     var state: RecorderState { _state }
 
     private var engine: AVAudioEngine?
@@ -70,7 +82,17 @@ final class HybridRecorder: HybridRecorderSpec {
             // Outside the lifecycle queue on purpose: this can show a system
             // dialog, and blocking the queue on the user would stall stop().
             try requireMicrophonePermission()
-            try lifecycle.sync { try beginCapture(options: options) }
+            // Capture competes with playback for the microphone; library
+            // policy is pause-on-record, resume-on-stop (policy-gated).
+            let receipts = AviationEngineRegistry.pausePlayingEngines()
+            pausedReceipts = receipts
+            do {
+                try lifecycle.sync { try beginCapture(options: options) }
+            } catch {
+                AviationEngineRegistry.resumeEngines(receipts)
+                pausedReceipts = []
+                throw error
+            }
         }
     }
 
@@ -100,6 +122,43 @@ final class HybridRecorder: HybridRecorderSpec {
         }
 
         let destination = URL(fileURLWithPath: options.destination)
+
+        // Capture needs a record-capable category; remember the app's
+        // current configuration so finishCapture can restore it verbatim.
+        let session = AVAudioSession.sharedInstance()
+        savedCategory = session.category
+        savedOptions = session.categoryOptions
+        savedMode = session.mode
+        #if DEBUG
+            NSLog("[AviationRecorder] capture start: saved %@", "\(savedCategory!.rawValue)/\(savedOptions.rawValue)/\(savedMode?.rawValue ?? "-")")
+        #endif
+
+        // Everything past this point assumes the record-capable category is
+        // installed. Any throw must roll the session back: leaving
+        // .playAndRecord installed silently reroutes every player in the
+        // process, AND the next successful start() would snapshot the
+        // polluted state as the "original" configuration — making the
+        // damage permanent across stop-time restores.
+        do {
+            if session.category != .playAndRecord {
+                try session.setMode(.default)
+                try session.setCategory(
+                    .playAndRecord,
+                    options: [.defaultToSpeaker, .allowBluetoothA2DP]
+                )
+                try session.setActive(true)
+            }
+            try beginCapturePipeline(options: options, destination: destination)
+        } catch {
+            restoreSessionConfiguration()
+            throw error
+        }
+    }
+
+    /// Session-mutating tail of capture setup. Runs with the record-capable
+    /// category already installed; any throw unwinds into beginCapture's
+    /// rollback.
+    private func beginCapturePipeline(options: RecordingOptions, destination: URL) throws {
         let sampleRate = options.sampleRate ?? Defaults.sampleRate
         let channels = options.channels ?? Defaults.channels
         let container = options.container ?? .aac
@@ -370,6 +429,20 @@ final class HybridRecorder: HybridRecorderSpec {
     /// The single finalize path. Whoever arrives first finishes the recording;
     /// everyone after gets the same result rather than a second finalize.
     private func finishCapture(reason: RecordingEndReason) throws -> Recording {
+        // Every teardown path — stop, error finalize, device failure — hands
+        // the paused transports back. defer() can neither swallow nor
+        // reorder the thrown error.
+        defer {
+            let receipts = pausedReceipts
+            pausedReceipts = []
+            if !receipts.isEmpty {
+                AviationEngineRegistry.resumeEngines(receipts)
+            }
+        }
+        return try finishCaptureInternal(reason: reason)
+    }
+
+    private func finishCaptureInternal(reason: RecordingEndReason) throws -> Recording {
         if _state == .idle {
             if let lastResult { return lastResult }
             throw lastFailure ?? RecorderError.busy("idle")
@@ -378,6 +451,11 @@ final class HybridRecorder: HybridRecorderSpec {
 
         engine?.inputNode.removeTap(onBus: 0)
         engine?.stop()
+        // A stopped-but-loaded graph can keep the input audio-unit path
+        // resident, which pins the record-time gain/route staging. Reset
+        // releases it so the restored session takes effect immediately.
+        engine?.reset()
+        restoreSessionConfiguration()
 
         guard let writer, let targetFormat else {
             reset()
@@ -489,5 +567,34 @@ final class HybridRecorder: HybridRecorderSpec {
         engine?.inputNode.removeTap(onBus: 0)
         engine?.stop()
         writer?.discard()
+    }
+
+    /// Put the session back exactly as the app had it before capture. Runs
+    /// on every teardown path (stop/pause-end/error) via finishCapture.
+    private func restoreSessionConfiguration() {
+        guard let category = savedCategory else { return }
+        let session = AVAudioSession.sharedInstance()
+        #if DEBUG
+            NSLog("[AviationRecorder] restore: target %@ | current %@ | outputs %@", "\(category.rawValue)/\(savedOptions.rawValue)/\(savedMode?.rawValue ?? "-")", "\(session.category.rawValue)/\(session.categoryOptions.rawValue)/\(session.mode.rawValue)", "\(session.currentRoute.outputs.map(\.portType.rawValue))")
+        #endif
+        do {
+            try session.setMode(savedMode ?? .default)
+            try session.setCategory(category, options: savedOptions)
+            // Drop any record-time port override and force the route to
+            // re-evaluate against the restored category.
+            try session.overrideOutputAudioPort(.none)
+            try session.setActive(true)
+            #if DEBUG
+                NSLog("[AviationRecorder] restore OK -> %@", "\(session.currentRoute.outputs.map(\.portType.rawValue))")
+            #endif
+        } catch {
+            // Never silent again: a failed restore is the exact cause of
+            // 'quiet forever' reports. Ungated on purpose — this must be
+            // visible in the wild.
+            NSLog("[AviationRecorder] RESTORE FAILED: %@ — leaving %@", String(describing: error), session.category.rawValue)
+        }
+        savedCategory = nil
+        savedOptions = []
+        savedMode = nil
     }
 }

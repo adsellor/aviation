@@ -1,4 +1,4 @@
-import type { MediaPlugin } from '@react-native-aviation/core';
+import type { MediaPlugin } from '../plugins/MediaPlugin';
 
 /**
  * Declares the player video-capable: registers the default platform decoder
@@ -7,8 +7,8 @@ import type { MediaPlugin } from '@react-native-aviation/core';
  *
  * @example
  * ```ts
- * import { createAviation } from '@react-native-aviation/core';
- * import { VideoPlugin, VideoView } from '@react-native-aviation/video';
+ * import { createAviation } from '..';
+ * import { createAviation, VideoPlugin, VideoView } from '@react-native-aviation/core';
  *
  * await aviation.createPlayer({
  *   plugins: [VideoPlugin],

@@ -1,0 +1,27 @@
+appId: ${APP_ID}
+---
+- runFlow:
+    file: ../../lib/reset.yaml
+
+- tapOn: "Diagnostics"
+
+- tapOn:
+    id: "interruption-mode-resume"
+- assertVisible: "resume"
+
+- tapOn:
+    id: "lab-next"
+- extendedWaitUntil:
+    visible: "lab-title:SoundHelix Song 1"
+    timeout: 20000
+- extendedWaitUntil:
+    visible: "lab:state:playing"
+    timeout: 25000
+
+- extendedWaitUntil:
+    visible: "Began"
+    timeout: 60000
+- assertVisible: "Ended"
+- extendedWaitUntil:
+    visible: "lab:state:playing"
+    timeout: 20000

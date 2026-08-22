@@ -63,9 +63,18 @@ describe('mapNativeErrorCode', () => {
     }
   );
 
-  it('maps any ExoPlayer PLAYER_ERROR_* code to DECODE_ERROR', () => {
-    expect(mapNativeErrorCode('PLAYER_ERROR_1001')).toBe('DECODE_ERROR');
-    expect(mapNativeErrorCode('PLAYER_ERROR_42')).toBe('DECODE_ERROR');
+  it('maps ExoPlayer PLAYER_ERROR_* codes by numeric family', () => {
+    // 1xxx: playback-position family (e.g. behind live window)
+    expect(mapNativeErrorCode('PLAYER_ERROR_1001')).toBe('PLAYBACK_ERROR');
+    // 2xxx: source/IO family (network, HTTP, file)
+    expect(mapNativeErrorCode('PLAYER_ERROR_2001')).toBe('NETWORK_ERROR');
+    expect(mapNativeErrorCode('PLAYER_ERROR_2004')).toBe('NETWORK_ERROR');
+    // 3xxx: DRM family
+    expect(mapNativeErrorCode('PLAYER_ERROR_3001')).toBe('DRM_LICENSE_FAILED');
+    // 4xxx+: decoder/audio-output family
+    expect(mapNativeErrorCode('PLAYER_ERROR_4001')).toBe('DECODE_ERROR');
+    // Unrecognized small codes fall back to generic playback error.
+    expect(mapNativeErrorCode('PLAYER_ERROR_42')).toBe('PLAYBACK_ERROR');
   });
 
   it('maps unknown or empty codes to UNKNOWN', () => {

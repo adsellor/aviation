@@ -108,7 +108,7 @@ into engine internals:
 
 - iOS: `AviationEngineRegistry` (`packages/core/ios/bridge/AviationEngineRegistry.h`)
   hands out an `AviationEngineAttachment` by `engineId`.
-- Android: `com.margelo.nitro.aviation.AviationEngineRegistry.attachment(engineId)`
+- Android: `com.margelo.nitro.aviation.bridge.AviationEngineRegistry.attachment(engineId)`
   hands out `AviationEngineAttachment` with owner-keyed command-guard and
   playback-output install/clear plus state/item-change subscriptions.
 

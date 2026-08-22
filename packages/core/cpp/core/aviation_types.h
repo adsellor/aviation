@@ -33,14 +33,29 @@ extern "C" {
 #define AVIATION_MAX_ERROR_LEN 1024
 #define AVIATION_MAX_ERROR_CODE_LEN 128
 #define AVIATION_MAX_ID_LEN 512
-#define AVIATION_MAX_AD_ID_LEN 256
 
 /* ─── Queue limits ────────────────────────────────────────────────── */
 
+/*
+ * Fixed at compile time so queues need no allocation and can never fail
+ * mid-playback. The queue manager embeds both the item array and a shuffle
+ * order of this size (~6 MB with 512-byte ids), allocated once per
+ * coordinator — raise with care on low-RAM devices.
+ */
 #define AVIATION_MAX_QUEUE_SIZE 1024
+
+/* ─── Extension event limits ──────────────────────────────────────── */
+
+#define AVIATION_EXT_STR_LEN 256
+#define AVIATION_EXT_VALUE_COUNT 8
 
 /* ─── Event bus limits ────────────────────────────────────────────── */
 
+/*
+ * Per-channel listener cap. Subscribing beyond it returns subscription
+ * ID 0, which callers must treat as an explicit failure (see
+ * aviation_event_bus.h) — it is never a valid subscription ID.
+ */
 #define AVIATION_MAX_LISTENERS 64
 
 /* ─── Enums ───────────────────────────────────────────────────────── */
@@ -192,35 +207,17 @@ typedef enum {
     AVIATION_EVT_VOLUME_CHANGED = 10,
     AVIATION_EVT_MUTED_CHANGED = 11,
 
-    /* Ads */
-    AVIATION_EVT_AD_BREAK_STARTED = 12,
-    AVIATION_EVT_AD_BREAK_ENDED = 13,
-    AVIATION_EVT_AD_STARTED = 14,
-    AVIATION_EVT_AD_COMPLETED = 15,
-    AVIATION_EVT_AD_PROGRESS = 16,
-    AVIATION_EVT_AD_SKIPPED = 17,
-    AVIATION_EVT_AD_TAPPED = 18,
-    AVIATION_EVT_AD_ERROR = 19,
-    AVIATION_EVT_AD_BUFFERING = 20,
-    AVIATION_EVT_ALL_ADS_COMPLETED = 21,
-
-    /* Cache observability (emitted in Phase 6) */
-    AVIATION_EVT_CACHE_HIT = 22,
-    AVIATION_EVT_CACHE_MISS = 23,
-
-    /* Preload lifecycle (emitted in Phase 7) */
-    AVIATION_EVT_PRELOAD_STARTED = 24,
-    AVIATION_EVT_PRELOAD_COMPLETED = 25,
-
-    /* Performance metrics (emitted in Phase 7/9) */
-    AVIATION_EVT_TTFF = 26,
-
     /* Bitrate observability (emitted when ABR switches quality) */
-    AVIATION_EVT_BITRATE_CHANGED = 27,
+    AVIATION_EVT_BITRATE_CHANGED = 12,
 
     /* Interruption began/ended — emitted on every transition regardless of
      * policy, so observers are symmetric across modes. */
-    AVIATION_EVT_INTERRUPTION = 28,
+    AVIATION_EVT_INTERRUPTION = 13,
+
+    /* Adapter-layer feature telemetry (ads, cache, preload, metrics).
+     * The core neither produces nor interprets this; see
+     * aviation_extension_events.h and the `extension` payload. */
+    AVIATION_EVT_EXTENSION = 14,
 } AviationDomainEventType;
 
 /**
@@ -280,27 +277,21 @@ typedef struct {
 } AviationMediaItem;
 
 /**
- * Ad break info — describes a pre-roll, mid-roll, or post-roll break.
+ * Extension event — feature telemetry from adapter-layer modules
+ * (ads, cache, preload, playback metrics). Emitted through the domain bus
+ * under AVIATION_EVT_EXTENSION so observers need only one subscription,
+ * but owned entirely by its emitter: the core never reads these fields.
+ *
+ * Field conventions per code live in aviation_extension_events.h.
  */
 typedef struct {
-    int32_t breakIndex;
-    double breakTimeMs; /* 0 = pre-roll, -1 = post-roll, >0 = mid-roll */
-    int32_t totalAdsInBreak;
-} AviationAdBreakInfo;
-
-/**
- * Ad info — describes a single ad within a break.
- */
-typedef struct {
-    char adId[AVIATION_MAX_AD_ID_LEN];
-    char title[AVIATION_MAX_TITLE_LEN];
-    double durationMs;
-    double currentMs;
-    int32_t adIndexInBreak;
-    int32_t totalAdsInBreak;
-    bool isSkippable;
-    double skipOffsetMs;
-} AviationAdInfo;
+    int32_t code;  /* AviationExtensionCode — emitter's vocabulary */
+    int32_t flags; /* bit field; meaning per code */
+    int64_t values[AVIATION_EXT_VALUE_COUNT];
+    char text[AVIATION_EXT_STR_LEN];   /* primary string: uri / id */
+    char detail[AVIATION_EXT_STR_LEN]; /* secondary string: title / source */
+    char aux[AVIATION_EXT_STR_LEN];    /* tertiary string: error message */
+} AviationExtensionEvent;
 
 /**
  * Command event — outbound from state machine to adapters.
@@ -360,25 +351,8 @@ typedef struct {
     /* BUFFERING */
     int64_t bufferingDurationMs;
 
-    /* AD payloads */
-    AviationAdBreakInfo adBreakInfo;
-    AviationAdInfo adInfo;
-    char adErrorMessage[AVIATION_MAX_ERROR_LEN];
-
-    /* CACHE_HIT / CACHE_MISS payload */
-    char cacheUri[AVIATION_MAX_URI_LEN];
-    int64_t cacheBytes; /* bytes cached (CACHE_HIT only, 0 for MISS) */
-
-    /* PRELOAD_STARTED / PRELOAD_COMPLETED / PRELOAD_FAILED payload */
-    char preloadUri[AVIATION_MAX_URI_LEN];
-    int32_t preloadLayer;                      /* 1 = cache pre-download, 2 = warm pool */
-    int64_t preloadDurationMs;                 /* milliseconds, COMPLETED only */
-    char preloadError[AVIATION_MAX_ERROR_LEN]; /* FAILED only */
-
-    /* TTFF payload */
-    int64_t ttffMs;      /* milliseconds */
-    char ttffSource[32]; /* "cold", "cache_hit", "warm_pool" */
-    char ttffUri[AVIATION_MAX_URI_LEN];
+    /* EXTENSION payload (ads, cache, preload, metrics) */
+    AviationExtensionEvent extension;
 
     /* BITRATE_CHANGED payload */
     int64_t videoBitrateBps; /* 0 = unavailable */

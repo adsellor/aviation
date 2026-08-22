@@ -6,6 +6,7 @@ import androidx.media3.test.utils.FakeMediaSource
 import androidx.media3.test.utils.FakeTimeline
 import androidx.media3.test.utils.robolectric.RobolectricUtil
 import androidx.test.core.app.ApplicationProvider
+import com.margelo.nitro.aviation.ports.DecoderLoadRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -70,7 +71,11 @@ class ExoPlayerDecoderAdapterSeekTest {
         }
 
         val source: MediaSource = FakeMediaSource(FakeTimeline(1))
-        adapter.handleLoadMediaSource(source, null, null, null, null, null, null)
+        adapter.handleLoad(
+            DecoderLoadRequest(uri = "https://example.com/audio.mp3").apply {
+                preparedMediaSource = source
+            }
+        )
         idle()
 
         RobolectricUtil.runMainLooperUntil {

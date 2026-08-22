@@ -1,6 +1,7 @@
 package com.margelo.nitro.aviation.adapters
 
 import android.net.Uri
+import com.margelo.nitro.aviation.bridge.ExtCodes
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -30,10 +31,6 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 private const val TAG = "Aviation.Preload"
-
-// Event type constants (from aviation_types.h)
-private const val EVT_PRELOAD_STARTED = 24
-private const val EVT_PRELOAD_COMPLETED = 25
 
 /**
  * PreloadAdapter — Two-layer preload system for near-instant track transitions.
@@ -82,8 +79,15 @@ class PreloadAdapter(
      */
     var maxBytesPerItem: Long = 100L * 1024L * 1024L
 
-    // Warm pool: pre-constructed MediaSource instances keyed by URI
+    // Warm pool: pre-constructed MediaSource instances keyed by
+    // uri::mimeType. URI alone collides when a queue legitimately contains
+    // the same clip with different container types (e.g., the same local
+    // fixture as both an mp4 VOD entry and an HLS entry) — the last-built
+    // source would silently replace earlier ones and item 1 would play
+    // through the wrong parser.
     private val warmPool = ConcurrentHashMap<String, MediaSource>()
+
+    private fun warmKey(uri: String, mimeType: String?): String = "$uri::$mimeType" 
     private val warmPoolTimestamps = ConcurrentHashMap<String, Long>()
 
     // Active Layer 1 downloads — cancel on eviction
@@ -108,12 +112,13 @@ class PreloadAdapter(
         // Skip entirely if preloading is disabled
         if (!enabled) { next(); return }
 
-        val warmSource = warmPool.remove(uri)
+        val key = warmKey(uri, context.nativeItem?.mimeType)
+        val warmSource = warmPool.remove(key)
         if (warmSource != null) {
-            warmPoolTimestamps.remove(uri)
+            warmPoolTimestamps.remove(key)
             context.preloadedMediaSource = warmSource
             context.cacheHit = true
-            if (BuildConfig.DEBUG) Log.d(TAG, "Warm pool hit for $uri")
+            if (BuildConfig.DEBUG) Log.d(TAG, "Warm pool hit for $key")
         }
         next()
     }
@@ -193,7 +198,7 @@ class PreloadAdapter(
         if (mediaItem.mediaType == MediaType.AUDIOLIVE || mediaItem.mediaType == MediaType.VIDEOLIVE) return
 
         emitPreloadMetric(PlaybackMetricType.PRELOADSTARTED, uri, 1, 0, null)
-        preloadEventEmitter(EVT_PRELOAD_STARTED, uri, 1, 0, null)
+        preloadEventEmitter(ExtCodes.PRELOAD_STARTED, uri, 1, 0, null)
 
         val startTime = SystemClock.elapsedRealtime()
 
@@ -234,14 +239,14 @@ class PreloadAdapter(
 
                 val durationMs = SystemClock.elapsedRealtime() - startTime
                 emitPreloadMetric(PlaybackMetricType.PRELOADCOMPLETED, uri, 1, durationMs, null)
-                preloadEventEmitter(EVT_PRELOAD_COMPLETED, uri, 1, durationMs, null)
+                preloadEventEmitter(ExtCodes.PRELOAD_COMPLETED, uri, 1, durationMs, null)
                 if (BuildConfig.DEBUG) Log.d(TAG, "L1 pre-download complete: $uri (${durationMs}ms)")
             } catch (e: Exception) {
                 activeDownloads.remove(uri)
                 Log.w(TAG, "L1 pre-download failed for $uri: ${e.message}")
                 emitPreloadMetric(PlaybackMetricType.PRELOADFAILED, uri, 1, 0, e.message)
                 // C bus: emit COMPLETED with error string to indicate failure
-                preloadEventEmitter(EVT_PRELOAD_COMPLETED, uri, 1, 0, e.message)
+                preloadEventEmitter(ExtCodes.PRELOAD_COMPLETED, uri, 1, 0, e.message)
             }
         }
     }
@@ -257,7 +262,7 @@ class PreloadAdapter(
         if (mediaItem.mediaType == MediaType.AUDIOLIVE || mediaItem.mediaType == MediaType.VIDEOLIVE) return
 
         emitPreloadMetric(PlaybackMetricType.PRELOADSTARTED, uri, 2, 0, null)
-        preloadEventEmitter(EVT_PRELOAD_STARTED, uri, 2, 0, null)
+        preloadEventEmitter(ExtCodes.PRELOAD_STARTED, uri, 2, 0, null)
 
         val startTime = SystemClock.elapsedRealtime()
 
@@ -315,12 +320,13 @@ class PreloadAdapter(
                     val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
                     val mediaSource = mediaSourceFactory.createMediaSource(media3Item)
 
-                    warmPool[uri] = mediaSource
-                    warmPoolTimestamps[uri] = SystemClock.elapsedRealtime()
+                    val poolKey = warmKey(uri, mediaItem.mimeType)
+                    warmPool[poolKey] = mediaSource
+                    warmPoolTimestamps[poolKey] = SystemClock.elapsedRealtime()
 
                     val durationMs = SystemClock.elapsedRealtime() - startTime
                     emitPreloadMetric(PlaybackMetricType.PRELOADCOMPLETED, uri, 2, durationMs, null)
-                    preloadEventEmitter(EVT_PRELOAD_COMPLETED, uri, 2, durationMs, null)
+                    preloadEventEmitter(ExtCodes.PRELOAD_COMPLETED, uri, 2, durationMs, null)
                     if (BuildConfig.DEBUG) Log.d(TAG, "L2 warm pool ready: $uri (${durationMs}ms)")
                 }
             } catch (e: Exception) {
@@ -337,7 +343,7 @@ class PreloadAdapter(
      */
     private fun evictStaleItems(upcomingUris: Set<String>) {
         // Evict warm pool items not in upcoming
-        val staleWarm = warmPool.keys().toList().filter { it !in upcomingUris }
+        val staleWarm = warmPool.keys().toList().filter { it.substringBeforeLast("::") !in upcomingUris }
         for (uri in staleWarm) {
             warmPool.remove(uri)
             warmPoolTimestamps.remove(uri)

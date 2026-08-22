@@ -9,7 +9,8 @@ Aviation has no global playback singleton. You create an `Aviation` instance, cr
 | Package | Purpose |
 |---------|---------|
 | `@react-native-aviation/core` | `Aviation`, players, hooks, audio session, plugins |
-| `@react-native-aviation/video` | `VideoView`, `AirPlayButton`, video plugin |
+| `@react-native-aviation/core` (video) | `VideoView`, `AirPlayButton`, `VideoPlugin` — included in core |
+| `@react-native-aviation/recorder` | Microphone recording (pause-on-record integration) |
 | `@react-native-aviation/cast` | Chromecast controller and plugin |
 | `@react-native-aviation/ima-ads` | Google IMA ads controller and plugin |
 
@@ -17,7 +18,6 @@ Aviation has no global playback singleton. You create an `Aviation` instance, cr
 
 ```sh
 yarn add @react-native-aviation/core react-native-nitro-modules
-yarn add @react-native-aviation/video
 ```
 
 Optional packages:
@@ -25,6 +25,7 @@ Optional packages:
 ```sh
 yarn add @react-native-aviation/cast
 yarn add @react-native-aviation/ima-ads
+yarn add @react-native-aviation/recorder
 ```
 
 For iOS:
@@ -42,7 +43,6 @@ import {
   AudioPlugin,
   usePlayerActions,
 } from '@react-native-aviation/core';
-import { VideoPlugin, VideoView } from '@react-native-aviation/video';
 
 const aviation = createAviation();
 
@@ -51,6 +51,7 @@ const player = await aviation.createPlayer({
   audio: { category: 'playback' },
   plugins: [AudioPlugin, VideoPlugin],
 });
+```
 
 Every option has a sensible default — `createPlayer()` with no arguments is a
 complete, working audio player: `'playback'` category with exclusive focus,
@@ -59,6 +60,7 @@ interruptions auto-resume natively (`'resume'`), headphones-unplug pauses
 session activation, and the player deactivates itself when its queue drains.
 Configure only what you want to change.
 
+```tsx
 function App() {
   return (
     <AviationProvider player={player}>
@@ -243,6 +245,9 @@ export interface AviationPlayer {
   onReady(): Promise<void>;
   hasPlugin(name: string): boolean;
   setQueue(options: SetQueueOptions): Promise<void>;
+  load(source: MediaSource): Promise<void>;
+  loadAndPlay(source: MediaSource): Promise<void>;
+  skipToIndex(index: number, autoPlay?: boolean): Promise<void>;
   activateSession(): Promise<void>;
   deactivateSession(): Promise<void>;
   dispose(): Promise<void>;
@@ -282,7 +287,7 @@ Core plugins:
 | Plugin | Package | Purpose |
 |--------|---------|---------|
 | `AudioPlugin` | `@react-native-aviation/core` | Headless audio playback (no rendering surface) |
-| `VideoPlugin` | `@react-native-aviation/video` | Declares the player video-capable; `VideoView` warns in dev without it |
+| `VideoPlugin` | `@react-native-aviation/core` | Declares the player video-capable; `VideoView` warns in dev without it |
 | `CachePlugin(config)` | `@react-native-aviation/core` | Disk cache |
 | `PreloadPlugin(config)` | `@react-native-aviation/core` | Preload/warm pool |
 | `BufferPlugin(config)` | `@react-native-aviation/core` | Buffer tuning |

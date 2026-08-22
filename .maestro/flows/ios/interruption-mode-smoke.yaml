@@ -1,0 +1,31 @@
+# iOS interruption smoke: runtime mode switching is exercised end-to-end
+# through the engine; the lab pill reflects the selected policy.
+#
+# Real focus loss is not automatable in-process on iOS (two AVAudioSessions
+# in one app never interrupt each other), so begin/end delivery from phone
+# calls etc. stays on the manual device matrix.
+appId: ${APP_ID}
+---
+- runFlow:
+    file: ../../lib/reset.yaml
+
+- tapOn: "Diagnostics"
+
+- tapOn:
+    id: "interruption-mode-pause"
+- assertVisible: "pause"
+
+- tapOn:
+    id: "interruption-mode-ignore"
+- assertVisible: "ignore"
+
+- tapOn:
+    id: "interruption-mode-resume"
+- assertVisible: "resume"
+
+# Transport still healthy after mode churn.
+- tapOn:
+    id: "lab-play"
+- extendedWaitUntil:
+    visible: "lab:state:playing"
+    timeout: 10000

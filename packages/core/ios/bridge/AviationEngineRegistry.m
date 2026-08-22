@@ -22,6 +22,7 @@ _Static_assert((int32_t)AviationOutputStatePlaying == (int32_t)AVIATION_DECODER_
 
 static NSHashTable<id<AviationVideoViewPlugin>> *_videoViewPlugins = nil;
 static NSMutableDictionary<NSString *, AviationEngineAttachment *> *_engineAttachments = nil;
+static BOOL _recorderPauseActive = NO;
 
 @implementation AviationEngineAttachment
 
@@ -145,6 +146,17 @@ static NSMutableDictionary<NSString *, AviationEngineAttachment *> *_engineAttac
 
 @end
 
+@implementation AviationPauseReceipt
+- (instancetype)initWithEngineId:(NSString *)engineId shouldResume:(BOOL)shouldResume {
+    self = [super init];
+    if (self) {
+        _engineId = [engineId copy];
+        _shouldResume = shouldResume;
+    }
+    return self;
+}
+@end
+
 @implementation AviationEngineRegistry
 
 + (void)registerVideoViewPlugin:(id<AviationVideoViewPlugin>)plugin {
@@ -190,6 +202,41 @@ static NSMutableDictionary<NSString *, AviationEngineAttachment *> *_engineAttac
         [_engineAttachments removeObjectForKey:engineId];
     }
 }
+
++ (NSArray<AviationPauseReceipt *> *)pausePlayingEngines {
+    NSMutableArray<AviationPauseReceipt *> *receipts = [NSMutableArray array];
+    _recorderPauseActive = YES;
+    @synchronized(self) {
+        for (AviationEngineAttachment *attachment in _engineAttachments.allValues) {
+            NSNumber *shouldResume = attachment.recorderPauseBlock
+                ? attachment.recorderPauseBlock()
+                : nil;
+            if (!shouldResume) continue; // transport wasn't playing
+            [receipts addObject:[[AviationPauseReceipt alloc]
+                initWithEngineId:attachment.engineId
+                    shouldResume:shouldResume.boolValue]];
+        }
+    }
+    return receipts;
+}
+
++ (void)resumeEngines:(NSArray<AviationPauseReceipt *> *)receipts {
+    for (AviationPauseReceipt *receipt in receipts) {
+        // Policy was snapshotted at pause time; a 'pause'/'ignore' engine
+        // must not be resumed here regardless of its current mode.
+        if (!receipt.shouldResume) continue;
+        AviationEngineAttachment *attachment = nil;
+        @synchronized(self) {
+            attachment = _engineAttachments[receipt.engineId];
+        }
+        if (!attachment || !attachment.recorderResumeBlock) continue;
+        attachment.recorderResumeBlock();
+    }
+    _recorderPauseActive = NO;
+}
+
++ (BOOL)isRecorderPauseActive { return _recorderPauseActive; }
++ (void)setRecorderPauseActive:(BOOL)active { _recorderPauseActive = active; }
 
 + (AviationEngineAttachment *)attachmentForEngineId:(NSString *)engineId {
     if (engineId.length == 0) return nil;

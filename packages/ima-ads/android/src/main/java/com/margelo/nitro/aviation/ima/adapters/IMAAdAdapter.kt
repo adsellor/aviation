@@ -1,6 +1,7 @@
 package com.margelo.nitro.aviation.ima.adapters
 
 import android.content.Context
+import com.margelo.nitro.aviation.bridge.ExtCodes
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -180,7 +181,7 @@ class IMAAdAdapter(private val context: Context) {
                 isPlayingAd = false
                 stopProgressTimer()
                 onAdError?.invoke(message)
-                emitAdDomainEvent(AdEventTypes.EVT_AD_ERROR, errorMessage = message)
+                emitAdDomainEvent(ExtCodes.AD_ERROR, errorMessage = message)
                 attachment.contentResumeRequested()
             }
             .build()
@@ -358,22 +359,11 @@ class IMAAdAdapter(private val context: Context) {
 
     // MARK: - Domain Event Emission
 
-    // Ad event type constants from aviation_types.h
-    private object AdEventTypes {
-        const val EVT_AD_BREAK_STARTED = 12
-        const val EVT_AD_BREAK_ENDED = 13
-        const val EVT_AD_STARTED = 14
-        const val EVT_AD_COMPLETED = 15
-        const val EVT_AD_PROGRESS = 16
-        const val EVT_AD_SKIPPED = 17
-        const val EVT_AD_TAPPED = 18
-        const val EVT_AD_ERROR = 19
-        const val EVT_AD_BUFFERING = 20
-        const val EVT_ALL_ADS_COMPLETED = 21
-    }
-
+    // Ad codes come from core's generated extension vocabulary (ExtCodes),
+    // which mirrors AviationExtensionCode in aviation_extension_events.h —
+    // the same table the engine bridge decodes into JS payload shapes.
     private fun emitAdDomainEvent(
-        type: Int,
+        code: Int,
         breakInfo: AdBreakInfoSnapshot? = null,
         adInfo: AdInfoSnapshot? = null,
         errorMessage: String? = null
@@ -381,7 +371,7 @@ class IMAAdAdapter(private val context: Context) {
         if (released) return
 
         attachment?.emitAdDomainEvent(
-            type = type,
+            code = code,
             breakIndex = breakInfo?.breakIndex ?: 0,
             breakTimeMs = breakInfo?.breakTimeMs ?: 0.0,
             totalAdsInBreak = breakInfo?.totalAdsInBreak ?: 0,
@@ -425,7 +415,7 @@ class IMAAdAdapter(private val context: Context) {
                     // Fire ad break started for the first ad in the pod
                     if ((ad.adPodInfo?.adPosition ?: 1) == 1) {
                         onAdBreakStarted?.invoke(breakInfo)
-                        emitAdDomainEvent(AdEventTypes.EVT_AD_BREAK_STARTED, breakInfo = breakInfo)
+                        emitAdDomainEvent(ExtCodes.AD_BREAK_STARTED, breakInfo = breakInfo)
                     }
 
                     val adInfo = AdInfoSnapshot(
@@ -440,7 +430,7 @@ class IMAAdAdapter(private val context: Context) {
                     )
                     currentAdInfo = adInfo
                     onAdStarted?.invoke(adInfo)
-                    emitAdDomainEvent(AdEventTypes.EVT_AD_STARTED, breakInfo = breakInfo, adInfo = adInfo)
+                    emitAdDomainEvent(ExtCodes.AD_STARTED, breakInfo = breakInfo, adInfo = adInfo)
                 }
 
                 startProgressTimer()
@@ -452,7 +442,7 @@ class IMAAdAdapter(private val context: Context) {
                 currentAdInfo?.let { info ->
                     val completedInfo = info.copy(currentMs = info.durationMs)
                     onAdCompleted?.invoke(completedInfo)
-                    emitAdDomainEvent(AdEventTypes.EVT_AD_COMPLETED, breakInfo = currentAdBreakInfo, adInfo = completedInfo)
+                    emitAdDomainEvent(ExtCodes.AD_COMPLETED, breakInfo = currentAdBreakInfo, adInfo = completedInfo)
                 }
                 currentAdInfo = null
             }
@@ -463,7 +453,7 @@ class IMAAdAdapter(private val context: Context) {
 
                 currentAdBreakInfo?.let { breakInfo ->
                     onAdBreakEnded?.invoke(breakInfo)
-                    emitAdDomainEvent(AdEventTypes.EVT_AD_BREAK_ENDED, breakInfo = breakInfo)
+                    emitAdDomainEvent(ExtCodes.AD_BREAK_ENDED, breakInfo = breakInfo)
                     adBreakCount++
                 }
 
@@ -477,14 +467,14 @@ class IMAAdAdapter(private val context: Context) {
                 stopProgressTimer()
                 currentAdInfo?.let {
                     onAdSkipped?.invoke(it)
-                    emitAdDomainEvent(AdEventTypes.EVT_AD_SKIPPED, breakInfo = currentAdBreakInfo, adInfo = it)
+                    emitAdDomainEvent(ExtCodes.AD_SKIPPED, breakInfo = currentAdBreakInfo, adInfo = it)
                 }
             }
 
             com.google.ads.interactivemedia.v3.api.AdEvent.AdEventType.CLICKED -> {
                 currentAdInfo?.let {
                     onAdTapped?.invoke(it)
-                    emitAdDomainEvent(AdEventTypes.EVT_AD_TAPPED, breakInfo = currentAdBreakInfo, adInfo = it)
+                    emitAdDomainEvent(ExtCodes.AD_TAPPED, breakInfo = currentAdBreakInfo, adInfo = it)
                 }
             }
 
@@ -492,7 +482,7 @@ class IMAAdAdapter(private val context: Context) {
                 isPlayingAd = false
                 stopProgressTimer()
                 onAllAdsCompleted?.invoke()
-                emitAdDomainEvent(AdEventTypes.EVT_ALL_ADS_COMPLETED)
+                emitAdDomainEvent(ExtCodes.ALL_ADS_COMPLETED)
             }
 
             com.google.ads.interactivemedia.v3.api.AdEvent.AdEventType.AD_PROGRESS -> {
@@ -508,7 +498,7 @@ class IMAAdAdapter(private val context: Context) {
                     )
                     currentAdInfo = updatedInfo
                     onAdProgress?.invoke(updatedInfo)
-                    emitAdDomainEvent(AdEventTypes.EVT_AD_PROGRESS, breakInfo = currentAdBreakInfo, adInfo = updatedInfo)
+                    emitAdDomainEvent(ExtCodes.AD_PROGRESS, breakInfo = currentAdBreakInfo, adInfo = updatedInfo)
                 }
             }
 

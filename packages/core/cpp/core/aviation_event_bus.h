@@ -47,7 +47,10 @@ void aviation_event_bus_destroy(AviationEventBus *bus);
 
 /**
  * Subscribe to command events.
- * Returns a subscription ID for later unsubscription.
+ * Returns a subscription ID for later unsubscription, or 0 when the bus is
+ * NULL, the listener is NULL, or the channel already has
+ * AVIATION_MAX_LISTENERS listeners. 0 is never a valid subscription ID —
+ * callers must treat it as an explicit failure, not ignore it.
  */
 uint32_t aviation_event_bus_subscribe_commands(AviationEventBus *bus, AviationCommandListener listener,
                                                void *user_data);
@@ -62,7 +65,9 @@ void aviation_event_bus_emit_command(AviationEventBus *bus, const AviationComman
 
 /**
  * Subscribe to domain events.
- * Returns a subscription ID for later unsubscription.
+ * Returns a subscription ID for later unsubscription, or 0 on failure
+ * (NULL arguments or channel at AVIATION_MAX_LISTENERS) — same contract
+ * as aviation_event_bus_subscribe_commands().
  */
 uint32_t aviation_event_bus_subscribe_domain(AviationEventBus *bus, AviationDomainListener listener, void *user_data);
 

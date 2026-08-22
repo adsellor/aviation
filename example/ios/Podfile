@@ -45,5 +45,14 @@ target 'AviationExample' do
       :mac_catalyst_enabled => false,
       # :ccache_enabled => true
     )
+
+    # fmt 11.0.2's FMT_COMPILE_STRING consteval usage fails to compile
+    # under C++20 with current clang; the library itself supports C++11.
+    installer.pods_project.targets.each do |target|
+      next unless target.name == 'fmt'
+      target.build_configurations.each do |config|
+        config.build_settings['CLANG_CXX_LANGUAGE_STANDARD'] = 'c++17'
+      end
+    end
   end
 end

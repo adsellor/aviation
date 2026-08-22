@@ -4,10 +4,13 @@ package com.margelo.nitro.aviation.bridge
 // Do not edit by hand; add the event to the header and regenerate.
 
 /**
- * Domain-event vocabulary shared by the engine's fan-out switch, the generic
- * JS forwarder, and native sidecars. The JS-side union lives in
+ * Core domain-event vocabulary shared by the engine's fan-out switch, the
+ * generic JS forwarder, and native sidecars. The JS-side union lives in
  * packages/core/src/specs/types.nitro.ts and must stay name-compatible;
  * a bun test asserts the two agree by re-parsing the header.
+ *
+ * Adapter-layer feature telemetry rides under [EXTENSION] and is decoded
+ * per [ExtCodes]; it intentionally has no direct JS type name.
  */
 object DomainEvents {
     const val STATE_CHANGED = 0
@@ -22,23 +25,9 @@ object DomainEvents {
     const val RATE_CHANGED = 9
     const val VOLUME_CHANGED = 10
     const val MUTED_CHANGED = 11
-    const val AD_BREAK_STARTED = 12
-    const val AD_BREAK_ENDED = 13
-    const val AD_STARTED = 14
-    const val AD_COMPLETED = 15
-    const val AD_PROGRESS = 16
-    const val AD_SKIPPED = 17
-    const val AD_TAPPED = 18
-    const val AD_ERROR = 19
-    const val AD_BUFFERING = 20
-    const val ALL_ADS_COMPLETED = 21
-    const val CACHE_HIT = 22
-    const val CACHE_MISS = 23
-    const val PRELOAD_STARTED = 24
-    const val PRELOAD_COMPLETED = 25
-    const val TTFF = 26
-    const val BITRATE_CHANGED = 27
-    const val INTERRUPTION = 28
+    const val BITRATE_CHANGED = 12
+    const val INTERRUPTION = 13
+    const val EXTENSION = 14
 
     /** camelCase name used on the JS surface, or null for unknown types. */
     fun jsName(type: Int): String? = when (type) {
@@ -54,23 +43,9 @@ object DomainEvents {
             9 -> "rateChanged"
             10 -> "volumeChanged"
             11 -> "mutedChanged"
-            12 -> "adBreakStarted"
-            13 -> "adBreakEnded"
-            14 -> "adStarted"
-            15 -> "adCompleted"
-            16 -> "adProgress"
-            17 -> "adSkipped"
-            18 -> "adTapped"
-            19 -> "adError"
-            20 -> "adBuffering"
-            21 -> "allAdsCompleted"
-            22 -> "cacheHit"
-            23 -> "cacheMiss"
-            24 -> "preloadStarted"
-            25 -> "preloadCompleted"
-            26 -> "ttff"
-            27 -> "bitrateChanged"
-            28 -> "interruption"
+            12 -> "bitrateChanged"
+            13 -> "interruption"
+            14 -> null // EXTENSION — decoded per ExtCodes
         else -> null
     }
 }

@@ -39,7 +39,7 @@ class AviationVideoViewAttachment internal constructor(
     }
 
     fun emitAdDomainEvent(
-        type: Int,
+        code: Int,
         breakIndex: Int,
         breakTimeMs: Double,
         totalAdsInBreak: Int,
@@ -54,7 +54,7 @@ class AviationVideoViewAttachment internal constructor(
         errorMessage: String?
     ) {
         engine.emitAdDomainEvent(
-            type = type,
+            code = code,
             breakIndex = breakIndex,
             breakTimeMs = breakTimeMs,
             totalAdsInBreak = totalAdsInBreak,

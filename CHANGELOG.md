@@ -1,6 +1,9 @@
 # Changelog
 
-All notable changes to @react-native-aviation/video will be documented in this file.
+All packages in this monorepo release in lockstep with one version number, so
+there is one changelog for all of them. Per-package `CHANGELOG.md` files were
+removed: conventional-commit tooling could not scope entries to a package and
+produced five identical logs describing mostly-core changes.
 
 
 # 0.5.1 (2026-08-21)

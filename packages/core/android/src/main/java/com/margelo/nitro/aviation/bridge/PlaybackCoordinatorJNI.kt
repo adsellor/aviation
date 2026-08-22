@@ -117,7 +117,9 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
             seekableStartMs: Long, seekableEndMs: Long, isLive: Boolean
         )
         @JvmStatic private external fun nativeOnDecoderError(ptr: Long, message: String, code: String)
-        @JvmStatic private external fun nativeOnDecoderBitrateChanged(ptr: Long, bitrateBps: Long)
+        @JvmStatic private external fun nativeOnDecoderBitrateChanged(
+            ptr: Long, videoBitrateBps: Long, audioBitrateBps: Long
+        )
         @JvmStatic private external fun nativeOnInterruption(ptr: Long, began: Boolean, shouldResume: Boolean)
 
         // State queries
@@ -133,30 +135,10 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
         @JvmStatic private external fun nativeSubscribeDomain(ptr: Long, callback: DomainEventCallback): Int
         @JvmStatic private external fun nativeUnsubscribeDomain(ptr: Long, subscriptionId: Int)
 
-        // Cache event emission
-        @JvmStatic private external fun nativeEmitDomainCacheEvent(
-            ptr: Long, type: Int, uri: String, bytes: Long
-        )
-
-        // Preload event emission
-        @JvmStatic private external fun nativeEmitDomainPreloadEvent(
-            ptr: Long, type: Int, uri: String, layer: Int, durationMs: Long, error: String?
-        )
-
-        // TTFF event emission
-        @JvmStatic private external fun nativeEmitDomainTtffEvent(
-            ptr: Long, ttffMs: Long, source: String, uri: String
-        )
-
-        // Ad event emission
-        @JvmStatic private external fun nativeEmitDomainAdEvent(
-            ptr: Long, type: Int,
-            breakIndex: Int, breakTimeMs: Double, totalAdsInBreak: Int,
-            adId: String?, title: String?,
-            durationMs: Double, currentMs: Double,
-            adIndexInBreak: Int, adTotalAdsInBreak: Int,
-            isSkippable: Boolean, skipOffsetMs: Double,
-            errorMessage: String?
+        // Extension (feature telemetry) event emission — codes from ExtCodes
+        @JvmStatic private external fun nativeEmitDomainExtensionEvent(
+            ptr: Long, code: Int, flags: Int, values: LongArray,
+            text: String?, detail: String?, aux: String?
         )
     }
 
@@ -176,8 +158,11 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
 
     /**
      * Callback interface for domain events from the C EventBus.
-     * The C side calls onDomainEvent via JNI for every event the
-     * coordinator emits, carrying the full AviationDomainEvent payload.
+     *
+     * Core events carry their typed fields. Adapter-layer feature telemetry
+     * arrives as one EXTENSION slot — [extCode] namespaces the payload per
+     * [ExtCodes], with [extValues]/[extText]/[extDetail]/[extAux] as its
+     * fixed-width slots (conventions in aviation_extension_events.h).
      */
     interface DomainEventCallback {
         fun onDomainEvent(
@@ -189,18 +174,10 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
             errorMessage: String, errorCode: String,
             rate: Double, volume: Double, muted: Boolean,
             videoBitrateBps: Long, audioBitrateBps: Long,
-            cacheUri: String, cacheBytes: Long,
-            preloadUri: String, preloadLayer: Int,
-            preloadDurationMs: Long, preloadError: String,
-            ttffMs: Long, ttffSource: String, ttffUri: String,
-            adBreakIndex: Int, adBreakTimeMs: Double, breakTotalAds: Int,
-            adId: String?, adTitle: String?,
-            adDurationMs: Double, adCurrentMs: Double,
-            adIndexInBreak: Int, adTotalAdsInBreak: Int,
-            isSkippable: Boolean, skipOffsetMs: Double,
-            adErrorMessage: String?,
             interruptionBegan: Boolean, interruptionShouldResume: Boolean,
-            interruptionPolicy: Int
+            interruptionPolicy: Int,
+            extCode: Int, extFlags: Int, extValues: LongArray,
+            extText: String?, extDetail: String?, extAux: String?
         )
     }
 
@@ -418,9 +395,9 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
         nativeOnDecoderError(nativePtr, message, code)
     }
 
-    fun onDecoderBitrateChanged(bitrateBps: Long) {
+    fun onDecoderBitrateChanged(videoBitrateBps: Long, audioBitrateBps: Long) {
         if (nativePtr == 0L) return
-        nativeOnDecoderBitrateChanged(nativePtr, bitrateBps)
+        nativeOnDecoderBitrateChanged(nativePtr, videoBitrateBps, audioBitrateBps)
     }
 
     fun onInterruption(began: Boolean, shouldResume: Boolean) {
@@ -461,41 +438,22 @@ class PlaybackCoordinatorJNI private constructor(private var nativePtr: Long) {
     }
 
 
-    fun emitDomainCacheEvent(type: Int, uri: String, bytes: Long) {
-        if (nativePtr == 0L) return
-        nativeEmitDomainCacheEvent(nativePtr, type, uri, bytes)
-    }
-
-
-    fun emitDomainPreloadEvent(type: Int, uri: String, layer: Int, durationMs: Long, error: String?) {
-        if (nativePtr == 0L) return
-        nativeEmitDomainPreloadEvent(nativePtr, type, uri, layer, durationMs, error)
-    }
-
-
-    fun emitDomainTtffEvent(ttffMs: Long, source: String, uri: String) {
-        if (nativePtr == 0L) return
-        nativeEmitDomainTtffEvent(nativePtr, ttffMs, source, uri)
-    }
-
-
-    fun emitDomainAdEvent(
-        type: Int,
-        breakIndex: Int, breakTimeMs: Double, totalAdsInBreak: Int,
-        adId: String? = null, title: String? = null,
-        durationMs: Double = 0.0, currentMs: Double = 0.0,
-        adIndexInBreak: Int = 0, adTotalAdsInBreak: Int = 0,
-        isSkippable: Boolean = false, skipOffsetMs: Double = 0.0,
-        errorMessage: String? = null
+    /**
+     * Emit adapter-layer feature telemetry onto the domain bus.
+     * [code] is an [ExtCodes] value; slot conventions per code are documented
+     * in aviation_extension_events.h and mirrored by the bridge decoders.
+     */
+    fun emitExtensionEvent(
+        code: Int,
+        values: LongArray = LongArray(8),
+        text: String? = null,
+        detail: String? = null,
+        aux: String? = null,
+        flags: Int = 0
     ) {
         if (nativePtr == 0L) return
-        nativeEmitDomainAdEvent(
-            nativePtr, type,
-            breakIndex, breakTimeMs, totalAdsInBreak,
-            adId, title, durationMs, currentMs,
-            adIndexInBreak, adTotalAdsInBreak,
-            isSkippable, skipOffsetMs, errorMessage
-        )
+        require(values.size <= 8) { "extension values overflow (max 8)" }
+        nativeEmitDomainExtensionEvent(nativePtr, code, flags, values, text, detail, aux)
     }
 
 

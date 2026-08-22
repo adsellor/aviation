@@ -11,8 +11,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define AVIATION_COORDINATOR_MAX_PENDING_EVENTS 16
-
 typedef enum {
     AVIATION_PENDING_COMMAND,
     AVIATION_PENDING_DOMAIN,
@@ -78,6 +76,11 @@ static void enqueue_domain_event(AviationCoordinator *coord, const AviationDomai
     AviationPendingEvent *pending = &coord->pending_events[coord->pending_event_count++];
     pending->type = AVIATION_PENDING_DOMAIN;
     pending->event.domain = *event;
+    /* Domain events never carry a live handle: unlike command events they
+     * are not retained for the flush window, so a copied nativeHandle would
+     * dangle if the item is released before emission. Consumers read item
+     * fields as values; the handle flows only through DECODER_LOAD. */
+    pending->event.domain.item.nativeHandle = NULL;
 }
 
 static void context_enqueue_command(void *user_data, const AviationCommandEvent *event) {
@@ -849,11 +852,7 @@ void aviation_coordinator_on_decoder_event(AviationCoordinator *coord, const Avi
         AviationDomainEvent evt;
         memset(&evt, 0, sizeof(evt));
         evt.type = AVIATION_EVT_BITRATE_CHANGED;
-        /* Prefer the new split fields if populated. Fall back to the
-           legacy combined bitrateBps for adapters that haven't been
-           updated yet (e.g., Android's JNI inbound path currently only
-           populates bitrateBps). */
-        evt.videoBitrateBps = event->videoBitrateBps ? event->videoBitrateBps : event->bitrateBps;
+        evt.videoBitrateBps = event->videoBitrateBps;
         evt.audioBitrateBps = event->audioBitrateBps;
         enqueue_domain_event(coord, &evt);
 

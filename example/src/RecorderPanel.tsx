@@ -206,6 +206,7 @@ export function RecorderPanel({
       <View style={styles.row}>
         <Pressable
           accessibilityRole="button"
+          testID="record-toggle"
           onPress={isRecording ? stop : start}
           style={({ pressed }) => [
             styles.button,
@@ -219,7 +220,7 @@ export function RecorderPanel({
         </Pressable>
       </View>
 
-      <Text style={styles.status} numberOfLines={3}>
+      <Text testID="recorder-status" style={styles.status} numberOfLines={3}>
         {status}
       </Text>
 

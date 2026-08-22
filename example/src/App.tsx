@@ -1,5 +1,5 @@
 import { Component, Suspense, use, type ReactNode } from 'react';
-import { StatusBar, Text, View } from 'react-native';
+import { LogBox, StatusBar, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   AviationProvider,
@@ -10,6 +10,11 @@ import { PlayerExperience } from './PlayerExperience';
 import { LoadingScreen } from './ui/components';
 import { formatError } from './lib/format';
 import { styles } from './styles';
+
+// The LogBox notification overlay sits at the screen bottom and intercepts
+// the swipe gestures Maestro uses to scroll — it makes the E2E flows
+// physically unable to reach the lower sections. Dev-only noise anyway.
+LogBox.ignoreAllLogs();
 
 class SetupBoundary extends Component<
   { children: ReactNode },
