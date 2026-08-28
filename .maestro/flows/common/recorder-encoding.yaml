@@ -1,0 +1,32 @@
+appId: ${APP_ID}
+---
+- runFlow:
+    file: ../../lib/reset.yaml
+
+- tapOn: "Recording"
+
+- tapOn:
+    id: "encoding-float32"
+- tapOn:
+    id: "record-toggle"
+- extendedWaitUntil:
+    visible: "pcm:1024"
+    timeout: 30000
+- tapOn:
+    id: "record-toggle"
+- extendedWaitUntil:
+    visible: "Saved .*ended: stopped"
+    timeout: 30000
+
+- tapOn:
+    id: "encoding-int16"
+- tapOn:
+    id: "record-toggle"
+- extendedWaitUntil:
+    visible: "pcm:2048"
+    timeout: 30000
+- tapOn:
+    id: "record-toggle"
+- extendedWaitUntil:
+    visible: "Saved .*ended: stopped"
+    timeout: 30000

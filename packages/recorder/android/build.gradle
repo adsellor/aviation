@@ -71,4 +71,6 @@ dependencies {
 
     // ContextCompat, for the RECORD_AUDIO permission check.
     implementation "androidx.core:core-ktx:1.13.1"
+
+    testImplementation "junit:junit:4.13.2"
 }

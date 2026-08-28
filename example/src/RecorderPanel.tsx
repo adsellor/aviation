@@ -76,6 +76,9 @@ export function RecorderPanel({
   const [elapsed, setElapsed] = useState(0);
   const [recordings, setRecordings] = useState<Recording[]>([]);
   const [status, setStatus] = useState('Idle');
+  const [encoding, setEncoding] = useState<'int16' | 'float32'>('float32');
+  const [pcmFrames, setPcmFrames] = useState(0);
+  const pcmScratch = useRef<ArrayBuffer>(new ArrayBuffer(4096));
 
   useEffect(() => {
     const recorder = createRecorder();
@@ -113,6 +116,16 @@ export function RecorderPanel({
     return () => clearInterval(timer);
   }, [isRecording]);
 
+  useEffect(() => {
+    if (!isRecording) return;
+    const timer = setInterval(() => {
+      const recorder = recorderRef.current;
+      if (!recorder) return;
+      setPcmFrames(recorder.readFrames(pcmScratch.current));
+    }, 500);
+    return () => clearInterval(timer);
+  }, [isRecording]);
+
   const start = useCallback(async () => {
     const recorder = recorderRef.current;
     if (!recorder) return;
@@ -136,9 +149,10 @@ export function RecorderPanel({
       if (engine) recorder.bindToEngine(engine.engineId);
 
       const destination = `${recordingsDirectory()}/take-${Date.now()}.aac`;
-      await recorder.start({ destination });
+      await recorder.start({ destination, encoding });
 
       setElapsed(0);
+      setPcmFrames(0);
       setIsRecording(true);
       setStatus(
         'Recording — playback is vetoed natively while capture is live'
@@ -146,7 +160,7 @@ export function RecorderPanel({
     } catch (error) {
       setStatus(error instanceof Error ? error.message : String(error));
     }
-  }, [player]);
+  }, [player, encoding]);
 
   const stop = useCallback(async () => {
     const recorder = recorderRef.current;
@@ -220,6 +234,28 @@ export function RecorderPanel({
         </Pressable>
       </View>
 
+      <View style={styles.row}>
+        {(['float32', 'int16'] as const).map((option) => (
+          <Pressable
+            accessibilityRole="button"
+            disabled={isRecording}
+            key={option}
+            onPress={() => setEncoding(option)}
+            style={[
+              styles.encodingChip,
+              encoding === option && styles.encodingChipActive,
+            ]}
+            testID={`encoding-${option}`}
+          >
+            <Text style={styles.encodingText}>{option}</Text>
+          </Pressable>
+        ))}
+      </View>
+
+      <Text testID="pcm-frames" style={styles.status}>
+        {`pcm:${pcmFrames}`}
+      </Text>
+
       <Text testID="recorder-status" style={styles.status} numberOfLines={3}>
         {status}
       </Text>
@@ -285,6 +321,14 @@ const styles = StyleSheet.create({
   },
   levelFill: { backgroundColor: '#2ee59d' },
   row: { flexDirection: 'row', gap: 8 },
+  encodingChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#1c1c1e',
+  },
+  encodingChipActive: { backgroundColor: '#2c5f4f' },
+  encodingText: { color: '#f2f2f7', fontSize: 13 },
   button: {
     flex: 1,
     paddingVertical: 12,

@@ -149,10 +149,10 @@ class HybridRecorder : HybridRecorderSpec() {
         val ring = this.ring ?: return 0.0
         val channels = maxOf(negotiatedChannels, 1)
         val buffer = into.getBuffer(false).order(ByteOrder.nativeOrder())
-        val bytesPerSample = if (encoding == RecorderEncoding.INT16) 2 else 4
+        val bytesPerSample = PcmConvert.bytesPerSample(encoding)
         // Frames are interleaved, so only whole frames may be handed back — a
         // partial one would shift every later channel by one slot.
-        val capacity = (buffer.capacity() / bytesPerSample) / channels * channels
+        val capacity = PcmConvert.alignedSampleCapacity(buffer.capacity(), bytesPerSample, channels)
         if (capacity <= 0) return 0.0
 
         val scratch = FloatArray(capacity)
@@ -161,7 +161,7 @@ class HybridRecorder : HybridRecorderSpec() {
             buffer.rewind()
             if (encoding == RecorderEncoding.INT16) {
                 val shorts = buffer.asShortBuffer()
-                for (i in 0 until count) shorts.put(toInt16(scratch[i]))
+                for (i in 0 until count) shorts.put(PcmConvert.toInt16(scratch[i]))
             } else {
                 buffer.asFloatBuffer().put(scratch, 0, count)
             }
@@ -461,9 +461,6 @@ class HybridRecorder : HybridRecorderSpec() {
             reset()
         }
     }
-
-    private fun toInt16(sample: Float): Short =
-        (maxOf(-1f, minOf(1f, sample)) * 32767f).toInt().toShort()
 
     private fun appendGap() {
         val reason = pendingGapReason ?: return
