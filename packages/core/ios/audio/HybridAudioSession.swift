@@ -35,7 +35,7 @@ class HybridAudioSession: HybridAudioSessionSpec {
     // MARK: - Private state
 
     private let session = AVAudioSession.sharedInstance()
-    private var interruptionObserver: NSObjectProtocol?
+    private var interruptionToken: NSNumber?
     private var routeChangeObserver: NSObjectProtocol?
 
     /// Callbacks registered from JS
@@ -131,12 +131,8 @@ class HybridAudioSession: HybridAudioSessionSpec {
     private func setupObservers() {
         teardownObservers()
 
-        interruptionObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.interruptionNotification,
-            object: session,
-            queue: .main
-        ) { [weak self] notification in
-            self?.handleInterruption(notification)
+        interruptionToken = AviationInterruptionBroadcaster.addObserver { [weak self] began, shouldResume in
+            self?.interruptionCallback?(began, shouldResume)
         }
 
         routeChangeObserver = NotificationCenter.default.addObserver(
@@ -149,9 +145,9 @@ class HybridAudioSession: HybridAudioSessionSpec {
     }
 
     private func teardownObservers() {
-        if let observer = interruptionObserver {
-            NotificationCenter.default.removeObserver(observer)
-            interruptionObserver = nil
+        if let token = interruptionToken {
+            AviationInterruptionBroadcaster.removeObserver(token)
+            interruptionToken = nil
         }
         if let observer = routeChangeObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -160,27 +156,6 @@ class HybridAudioSession: HybridAudioSessionSpec {
     }
 
     // MARK: - Notification handlers
-
-    private func handleInterruption(_ notification: Notification) {
-        guard let userInfo = notification.userInfo,
-              let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
-              let type = AVAudioSession.InterruptionType(rawValue: typeValue)
-        else {
-            return
-        }
-
-        let began = type == .began
-        var shouldResume = false
-
-        if type == .ended {
-            if let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt {
-                let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-                shouldResume = options.contains(.shouldResume)
-            }
-        }
-
-        interruptionCallback?(began, shouldResume)
-    }
 
     private func handleRouteChange(_ notification: Notification) {
         guard let userInfo = notification.userInfo,

@@ -13,6 +13,7 @@ import com.margelo.nitro.aviation.AudioCoexistence
 import com.margelo.nitro.aviation.AudioSessionCategory
 import com.margelo.nitro.aviation.AudioSessionConfig
 import com.margelo.nitro.aviation.AudioSessionMode
+import com.margelo.nitro.aviation.bridge.AviationInterruptionBroadcaster
 import com.margelo.nitro.aviation.HybridAudioSessionSpec
 import com.margelo.nitro.aviation.AudioRouteChangeEvent
 import com.margelo.nitro.aviation.AudioRouteDescriptor
@@ -65,16 +66,22 @@ class HybridAudioSession(private val context: Context) : HybridAudioSessionSpec(
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                interruptionCallback?.invoke(true, true)
+                publishInterruption(began = true, shouldResume = true)
             }
             AudioManager.AUDIOFOCUS_LOSS -> {
                 isActive = false
-                interruptionCallback?.invoke(true, false)
+                AviationInterruptionBroadcaster.setSessionFocusHeld(this, false)
+                publishInterruption(began = true, shouldResume = false)
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
-                interruptionCallback?.invoke(false, true)
+                publishInterruption(began = false, shouldResume = true)
             }
         }
+    }
+
+    private fun publishInterruption(began: Boolean, shouldResume: Boolean) {
+        interruptionCallback?.invoke(began, shouldResume)
+        AviationInterruptionBroadcaster.publish(began, shouldResume)
     }
 
     override fun configure(config: AudioSessionConfig): Promise<Unit> {
@@ -135,6 +142,7 @@ class HybridAudioSession(private val context: Context) : HybridAudioSessionSpec(
                 )
             }
             isActive = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            AviationInterruptionBroadcaster.setSessionFocusHeld(this, isActive)
             if (isActive) {
                 promise.resolve(Unit)
             } else {
@@ -160,6 +168,7 @@ class HybridAudioSession(private val context: Context) : HybridAudioSessionSpec(
                 audioManager.abandonAudioFocus(focusChangeListener)
             }
             isActive = false
+            AviationInterruptionBroadcaster.setSessionFocusHeld(this, false)
             promise.resolve(Unit)
         } catch (e: Exception) {
             promise.reject(e)

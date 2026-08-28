@@ -28,6 +28,7 @@ Pod::Spec.new do |s|
   s.public_header_files = [
     "cpp/core/*.h",
     "ios/bridge/AviationEngineRegistry.h",
+    "ios/bridge/AviationInterruptionBroadcaster.h",
   ]
 
   s.dependency 'React-jsi'
