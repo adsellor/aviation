@@ -305,8 +305,9 @@ class HybridRecorder : HybridRecorderSpec() {
         val floats = FloatArray(readFrames * channels)
         // Reused across reads like the two above: a direct allocation per read
         // churns the native heap ~10x/second for as long as onFrames is live.
+        val bytesPerSample = PcmConvert.bytesPerSample(encoding)
         val callbackScratch = ByteBuffer
-            .allocateDirect(samples.size * 4)
+            .allocateDirect(samples.size * bytesPerSample)
             .order(ByteOrder.nativeOrder())
         val int16Callback = encoding == RecorderEncoding.INT16
 
@@ -349,13 +350,12 @@ class HybridRecorder : HybridRecorderSpec() {
                 callbackScratch.clear()
                 if (int16Callback) {
                     callbackScratch.asShortBuffer().put(samples, 0, read)
-                    // ArrayBuffer.copy rewinds but keeps the limit, so this bounds
-                    // the copy to the frames actually read.
-                    callbackScratch.limit(read * 2)
                 } else {
                     callbackScratch.asFloatBuffer().put(floats, 0, read)
-                    callbackScratch.limit(read * 4)
                 }
+                // ArrayBuffer.copy rewinds but keeps the limit, so this bounds
+                // the copy to the frames actually read.
+                callbackScratch.limit(read * bytesPerSample)
                 callback(ArrayBuffer.copy(callbackScratch), firstFrameIndex.toDouble())
             }
 
