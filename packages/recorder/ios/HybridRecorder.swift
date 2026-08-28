@@ -56,6 +56,12 @@ final class HybridRecorder: HybridRecorderSpec {
     private var minFreeBytes = Defaults.minFreeBytes
     private var gaps: [RecordingGap] = []
     @Guarded private var pauseStartFrame: Int64 = 0
+    private var pauseStartedAt: Date?
+    private var pendingGapReason: RecorderGapReason?
+    private var interruptionToken: NSNumber?
+    private var encoding: RecorderEncoding = .float32
+    private var destinationDirectory: URL?
+    @Guarded private var framesAtStorageCheck: Int64 = 0
     private var lastResult: Recording?
 
     /// A finalize that threw, so a retry reports it rather than "idle".
@@ -162,9 +168,12 @@ final class HybridRecorder: HybridRecorderSpec {
         let sampleRate = options.sampleRate ?? Defaults.sampleRate
         let channels = options.channels ?? Defaults.channels
         let container = options.container ?? .aac
+        encoding = options.encoding ?? .float32
         minFreeBytes = Int64(options.minFreeBytes ?? Double(Defaults.minFreeBytes))
 
-        try preflightStorage(at: destination.deletingLastPathComponent())
+        let directory = destination.deletingLastPathComponent()
+        destinationDirectory = directory
+        try preflightStorage(at: directory)
 
         let engine = AVAudioEngine()
         let input = engine.inputNode
@@ -207,6 +216,9 @@ final class HybridRecorder: HybridRecorderSpec {
         framesCaptured = 0
         framesAtLevelEmit = 0
         framesAtJournalWrite = 0
+        framesAtStorageCheck = 0
+        pauseStartedAt = nil
+        pendingGapReason = nil
         gaps = []
         lastResult = nil
         lastFailure = nil
@@ -239,6 +251,10 @@ final class HybridRecorder: HybridRecorderSpec {
             throw RecorderError.inputUnavailable
         }
 
+        interruptionToken = AviationInterruptionBroadcaster.addObserver { [weak self] began, shouldResume in
+            self?.handleInterruption(began: began, shouldResume: shouldResume)
+        }
+
         self.engine = engine
         finalizing = false
         _state = .recording
@@ -255,6 +271,8 @@ final class HybridRecorder: HybridRecorderSpec {
             guard _state == .recording else { return }
             engine?.pause()
             pauseStartFrame = framesCaptured
+            pauseStartedAt = Date()
+            pendingGapReason = .paused
             _state = .paused
         }
     }
@@ -263,11 +281,7 @@ final class HybridRecorder: HybridRecorderSpec {
         lifecycle.sync {
             guard _state == .paused else { return }
             try? engine?.start()
-            gaps.append(RecordingGap(
-                startFrame: Double(pauseStartFrame),
-                frameCount: 0,
-                reason: .paused
-            ))
+            appendGap()
             _state = .recording
         }
     }
@@ -277,6 +291,26 @@ final class HybridRecorder: HybridRecorderSpec {
     func readFrames(into: ArrayBuffer) throws -> Double {
         guard let ring else { return 0 }
         let channels = Int(targetFormat?.channelCount ?? 1)
+
+        if encoding == .int16 {
+            let capacity = into.size / MemoryLayout<Int16>.size
+            // Frames are interleaved, so only whole frames may be handed back —
+            // a partial one would shift every later channel by one slot.
+            let aligned = capacity - capacity % channels
+            guard aligned > 0 else { return 0 }
+
+            var scratch = [Float](repeating: 0, count: aligned)
+            let count = scratch.withUnsafeMutableBufferPointer {
+                ring.read(into: $0.baseAddress!, capacity: aligned)
+            }
+            let destination = UnsafeMutableRawPointer(into.data)
+                .bindMemory(to: Int16.self, capacity: capacity)
+            for index in 0 ..< count {
+                destination[index] = Self.toInt16(scratch[index])
+            }
+            return Double(count / channels)
+        }
+
         let capacity = into.size / MemoryLayout<Float>.size
         let destination = UnsafeMutableRawPointer(into.data)
             .bindMemory(to: Float.self, capacity: capacity)
@@ -284,6 +318,10 @@ final class HybridRecorder: HybridRecorderSpec {
         // a partial one would shift every later channel by one slot.
         let aligned = capacity - capacity % channels
         return Double(ring.read(into: destination, capacity: aligned) / channels)
+    }
+
+    private static func toInt16(_ sample: Float) -> Int16 {
+        Int16(max(-1, min(1, sample)) * 32767)
     }
 
     func onFrames(
@@ -359,7 +397,11 @@ final class HybridRecorder: HybridRecorderSpec {
         let sampleCount = frameCount * Int(targetFormat.channelCount)
         let firstFrameIndex = framesCaptured
 
+        let overrunsBefore = ring?.overruns ?? 0
         ring?.write(samples, count: sampleCount)
+        if let ring, ring.overruns != overrunsBefore {
+            emit(RecorderEvent(type: .overrun, level: nil, bytesRemaining: nil, message: nil))
+        }
         peaks?.append(samples, count: sampleCount)
 
         do {
@@ -373,14 +415,28 @@ final class HybridRecorder: HybridRecorderSpec {
         framesCaptured += Int64(frameCount)
 
         if let framesCallback {
-            let bytes = sampleCount * MemoryLayout<Float>.size
-            samples.withMemoryRebound(to: UInt8.self, capacity: bytes) { raw in
-                framesCallback(ArrayBuffer.copy(of: raw, size: bytes), Double(firstFrameIndex))
+            if encoding == .int16 {
+                var converted = [Int16](repeating: 0, count: sampleCount)
+                for index in 0 ..< sampleCount {
+                    converted[index] = Self.toInt16(samples[index])
+                }
+                let bytes = sampleCount * MemoryLayout<Int16>.size
+                converted.withUnsafeBufferPointer { buffer in
+                    buffer.baseAddress!.withMemoryRebound(to: UInt8.self, capacity: bytes) { raw in
+                        framesCallback(ArrayBuffer.copy(of: raw, size: bytes), Double(firstFrameIndex))
+                    }
+                }
+            } else {
+                let bytes = sampleCount * MemoryLayout<Float>.size
+                samples.withMemoryRebound(to: UInt8.self, capacity: bytes) { raw in
+                    framesCallback(ArrayBuffer.copy(of: raw, size: bytes), Double(firstFrameIndex))
+                }
             }
         }
 
         emitLevelIfDue(sampleRate: targetFormat.sampleRate)
         persistJournalIfDue(sampleRate: targetFormat.sampleRate)
+        if checkStorageIfDue(sampleRate: targetFormat.sampleRate) { return }
 
         if maxFrames > 0, framesCaptured >= maxFrames {
             requestFinalize(reason: .maxduration)
@@ -466,6 +522,8 @@ final class HybridRecorder: HybridRecorderSpec {
         // finalize must not wedge the recorder or leak into the next start().
         defer { reset() }
 
+        appendGap()
+
         let result: WriterResult
         do {
             result = try writer.finish()
@@ -500,7 +558,54 @@ final class HybridRecorder: HybridRecorderSpec {
         return recording
     }
 
+    private func appendGap() {
+        guard let startedAt = pauseStartedAt, let reason = pendingGapReason else { return }
+        let elapsed = Date().timeIntervalSince(startedAt)
+        let sampleRate = targetFormat?.sampleRate ?? 0
+        gaps.append(RecordingGap(
+            startFrame: Double(pauseStartFrame),
+            frameCount: Double(max(Int64(elapsed * sampleRate), 0)),
+            reason: reason
+        ))
+        pauseStartedAt = nil
+        pendingGapReason = nil
+    }
+
+    private func handleInterruption(began: Bool, shouldResume _: Bool) {
+        lifecycle.async { [self] in
+            if began {
+                guard _state == .recording else { return }
+                engine?.pause()
+                pauseStartFrame = framesCaptured
+                pauseStartedAt = Date()
+                pendingGapReason = .interruption
+                _state = .interrupted
+                emit(RecorderEvent(type: .interrupted, level: nil, bytesRemaining: nil, message: nil))
+            } else {
+                guard _state == .interrupted else { return }
+                do {
+                    try AVAudioSession.sharedInstance().setActive(true)
+                    try engine?.start()
+                } catch {
+                    emit(RecorderEvent(
+                        type: .capturelost,
+                        level: nil,
+                        bytesRemaining: nil,
+                        message: error.localizedDescription
+                    ))
+                    _ = try? finishCapture(reason: .capturelost)
+                    return
+                }
+                appendGap()
+                _state = .recording
+                emit(RecorderEvent(type: .resumed, level: nil, bytesRemaining: nil, message: nil))
+            }
+        }
+    }
+
     private func reset() {
+        AviationInterruptionBroadcaster.removeObserver(interruptionToken)
+        interruptionToken = nil
         engine = nil
         converter = nil
         targetFormat = nil
@@ -508,6 +613,7 @@ final class HybridRecorder: HybridRecorderSpec {
         ring = nil
         peaks = nil
         journal = nil
+        destinationDirectory = nil
         _state = .idle
     }
 
@@ -531,12 +637,31 @@ final class HybridRecorder: HybridRecorderSpec {
         }
     }
 
-    private func preflightStorage(at directory: URL) throws {
+    private func freeBytes(at directory: URL) -> Int64 {
         let attributes = try? FileManager.default.attributesOfFileSystem(forPath: directory.path)
-        let free = (attributes?[.systemFreeSize] as? NSNumber)?.int64Value ?? .max
-        if free < minFreeBytes {
+        return (attributes?[.systemFreeSize] as? NSNumber)?.int64Value ?? .max
+    }
+
+    private func preflightStorage(at directory: URL) throws {
+        if freeBytes(at: directory) < minFreeBytes {
             throw RecorderError.outOfSpace(minFreeBytes)
         }
+    }
+
+    private func checkStorageIfDue(sampleRate: Double) -> Bool {
+        guard let directory = destinationDirectory else { return false }
+        guard framesCaptured - framesAtStorageCheck >= Int64(sampleRate) else { return false }
+        framesAtStorageCheck = framesCaptured
+        let free = freeBytes(at: directory)
+        guard free < minFreeBytes else { return false }
+        emit(RecorderEvent(
+            type: .storagelow,
+            level: nil,
+            bytesRemaining: Double(free),
+            message: nil
+        ))
+        requestFinalize(reason: .storagelow)
+        return true
     }
 
     private func emitLevelIfDue(sampleRate: Double) {
@@ -563,6 +688,7 @@ final class HybridRecorder: HybridRecorderSpec {
     }
 
     deinit {
+        AviationInterruptionBroadcaster.removeObserver(interruptionToken)
         releaseBinding()
         engine?.inputNode.removeTap(onBus: 0)
         engine?.stop()

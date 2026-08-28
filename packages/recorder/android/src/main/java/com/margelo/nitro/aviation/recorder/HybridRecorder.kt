@@ -1,13 +1,19 @@
 package com.margelo.nitro.aviation.recorder
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
 import android.os.StatFs
 import androidx.core.content.ContextCompat
 import com.margelo.nitro.aviation.bridge.AviationEngineRegistry
+import com.margelo.nitro.aviation.bridge.AviationInterruptionBroadcaster
 import com.margelo.nitro.aviation.ContextHolder
 import com.margelo.nitro.aviation.bridge.CommandGuard
 import com.margelo.nitro.core.ArrayBuffer
@@ -29,6 +35,7 @@ class HybridRecorder : HybridRecorderSpec() {
         const val PEAKS_PER_SECOND = 20
         const val HISTORY_SECONDS = 2
         const val LEVEL_INTERVAL_SECONDS = 0.1
+        const val PAUSE_POLL_MS = 100L
         const val CMD_DECODER_PLAY = 1
         val FALLBACK_RATES = intArrayOf(16000, 44100, 48000, 22050, 8000)
     }
@@ -55,12 +62,21 @@ class HybridRecorder : HybridRecorderSpec() {
     private var createdAtEpochMs = 0.0
     private var negotiatedRate = DEFAULT_SAMPLE_RATE
     private var negotiatedChannels = DEFAULT_CHANNELS
+    private var encoding = RecorderEncoding.FLOAT32
     @Volatile private var framesCaptured = 0L
     private var framesAtLevelEmit = 0L
     private var framesAtJournalWrite = 0L
     private var maxFrames = 0L
     private var minFreeBytes = DEFAULT_MIN_FREE_BYTES
     private var pauseStartFrame = 0L
+    private var pauseStartedAtMs = 0L
+    private var pendingGapReason: RecorderGapReason? = null
+    private var interruptionToken: Long? = null
+    private var audioManager: AudioManager? = null
+    private var focusRequest: Any? = null
+    private val pauseLock = Object()
+    private var destinationDirectory: File? = null
+    private var framesAtStorageCheck = 0L
     private val gaps = ArrayList<RecordingGap>()
     private var lastResult: Recording? = null
 
@@ -110,15 +126,20 @@ class HybridRecorder : HybridRecorderSpec() {
         runOnLifecycle {
             if (_state != RecorderState.RECORDING) return@runOnLifecycle
             pauseStartFrame = framesCaptured
+            pauseStartedAtMs = System.currentTimeMillis()
+            pendingGapReason = RecorderGapReason.PAUSED
             _state = RecorderState.PAUSED
+            recorder?.let { runCatching { it.stop() } }
         }
     }
 
     override fun resume() {
         runOnLifecycle {
             if (_state != RecorderState.PAUSED) return@runOnLifecycle
-            gaps.add(RecordingGap(pauseStartFrame.toDouble(), 0.0, RecorderGapReason.PAUSED))
+            recorder?.let { runCatching { it.startRecording() } }
+            appendGap()
             _state = RecorderState.RECORDING
+            synchronized(pauseLock) { pauseLock.notifyAll() }
         }
     }
 
@@ -128,16 +149,22 @@ class HybridRecorder : HybridRecorderSpec() {
         val ring = this.ring ?: return 0.0
         val channels = maxOf(negotiatedChannels, 1)
         val buffer = into.getBuffer(false).order(ByteOrder.nativeOrder())
+        val bytesPerSample = if (encoding == RecorderEncoding.INT16) 2 else 4
         // Frames are interleaved, so only whole frames may be handed back — a
         // partial one would shift every later channel by one slot.
-        val capacity = (buffer.capacity() / 4) / channels * channels
+        val capacity = (buffer.capacity() / bytesPerSample) / channels * channels
         if (capacity <= 0) return 0.0
 
         val scratch = FloatArray(capacity)
         val count = ring.read(scratch, capacity)
         if (count > 0) {
             buffer.rewind()
-            buffer.asFloatBuffer().put(scratch, 0, count)
+            if (encoding == RecorderEncoding.INT16) {
+                val shorts = buffer.asShortBuffer()
+                for (i in 0 until count) shorts.put(toInt16(scratch[i]))
+            } else {
+                buffer.asFloatBuffer().put(scratch, 0, count)
+            }
         }
         return (count / channels).toDouble()
     }
@@ -193,12 +220,15 @@ class HybridRecorder : HybridRecorderSpec() {
         if (_state != RecorderState.IDLE) throw RecorderErrors.busy(_state.name.lowercase())
 
         val destination = File(options.destination)
+        val directory = destination.parentFile ?: destination
         val requestedRate = (options.sampleRate ?: DEFAULT_SAMPLE_RATE.toDouble()).toInt()
         val channels = (options.channels ?: DEFAULT_CHANNELS.toDouble()).toInt()
         val container = options.container ?: RecorderContainer.AAC
+        encoding = options.encoding ?: RecorderEncoding.FLOAT32
         minFreeBytes = (options.minFreeBytes ?: DEFAULT_MIN_FREE_BYTES.toDouble()).toLong()
 
-        preflightStorage(destination.parentFile ?: destination)
+        destinationDirectory = directory
+        preflightStorage(directory)
 
         val channelMask =
             if (channels >= 2) AudioFormat.CHANNEL_IN_STEREO else AudioFormat.CHANNEL_IN_MONO
@@ -233,6 +263,9 @@ class HybridRecorder : HybridRecorderSpec() {
         framesCaptured = 0
         framesAtLevelEmit = 0
         framesAtJournalWrite = 0
+        framesAtStorageCheck = 0
+        pauseStartedAtMs = 0
+        pendingGapReason = null
         gaps.clear()
         lastResult = null
         lastFailure = null
@@ -253,6 +286,12 @@ class HybridRecorder : HybridRecorderSpec() {
             throw RecorderErrors.inputUnavailable()
         }
 
+        acquireFocusIfUnowned()
+
+        interruptionToken = AviationInterruptionBroadcaster.addObserver { began, shouldResume ->
+            handleInterruption(began, shouldResume)
+        }
+
         recorder = audioRecord
         finalizing = false
         _state = RecorderState.RECORDING
@@ -269,8 +308,18 @@ class HybridRecorder : HybridRecorderSpec() {
         val callbackScratch = ByteBuffer
             .allocateDirect(samples.size * 4)
             .order(ByteOrder.nativeOrder())
+        val int16Callback = encoding == RecorderEncoding.INT16
 
-        while (_state == RecorderState.RECORDING || _state == RecorderState.PAUSED) {
+        while (_state != RecorderState.IDLE) {
+            if (_state != RecorderState.RECORDING) {
+                synchronized(pauseLock) {
+                    while (_state != RecorderState.RECORDING && _state != RecorderState.IDLE) {
+                        pauseLock.wait(PAUSE_POLL_MS)
+                    }
+                }
+                continue
+            }
+
             val read = audioRecord.read(samples, 0, samples.size)
             if (read <= 0) continue
             if (_state != RecorderState.RECORDING || finalizing) continue
@@ -279,7 +328,11 @@ class HybridRecorder : HybridRecorderSpec() {
             val firstFrameIndex = framesCaptured
 
             for (i in 0 until read) floats[i] = samples[i] / 32768f
+            val overrunsBefore = ring?.overruns ?: 0
             ring?.write(floats, read)
+            if ((ring?.overruns ?: 0) != overrunsBefore) {
+                emit(RecorderEvent(RecorderEventType.OVERRUN, null, null, null))
+            }
             peaks?.append(floats, read)
 
             try {
@@ -294,15 +347,21 @@ class HybridRecorder : HybridRecorderSpec() {
 
             framesCallback?.let { callback ->
                 callbackScratch.clear()
-                callbackScratch.asFloatBuffer().put(floats, 0, read)
-                // ArrayBuffer.copy rewinds but keeps the limit, so this bounds
-                // the copy to the frames actually read.
-                callbackScratch.limit(read * 4)
+                if (int16Callback) {
+                    callbackScratch.asShortBuffer().put(samples, 0, read)
+                    // ArrayBuffer.copy rewinds but keeps the limit, so this bounds
+                    // the copy to the frames actually read.
+                    callbackScratch.limit(read * 2)
+                } else {
+                    callbackScratch.asFloatBuffer().put(floats, 0, read)
+                    callbackScratch.limit(read * 4)
+                }
                 callback(ArrayBuffer.copy(callbackScratch), firstFrameIndex.toDouble())
             }
 
             emitLevelIfDue()
             persistJournalIfDue()
+            if (checkStorageIfDue()) return
 
             if (maxFrames > 0 && framesCaptured >= maxFrames) {
                 requestFinalize(RecordingEndReason.MAXDURATION)
@@ -351,7 +410,9 @@ class HybridRecorder : HybridRecorderSpec() {
             throw lastFailure ?: RecorderErrors.busy("idle")
         }
         finalizing = true
+        val wasPaused = _state == RecorderState.PAUSED || _state == RecorderState.INTERRUPTED
         _state = RecorderState.IDLE
+        synchronized(pauseLock) { pauseLock.notifyAll() }
 
         captureThread?.join(1000)
         captureThread = null
@@ -363,6 +424,7 @@ class HybridRecorder : HybridRecorderSpec() {
         recorder = null
 
         val writer = this.writer ?: run { reset(); throw RecorderErrors.io("no active recording") }
+        if (wasPaused) appendGap()
         try {
             val result = writer.finish()
             val envelope = peaks?.finish() ?: ByteArray(0)
@@ -400,11 +462,103 @@ class HybridRecorder : HybridRecorderSpec() {
         }
     }
 
+    private fun toInt16(sample: Float): Short =
+        (maxOf(-1f, minOf(1f, sample)) * 32767f).toInt().toShort()
+
+    private fun appendGap() {
+        val reason = pendingGapReason ?: return
+        if (pauseStartedAtMs == 0L) return
+        val elapsedMs = System.currentTimeMillis() - pauseStartedAtMs
+        val frames = (elapsedMs / 1000.0 * negotiatedRate).toLong()
+        gaps.add(
+            RecordingGap(
+                pauseStartFrame.toDouble(),
+                maxOf(frames, 0L).toDouble(),
+                reason
+            )
+        )
+        pauseStartedAtMs = 0L
+        pendingGapReason = null
+    }
+
+    private fun handleInterruption(began: Boolean, shouldResume: Boolean) {
+        lifecycle.execute {
+            if (began) {
+                if (_state != RecorderState.RECORDING) return@execute
+                pauseStartFrame = framesCaptured
+                pauseStartedAtMs = System.currentTimeMillis()
+                pendingGapReason = RecorderGapReason.INTERRUPTION
+                _state = RecorderState.INTERRUPTED
+                recorder?.let { runCatching { it.stop() } }
+                emit(RecorderEvent(RecorderEventType.INTERRUPTED, null, null, null))
+            } else {
+                if (_state != RecorderState.INTERRUPTED) return@execute
+                val restarted = recorder?.let { runCatching { it.startRecording() }.isSuccess } ?: false
+                if (!restarted) {
+                    emit(RecorderEvent(RecorderEventType.CAPTURELOST, null, null, null))
+                    runCatching { finishCapture(RecordingEndReason.CAPTURELOST) }
+                    return@execute
+                }
+                appendGap()
+                _state = RecorderState.RECORDING
+                synchronized(pauseLock) { pauseLock.notifyAll() }
+                emit(RecorderEvent(RecorderEventType.RESUMED, null, null, null))
+            }
+        }
+    }
+
+    private fun acquireFocusIfUnowned() {
+        if (AviationInterruptionBroadcaster.sessionFocusHeld()) return
+        val context = ContextHolder.appContext ?: return
+        val manager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        audioManager = manager
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val attributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                .setAudioAttributes(attributes)
+                .setOnAudioFocusChangeListener(AviationInterruptionBroadcaster.focusChangeListener)
+                .build()
+            focusRequest = request
+            runCatching { manager.requestAudioFocus(request) }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching {
+                manager.requestAudioFocus(
+                    AviationInterruptionBroadcaster.focusChangeListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
+                )
+            }
+        }
+    }
+
+    private fun releaseFocus() {
+        val manager = audioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            (focusRequest as? AudioFocusRequest)?.let {
+                runCatching { manager.abandonAudioFocusRequest(it) }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { manager.abandonAudioFocus(AviationInterruptionBroadcaster.focusChangeListener) }
+        }
+        focusRequest = null
+        audioManager = null
+    }
+
     private fun reset() {
+        releaseFocus()
+        interruptionToken?.let { AviationInterruptionBroadcaster.removeObserver(it) }
+        interruptionToken = null
         writer = null
         ring = null
         peaks = null
         journal = null
+        destinationDirectory = null
         _state = RecorderState.IDLE
     }
 
@@ -445,9 +599,22 @@ class HybridRecorder : HybridRecorderSpec() {
         if (granted != PackageManager.PERMISSION_GRANTED) throw RecorderErrors.permissionDenied()
     }
 
+    private fun freeBytes(directory: File): Long =
+        runCatching { StatFs(directory.path).availableBytes }.getOrDefault(Long.MAX_VALUE)
+
     private fun preflightStorage(directory: File) {
-        val free = runCatching { StatFs(directory.path).availableBytes }.getOrDefault(Long.MAX_VALUE)
-        if (free < minFreeBytes) throw RecorderErrors.outOfSpace(minFreeBytes)
+        if (freeBytes(directory) < minFreeBytes) throw RecorderErrors.outOfSpace(minFreeBytes)
+    }
+
+    private fun checkStorageIfDue(): Boolean {
+        val directory = destinationDirectory ?: return false
+        if (framesCaptured - framesAtStorageCheck < negotiatedRate) return false
+        framesAtStorageCheck = framesCaptured
+        val free = freeBytes(directory)
+        if (free >= minFreeBytes) return false
+        emit(RecorderEvent(RecorderEventType.STORAGELOW, null, free.toDouble(), null))
+        requestFinalize(RecordingEndReason.STORAGELOW)
+        return true
     }
 
     private fun emitLevelIfDue() {

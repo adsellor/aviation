@@ -11,6 +11,7 @@ final class FrameRing {
     private let storage: UnsafeMutablePointer<Float>
     private var writeIndex = 0
     private var written = 0
+    private var hasReader = false
     private var lock = os_unfair_lock()
 
     private(set) var overruns = 0
@@ -34,7 +35,8 @@ final class FrameRing {
 
         // Only the newest `capacity` frames can survive.
         let dropped = max(0, count - capacity)
-        if dropped > 0 { overruns += 1 }
+        let overwritten = max(0, written + min(count, capacity) - capacity)
+        if hasReader, dropped > 0 || overwritten > 0 { overruns += 1 }
 
         let offset = dropped
         var remaining = count - dropped
@@ -60,6 +62,7 @@ final class FrameRing {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
 
+        hasReader = true
         let count = min(written, destinationCapacity)
         guard count > 0 else { return 0 }
 

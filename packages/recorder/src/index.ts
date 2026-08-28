@@ -11,6 +11,7 @@ export type {
   RecordingOptions,
   RecordingEndReason,
   RecorderContainer,
+  RecorderEncoding,
   RecorderEvent,
   RecorderEventType,
   RecorderGapReason,

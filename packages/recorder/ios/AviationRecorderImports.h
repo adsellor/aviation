@@ -12,3 +12,4 @@
  */
 
 #import <Aviation/AviationEngineRegistry.h>
+#import <Aviation/AviationInterruptionBroadcaster.h>

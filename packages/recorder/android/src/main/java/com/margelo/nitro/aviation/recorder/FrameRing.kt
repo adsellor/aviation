@@ -13,9 +13,10 @@ internal class FrameRing(capacity: Int) {
     private val storage = FloatArray(this.capacity)
     private var writeIndex = 0
     private var written = 0
+    private var hasReader = false
     private val lock = Any()
 
-    var overruns = 0
+    @Volatile var overruns = 0
         private set
 
     fun write(source: FloatArray, count: Int) {
@@ -23,7 +24,8 @@ internal class FrameRing(capacity: Int) {
 
         synchronized(lock) {
             val dropped = maxOf(0, count - capacity)
-            if (dropped > 0) overruns++
+            val overwritten = maxOf(0, written + minOf(count, capacity) - capacity)
+            if (hasReader && (dropped > 0 || overwritten > 0)) overruns++
 
             var remaining = count - dropped
             var readCursor = dropped
@@ -42,6 +44,7 @@ internal class FrameRing(capacity: Int) {
 
     /** Copies the newest frames into [destination], newest last. */
     fun read(destination: FloatArray, destinationCapacity: Int): Int = synchronized(lock) {
+        hasReader = true
         val count = minOf(written, destinationCapacity)
         if (count <= 0) return 0
 

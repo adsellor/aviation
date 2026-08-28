@@ -9,10 +9,13 @@
  */
 export type RecorderContainer = 'aac' | 'caf' | 'wav';
 
+export type RecorderEncoding = 'int16' | 'float32';
+
 export interface RecordingOptions {
   /** Destination path. Written in place — there is no copy step. */
   destination: string;
   container?: RecorderContainer;
+  encoding?: RecorderEncoding;
   /** Defaults to 16000. The negotiated rate is reported on `Recording`. */
   sampleRate?: number;
   channels?: number;
