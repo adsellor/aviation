@@ -1,5 +1,5 @@
 PODS:
-  - Aviation (0.5.1):
+  - Aviation (0.5.3):
     - boost
     - DoubleConversion
     - fast_float
@@ -29,7 +29,7 @@ PODS:
     - ReactCommon/turbomodule/core
     - SocketRocket
     - Yoga
-  - Aviation-Cast (0.5.1):
+  - Aviation-Cast (0.5.3):
     - Aviation
     - boost
     - DoubleConversion
@@ -61,7 +61,7 @@ PODS:
     - ReactCommon/turbomodule/core
     - SocketRocket
     - Yoga
-  - Aviation-IMA (0.5.1):
+  - Aviation-IMA (0.5.3):
     - Aviation
     - boost
     - DoubleConversion
@@ -93,7 +93,7 @@ PODS:
     - ReactCommon/turbomodule/core
     - SocketRocket
     - Yoga
-  - Aviation-Recorder (0.5.1):
+  - Aviation-Recorder (0.5.3):
     - Aviation
     - boost
     - DoubleConversion
@@ -2963,10 +2963,10 @@ EXTERNAL SOURCES:
     :path: "../../node_modules/react-native/ReactCommon/yoga"
 
 SPEC CHECKSUMS:
-  Aviation: ed278597d139072e182462780fa247ba6afc2502
-  Aviation-Cast: 8c687821b97e9b60e31c22b9ad32d97b0e5dc5a4
-  Aviation-IMA: 9216146dd62d297782acd28a486c093a7de6a61c
-  Aviation-Recorder: bc42ffee7d496db18dcb6fbe55859747bda88ef1
+  Aviation: 50bb59dc0d97b69a3b37e94a1117fda9670ca986
+  Aviation-Cast: e5b2e387b883debf718960d66ab54111eb5af113
+  Aviation-IMA: db3254e95e95002a20caf4c3530d2568e338e3d1
+  Aviation-Recorder: 1e94bef820f66f2ea1e38a0503e1e84ec9fc005a
   boost: 7e761d76ca2ce687f7cc98e698152abd03a18f90
   DoubleConversion: cb417026b2400c8f53ae97020b2be961b59470cb
   fast_float: b32c788ed9c6a8c584d114d0047beda9664e7cc6
@@ -3052,4 +3052,4 @@ SPEC CHECKSUMS:
 
 PODFILE CHECKSUM: aeaccdee86b4985453d20ff1da7db6fd1aca1105
 
-COCOAPODS: 1.17.0
+COCOAPODS: 1.15.2

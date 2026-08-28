@@ -1,6 +1,6 @@
 {
   "name": "@react-native-aviation/cast",
-  "version": "0.5.1",
+  "version": "0.5.3",
   "description": "Google Cast (Chromecast) plugin for react-native-aviation",
   "main": "./lib/module/index.js",
   "source": "./src/index.ts",

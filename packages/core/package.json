@@ -4,7 +4,7 @@
     "access": "public",
     "registry": "https://registry.npmjs.org/"
   },
-  "version": "0.5.1",
+  "version": "0.5.3",
   "description": "Unified React Native Audio/Video Media Library",
   "main": "./lib/module/index.js",
   "source": "./src/index.tsx",
