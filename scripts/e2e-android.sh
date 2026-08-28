@@ -43,6 +43,11 @@ echo "▶ Booting headless emulator ($AVD_NAME)"
 # emulator itself only needs the two ini files below.
 API="${IMAGE#system-images;android-}"; API="${API%%;*}"
 ABI="${IMAGE##*;}"
+case "$ABI" in
+  arm64-v8a) CPU_ARCH=arm64 ;;
+  armeabi-v7a) CPU_ARCH=arm ;;
+  *) CPU_ARCH="$ABI" ;;
+esac
 AVD_HOME="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
 mkdir -p "$AVD_HOME/$AVD_NAME.avd"
 if [ ! -f "$AVD_HOME/$AVD_NAME.ini" ]; then
@@ -57,7 +62,7 @@ avd.ini.encoding=UTF-8
 AvdId=$AVD_NAME
 PlayStoreEnabled=yes
 abi.type=$ABI
-hw.cpu.arch=$ABI
+hw.cpu.arch=$CPU_ARCH
 hw.cpu.ncore=4
 image.sysdir.1=system-images/android-$API/google_apis_playstore/$ABI/
 tag.display=Google Play
@@ -66,10 +71,25 @@ hw.lcd.width=1080
 hw.lcd.height=2340
 hw.lcd.density=440
 hw.keyboard=yes
-hw.ramSize=3072
+hw.ramSize=6144
 disk.dataPartition.size=8G
 INI
 fi
+
+AVD_CONFIG="$AVD_HOME/$AVD_NAME.avd/config.ini"
+if [ -f "$AVD_CONFIG" ]; then
+  CURRENT_ARCH="$(sed -n 's/^hw\.cpu\.arch=//p' "$AVD_CONFIG")"
+  if [ "$CURRENT_ARCH" != "$CPU_ARCH" ]; then
+    echo "▶ Repairing hw.cpu.arch=$CURRENT_ARCH -> $CPU_ARCH in $AVD_CONFIG"
+    sed -i.bak "s/^hw\.cpu\.arch=.*/hw.cpu.arch=$CPU_ARCH/" "$AVD_CONFIG"
+  fi
+  CURRENT_RAM="$(sed -n 's/^hw\.ramSize=//p' "$AVD_CONFIG")"
+  if [ -n "$CURRENT_RAM" ] && [ "$CURRENT_RAM" -lt 6144 ]; then
+    echo "▶ Raising hw.ramSize=$CURRENT_RAM -> 6144 in $AVD_CONFIG"
+    sed -i.bak "s/^hw\.ramSize=.*/hw.ramSize=6144/" "$AVD_CONFIG"
+  fi
+fi
+
 # The legacy $ANDROID_HOME/tools/emulator shim computes its qt/qemu paths
 # relative to CWD and explodes; the real binary lives under emulator/.
 EMU_BIN="$ANDROID_HOME/emulator/emulator"
@@ -79,7 +99,18 @@ EMU_BIN="$ANDROID_HOME/emulator/emulator"
 EMULATOR_PID=$!
 
 adb wait-for-device
-adb shell 'while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 2; done'
+BOOTED=0
+for _ in $(seq 1 300); do
+  if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
+    BOOTED=1
+    break
+  fi
+  sleep 2
+done
+if [ "$BOOTED" -ne 1 ]; then
+  echo "❌ Emulator never reported sys.boot_completed" >&2
+  exit 1
+fi
 echo "✔ Emulator booted"
 
 echo "▶ Installing example app"
@@ -98,17 +129,76 @@ cd "$REPO"
 # Interruption flows need an external focus steal timed AFTER playback
 # starts: poll for PLAYING in the background, then fire the stealer.
 STEALER_APK="$REPO/scripts/e2e-focus-stealer/stealer.apk"
-steal_when_playing() {
-  for _ in $(seq 1 60); do
-    adb logcat -d 2>/dev/null | grep -q "State: READY -> PLAYING" && break
+
+ensure_stealer() {
+  [ -f "$STEALER_APK" ] && return 0
+  local jar bt
+  jar="$ANDROID_HOME/platforms/android-$API/android.jar"
+  [ -f "$jar" ] || { echo "no android.jar for API $API" >&2; return 1; }
+  bt="$(ls -d "$ANDROID_HOME"/build-tools/*/ 2>/dev/null | sort -V | tail -1)"
+  bt="${bt%/}"
+  [ -n "$bt" ] || { echo "no build-tools in $ANDROID_HOME" >&2; return 1; }
+  echo "▶ Building focus stealer APK"
+  ( cd "$REPO/scripts/e2e-focus-stealer" \
+    && javac --release 11 -classpath "$jar" -d . Stealer.java \
+    && "$bt/d8" --lib "$jar" --output . com/e2e/focusstealer/*.class \
+    && "$bt/aapt2" link -I "$jar" --manifest AndroidManifest.xml \
+         --min-sdk-version 24 --target-sdk-version 34 -o base.apk \
+    && zip -qj base.apk classes.dex \
+    && "$bt/zipalign" -f 4 base.apk stealer.apk \
+    && "$bt/apksigner" sign --ks "$HOME/.android/debug.keystore" \
+         --ks-pass pass:android stealer.apk )
+}
+steal_when_ready() {
+  for _ in $(seq 1 120); do
+    if adb logcat -d 2>/dev/null | grep -qE \
+      "State: READY -> PLAYING|requestAudioFocus.*USAGE_VOICE_COMMUNICATION.*callingPack=$APP_ID"; then
+      break
+    fi
     sleep 1
   done
-  [ -f "$STEALER_APK" ] && adb install -r "$STEALER_APK" >/dev/null 2>&1
+  sleep 1
   adb shell am start -n com.e2e.focusstealer/.Stealer >/dev/null 2>&1
 }
 
-if printf '%s\n' "${FLOW_DIRS[@]}" | grep -q "flows/android"; then
-  steal_when_playing & STEAL_PID=$!
+FLOW_FILES=()
+for entry in "${FLOW_DIRS[@]}"; do
+  if [ -d "$entry" ]; then
+    while IFS= read -r file; do FLOW_FILES+=("$file"); done \
+      < <(find "$entry" -name '*.yaml' | sort)
+  else
+    FLOW_FILES+=("$entry")
+  fi
+done
+
+NEEDS_STEALER=0
+if printf '%s\n' "${FLOW_FILES[@]}" | grep -q "flows/android"; then
+  NEEDS_STEALER=1
 fi
-maestro test -e "APP_ID=$APP_ID" "${FLOW_DIRS[@]}"
-[ -n "${STEAL_PID:-}" ] && kill "$STEAL_PID" 2>/dev/null || true
+if [ "$NEEDS_STEALER" -eq 1 ]; then
+  if ! ensure_stealer; then
+    echo "❌ Focus stealer APK missing and could not be built — interruption flows would hang waiting for an interruption that never fires." >&2
+    exit 1
+  fi
+  adb install -r "$STEALER_APK" >/dev/null 2>&1
+fi
+
+if printf '%s\n' "${FLOW_FILES[@]}" | grep -q "live-playback" \
+  && ! curl -s --max-time 3 http://localhost:9090/live/index.m3u8 >/dev/null 2>&1; then
+  echo "⚠️  live-playback needs the HLS fixture — start scripts/e2e-live-fixture.sh in another shell." >&2
+fi
+
+EXIT_CODE=0
+for flow in "${FLOW_FILES[@]}"; do
+  STEAL_PID=""
+  case "$flow" in
+    *flows/android/*)
+      adb logcat -c >/dev/null 2>&1 || true
+      steal_when_ready &
+      STEAL_PID=$!
+      ;;
+  esac
+  maestro test -e "APP_ID=$APP_ID" "$flow" || EXIT_CODE=1
+  if [ -n "$STEAL_PID" ]; then kill "$STEAL_PID" 2>/dev/null || true; fi
+done
+exit $EXIT_CODE

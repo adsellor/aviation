@@ -1,7 +1,7 @@
-appId: com.aviation.example
+appId: ${APP_ID}
 ---
 - runFlow:
-    file: /Users/zaven/Developer/aviation/react-native-aviation/.maestro/lib/reset.yaml
+    file: ../../lib/reset.yaml
 - tapOn: "Diagnostics"
 - tapOn:
     id: "lab-next"

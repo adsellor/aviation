@@ -1,0 +1,26 @@
+appId: ${APP_ID}
+---
+- runFlow:
+    file: ../../lib/reset.yaml
+
+- tapOn: "Recording"
+
+- tapOn:
+    id: "record-toggle"
+
+- extendedWaitUntil:
+    visible: "Stop"
+    timeout: 30000
+
+- extendedWaitUntil:
+    visible: "resumed"
+    timeout: 90000
+
+- tapOn:
+    id: "record-toggle"
+
+- extendedWaitUntil:
+    visible: "Saved .*ended: stopped"
+    timeout: 30000
+
+- assertVisible: ".*1 gap\\(s\\) \\(interruption\\).*"

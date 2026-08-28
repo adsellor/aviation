@@ -1,0 +1,6 @@
+com/
+*.class
+classes.dex
+base.apk
+stealer.apk
+stealer.apk.idsig

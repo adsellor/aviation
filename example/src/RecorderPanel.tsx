@@ -247,6 +247,9 @@ export function RecorderPanel({
             <Text style={styles.takeMeta}>
               {formatDuration(recording.durationSeconds)} ·{' '}
               {formatBytes(recording.byteSize)} · {recording.gaps.length} gap(s)
+              {recording.gaps.length > 0
+                ? ` (${[...new Set(recording.gaps.map((g) => g.reason))].join(', ')})`
+                : ''}
               {recording.overruns > 0 ? ` · ${recording.overruns} overrun` : ''}
             </Text>
             <Text style={styles.takeHash} numberOfLines={1}>
