@@ -1,3 +1,8 @@
+> [!WARNING]
+> At the moment, the example project is entirely AI generated and
+> It is not being used during development to verify the functionality
+> The functionality e2e checks of the example project live under .maestro folder
+
 # Aviation Example
 
 ## Install
